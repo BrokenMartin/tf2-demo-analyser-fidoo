@@ -14,3 +14,4 @@ params.json
 .idea/
 Thumbs.db
 .DS_Store
+reported_ids.txt

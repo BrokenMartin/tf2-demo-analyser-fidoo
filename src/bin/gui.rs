@@ -8,7 +8,7 @@ use analysis_template::{
     header_view::HeaderWindow,
     playerlist_view::{PlayerHighlights, PlayerlistWindow, TagHighlight},
     lib::{
-        algorithm::{analyse_bytes_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm, Detection},
+        algorithm::{analyse_bytes_with_settings, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm, Detection},
         general_settings::{format_hex_rgb, parse_hex_rgb, ColorSettings, GeneralSettings, UiScaleSettings},
         live_scan::LiveRescan,
         parameters::{strip_session_only_parameters, Parameter, Parameters},
@@ -22,6 +22,7 @@ use analysis_template::rcon::{
 };
 #[cfg(feature = "tf2bd")]
 use analysis_template::{tf2bd::Tf2bdSettings, tf2bd_view::Tf2bdUi};
+use analysis_template::{debug_log, util::debug_log};
 use eframe::egui;
 use itertools::Itertools;
 use steamid_ng::SteamID;
@@ -41,10 +42,30 @@ fn main() {
     #[cfg(not(algo_cost_learning))]
     let (log_file, log_file_clone): (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
 
+    // `--debug`: write a debug log (overwritten on every launch); nothing is written without it
+    let debug_log_path = if std::env::args().skip(1).any(|a| a == debug_log::DEBUG_FLAG) {
+        match debug_log::init() {
+            Ok(path) => {
+                analysis_template::util::diagnostics::log_environment();
+                debug_log!("Debug log file: {}", path.display());
+                debug_log!("params.json: {} (exists: {})", Gui::params_path().display(), Gui::params_path().is_file());
+                Some(path)
+            }
+            Err(e) => {
+                eprintln!("Could not create the debug log: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     std::panic::set_hook({
         let log_file = log_file.clone();
         Box::new(move |info| {
             eprintln!("GUI PANIC: {:?}", info);
+            debug_log!("PANIC: {info}
+{}", std::backtrace::Backtrace::force_capture());
             if let Some(ref file) = log_file {
                 let _ = std::fs::write(file, format!("PANIC: {:#?}\n", info));
             }
@@ -71,8 +92,12 @@ fn main() {
         viewport,
         ..Default::default()
     };
+    let title = match &debug_log_path {
+        Some(path) => format!("Demo Analysis [debug mode, log: {}]", path.display()),
+        None => "Demo Analysis".to_string(),
+    };
     let res = eframe::run_native(
-        "Demo Analysis",
+        &title,
         options,
         Box::new(move |cc| {
             install_fallback_fonts(&cc.egui_ctx);
@@ -81,6 +106,10 @@ fn main() {
             }
             println!("Calling Gui::new()...");
             let gui = Gui::new();
+            debug_log!("GUI created");
+            if debug_log::enabled() {
+                gui.start_debug_diagnostics();
+            }
             gui.start_update_check(cc.egui_ctx.clone());
             cc.egui_ctx.set_zoom_factor(gui.applied_ui_scale as f32 / 100.0);
             if let Some(ref file) = log_file_clone {
@@ -90,8 +119,10 @@ fn main() {
             Ok(Box::new(gui))
         }),
     );
+    debug_log!("GUI closed ({})", if res.is_ok() { "ok" } else { "error" });
     if let Err(e) = res {
         eprintln!("GUI eframe error: {:#?}", e);
+        debug_log!("eframe error: {e:#?}");
         if let Some(ref file) = log_file {
             let _ = std::fs::write(file, format!("eframe error: {:#?}\n", e));
         }
@@ -334,6 +365,425 @@ fn check_steam_account(steam_id: u64, backoff: &mut Option<std::time::Duration>)
     }
 }
 
+/// The accounts in `ids` that the Steam Web API confirms to exist, when `api_key` is set. The
+/// other ids still need the community XML check (`check_steam_account`), which is what tells a
+/// deleted account apart and is rate limited after a few dozen requests; with a key it only runs
+/// for the few accounts the API did not return. A rejected key is cleared so it is not retried.
+fn existing_accounts_via_api(ids: &[u64], api_key: &mut String) -> HashSet<u64> {
+    use analysis_template::util::helpers::{request_existing_steam_accounts, SteamApiError, STEAM_SUMMARIES_BATCH};
+    let mut existing = HashSet::new();
+    if api_key.trim().is_empty() {
+        return existing;
+    }
+    for chunk in ids.chunks(STEAM_SUMMARIES_BATCH) {
+        match request_existing_steam_accounts(api_key, chunk) {
+            Ok(found) => existing.extend(found),
+            Err(SteamApiError::BadKey) => {
+                eprintln!("Steam API key was rejected, checking accounts without it");
+                api_key.clear();
+                break;
+            }
+            // Rate limited or unreachable: the XML check handles the rest
+            Err(_) => break,
+        }
+    }
+    existing
+}
+
+/// Flagged players (after the sliding window filter) queued for the account checker thread.
+struct AccountCheckRequest {
+    ids: Vec<u64>,
+    /// Steam Web API key from the general settings; empty = community XML lookups only.
+    api_key: String,
+}
+
+/// Account lookups of a bulk scan: results, failed-lookup cooldowns and request pacing.
+struct BulkAccountLookups {
+    accounts: HashMap<u64, AccountStatus>,
+    failed_lookups: HashMap<u64, std::time::Instant>,
+    last_request: Option<std::time::Instant>,
+    backoff: Option<std::time::Duration>,
+    api_key: String,
+}
+
+impl BulkAccountLookups {
+    const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+    const UNKNOWN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+    fn needs_lookup(&self, id: u64) -> bool {
+        id != 0
+            && !matches!(self.accounts.get(&id), Some(AccountStatus::Deleted | AccountStatus::Exists))
+            && !self.failed_lookups.get(&id).is_some_and(|t| t.elapsed() < Self::UNKNOWN_RETRY_AFTER)
+    }
+
+    /// Resolves the existing accounts among `ids` with one Web API request (with a key).
+    fn prefetch(&mut self, ids: &HashSet<u64>) {
+        let ids: Vec<u64> = ids.iter().copied().filter(|&id| self.needs_lookup(id)).collect();
+        for id in existing_accounts_via_api(&ids, &mut self.api_key) {
+            self.accounts.insert(id, AccountStatus::Exists);
+        }
+    }
+
+    fn is_deleted(&mut self, id: u64, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        if self.accounts.get(&id) == Some(&AccountStatus::Deleted) {
+            return true;
+        }
+        if !self.needs_lookup(id) || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(wait) = self.last_request.and_then(|t| Self::REQUEST_INTERVAL.checked_sub(t.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        let status = check_steam_account(id, &mut self.backoff);
+        self.last_request = Some(std::time::Instant::now());
+        if status == AccountStatus::Unknown {
+            self.failed_lookups.insert(id, std::time::Instant::now());
+        } else {
+            self.accounts.insert(id, status);
+        }
+        status == AccountStatus::Deleted
+    }
+}
+
+/// Counters of a running (or finished) bulk scan, shared between the scan thread and the UI.
+#[derive(Default)]
+struct BulkScanProgress {
+    total: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    flagged: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicUsize,
+    /// Demos skipped (and counted as clean) because they are not from a Valve server.
+    non_valve: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicBool,
+    cancel: std::sync::atomic::AtomicBool,
+    /// Why the scan could not start (missing folder, ...).
+    error: std::sync::Mutex<Option<String>>,
+    /// "demo: reason" for every demo that could not be analysed or moved.
+    failures: std::sync::Mutex<Vec<String>>,
+}
+
+/// Everything a bulk scan needs, copied from the GUI when it starts.
+struct BulkScanJob {
+    dir: std::path::PathBuf,
+    algos: HashMap<String, bool>,
+    params: HashMap<String, Parameters>,
+    reported_ids: HashSet<u64>,
+    ignore_marked: bool,
+    ignore_deleted: bool,
+    /// Sort the demos into `sus/` and `clean/`; otherwise they are only counted.
+    move_demos: bool,
+    /// Demos from non-Valve servers are not analysed and count as clean (CLI `--valve-only`).
+    valve_only: bool,
+    known_accounts: HashMap<u64, AccountStatus>,
+    /// Steam Web API key for the account checks; empty = community XML lookups only.
+    steam_api_key: String,
+}
+
+/// State of the bulk scan modal.
+struct BulkScanUi {
+    open: bool,
+    ignore_deleted: bool,
+    ignore_marked: bool,
+    move_demos: bool,
+    valve_only: bool,
+    /// Folder to scan. Only lives for this session, never written to params.json.
+    dir: String,
+    /// The user typed or browsed a folder; it is no longer refilled from the TF2 folder.
+    dir_edited: bool,
+    progress: Option<std::sync::Arc<BulkScanProgress>>,
+}
+
+impl BulkScanUi {
+    fn new() -> Self {
+        Self {
+            open: false,
+            ignore_deleted: true,
+            ignore_marked: true,
+            move_demos: true,
+            valve_only: false,
+            dir: String::new(),
+            dir_edited: false,
+            progress: None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|p| !p.finished.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Moves a demo, falling back to copy + delete across drives (same as the CLI bulk scan).
+fn move_demo_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    if std::fs::rename(src, dst).is_err() {
+        std::fs::copy(src, dst)?;
+        std::fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+/// Analyses one demo of a bulk scan with the GUI's algorithms and parameters on the calling
+/// thread. A demo that makes the parser or an algorithm panic is reported as failed. With
+/// `valve_only`, a demo from a non-Valve server is not analysed and returns `None`.
+fn analyse_bulk_scan_demo(
+    path: &std::path::Path,
+    algos: &HashMap<String, bool>,
+    params: &HashMap<String, Parameters>,
+    general_settings: &GeneralSettings,
+    valve_only: bool,
+) -> Result<Option<Vec<Detection>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read file: {e}"))?;
+    if valve_only {
+        let header = analysis_template::header_view::HeaderData::parse_bytes(&bytes, String::new())
+            .map_err(|e| format!("failed to read demo header: {e}"))?;
+        if !header.is_valve_server() {
+            return Ok(None);
+        }
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut algorithms = get_algorithms();
+        algorithms.retain(|a| algos.get(a.algorithm_name()).copied().unwrap_or(false));
+        for a in algorithms.iter_mut() {
+            if let Some(p) = params.get(a.algorithm_name()) {
+                if let Some(algo_params) = a.params() {
+                    algo_params.clone_from(p);
+                }
+            }
+        }
+        analyse_with_settings(&tf_demo_parser::Demo::new(&bytes), algorithms, general_settings)
+            .map(|analyser| Some(analyser.detections))
+            .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        Err(format!("analysis panicked (corrupted demo?): {msg}"))
+    })
+}
+
+/// Writes the flagged demos of a bulk scan without moving to `bulk_scan_flagged_<date>.txt` next to
+/// the analyser. The header holds the scan date, the enabled algorithms and the demo folder;
+/// every following line is "<demo name> - <flag count>". Returns the written path.
+fn write_flagged_report(
+    job: &BulkScanJob,
+    flagged: &[(String, usize)],
+    scan_start: chrono::DateTime<chrono::Local>,
+    cancelled: bool,
+) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .ok_or_else(|| "cannot locate the analyser's directory".to_string())?;
+    let path = dir.join(format!("bulk_scan_flagged_{}.txt", scan_start.format("%Y-%m-%d_%H-%M-%S")));
+    let algorithms = job
+        .algos
+        .iter()
+        .filter(|(_, enabled)| **enabled)
+        .map(|(name, _)| name.as_str())
+        .sorted()
+        .join(", ");
+    let mut out = String::new();
+    out.push_str(&format!("Scan date: {}\n", scan_start.format("%Y-%m-%d %H:%M:%S")));
+    out.push_str(&format!("Enabled algorithms: {algorithms}\n"));
+    out.push_str(&format!("Demo folder: {}\n", job.dir.display()));
+    if cancelled {
+        out.push_str("Scan was cancelled, the list is incomplete\n");
+    }
+    out.push('\n');
+    for (name, count) in flagged.iter().sorted_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))) {
+        out.push_str(&format!("{name} - {count}\n"));
+    }
+    std::fs::write(&path, out).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Bulk scans the demos directly in `job.dir` like the CLI's `--bulk`: several demos are analysed
+/// at once (one thread each). With `move_demos`, each demo is moved into `sus/` or `clean/`;
+/// otherwise the flagged demos are listed in a text file. Detections on marked cheaters and
+/// deleted accounts can be ignored.
+fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, ctx: egui::Context) {
+    use std::sync::atomic::Ordering;
+    let finish = |error: Option<String>| {
+        if let Some(e) = error {
+            *progress.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+        }
+        progress.finished.store(true, Ordering::Relaxed);
+        ctx.request_repaint();
+    };
+
+    let entries = match std::fs::read_dir(&job.dir) {
+        Ok(entries) => entries,
+        Err(e) => return finish(Some(format!("Cannot read '{}': {e}", job.dir.display()))),
+    };
+    let mut demo_files: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dem"))
+        })
+        .collect();
+    demo_files.sort();
+    let total = demo_files.len();
+    progress.total.store(total, Ordering::Relaxed);
+    if total == 0 {
+        return finish(Some(format!("No .dem files found directly in '{}'", job.dir.display())));
+    }
+
+    let sus_dir = job.dir.join("sus");
+    let clean_dir = job.dir.join("clean");
+    if job.move_demos {
+        for dir in [&sus_dir, &clean_dir] {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return finish(Some(format!("Cannot create '{}': {e}", dir.display())));
+            }
+        }
+    }
+
+    let general_settings = GeneralSettings::from_config(&job.params);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(total)
+        .max(1);
+    // The per-demo analyser output would interleave between the demos analysed at the same time
+    let was_silent = analysis_template::SILENT.swap(true, Ordering::Relaxed);
+    let next_demo = std::sync::atomic::AtomicUsize::new(0);
+    let scan_start = chrono::Local::now();
+    // (demo name, flag count) of every flagged demo when the demos are not moved
+    let mut flagged_demos: Vec<(String, usize)> = Vec::new();
+
+    let mut lookups = BulkAccountLookups {
+        accounts: job.known_accounts.clone(),
+        failed_lookups: HashMap::new(),
+        last_request: None,
+        backoff: None,
+        api_key: job.steam_api_key.clone(),
+    };
+    let add_failure = |name: &str, reason: String| {
+        progress.failed.fetch_add(1, Ordering::Relaxed);
+        progress
+            .failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("{name}: {reason}"));
+    };
+
+    std::thread::scope(|s| {
+        let (result_send, result_recv) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let result_send = result_send.clone();
+            let (next_demo, demo_files, job, general_settings, progress) =
+                (&next_demo, &demo_files, &job, &general_settings, &progress);
+            s.spawn(move || loop {
+                if progress.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let index = next_demo.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = demo_files.get(index) else {
+                    break;
+                };
+                let result = analyse_bulk_scan_demo(path, &job.algos, &job.params, general_settings, job.valve_only);
+                if result_send.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(result_send);
+
+        for (index, result) in result_recv {
+            // Demos aborted by the cancellation are left where they are and not counted
+            if progress.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            let path = &demo_files[index];
+            let name = path
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown.dem".to_string());
+            match result {
+                Ok(detections) => {
+                    let detections = detections.unwrap_or_else(|| {
+                        progress.non_valve.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    });
+                    let mut qualifying = 0;
+                    if job.ignore_deleted && !progress.cancel.load(Ordering::Relaxed) {
+                        let players: HashSet<u64> = detections
+                            .iter()
+                            .map(|d| d.player)
+                            .filter(|p| !job.reported_ids.contains(p))
+                            .collect();
+                        lookups.prefetch(&players);
+                    }
+                    for d in &detections {
+                        let ignored = if job.reported_ids.contains(&d.player) {
+                            job.ignore_marked
+                        } else {
+                            job.ignore_deleted && lookups.is_deleted(d.player, &progress.cancel)
+                        };
+                        if !ignored {
+                            qualifying += 1;
+                        }
+                    }
+                    if progress.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if !job.move_demos {
+                        // Demos stay where they are; flagged ones are listed in the report file
+                        if qualifying > 0 {
+                            progress.flagged.fetch_add(1, Ordering::Relaxed);
+                            flagged_demos.push((name.clone(), qualifying));
+                        }
+                    } else {
+                        // The demo keeps its name, only the folder tells whether it was flagged
+                        let dest = if qualifying > 0 { sus_dir.join(&name) } else { clean_dir.join(&name) };
+                        match move_demo_file(path, &dest) {
+                            Ok(()) if qualifying > 0 => {
+                                progress.flagged.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(()) => {}
+                            Err(e) => add_failure(&name, format!("failed to move to '{}': {e}", dest.display())),
+                        }
+                    }
+                }
+                Err(e) => add_failure(&name, e),
+            }
+            progress.done.fetch_add(1, Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+    });
+
+    analysis_template::SILENT.store(was_silent, Ordering::Relaxed);
+    let cancelled = progress.cancel.load(Ordering::Relaxed);
+    if cancelled {
+        // The cancellation belongs to the bulk scan, later analyses must not abort because of it
+        analysis_template::CANCEL_ANALYSIS.store(false, Ordering::Relaxed);
+    }
+    if !job.move_demos {
+        if let Err(e) = write_flagged_report(&job, &flagged_demos, scan_start, cancelled) {
+            progress
+                .failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("flagged demo list: {e}"));
+            progress.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    finish(None);
+}
+
 /// Maximum number of ticks listed per algorithm in the copied detections.
 const COPY_MAX_TICKS: usize = 20;
 
@@ -354,10 +804,12 @@ fn escape_markdown(text: &str) -> String {
 
 /// Formats detections as a compact markdown list: one block per player (most detections first)
 /// with the detection count per algorithm and the ticks of its first `COPY_MAX_TICKS` detections.
-/// Players in `reported_ids` get an "ALREADY MARKED" line at the top of their list.
+/// Players in `reported_ids` get an "ALREADY MARKED" line and players in `deleted_ids`
+/// (Steam account no longer exists) a "DELETED ACCOUNT" line at the top of their list.
 fn format_detections_markdown<'a>(
     detections: &HashMap<u64, Vec<Detection>>,
     reported_ids: &HashSet<u64>,
+    deleted_ids: &HashSet<u64>,
     player_name: impl Fn(u64) -> Option<&'a str>,
 ) -> String {
     let mut out = String::new();
@@ -374,6 +826,9 @@ fn format_detections_markdown<'a>(
         out.push_str(&format!("**{} - {}:**\n\n", escape_markdown(name), player));
         if reported_ids.contains(&player) {
             out.push_str("* ALREADY MARKED\n");
+        }
+        if deleted_ids.contains(&player) {
+            out.push_str("* DELETED ACCOUNT\n");
         }
         for (algorithm, mut ticks) in per_algorithm {
             ticks.sort_unstable();
@@ -568,7 +1023,10 @@ struct Gui {
     delete_replays_feedback: Option<(std::time::Instant, Result<usize, String>)>,
     #[cfg(feature = "experimental")]
     voice_export_feedback: Option<(std::time::Instant, Result<analysis_template::util::voice::VoiceExportSummary, String>)>,
+    // recording date
+    recording_date: analysis_template::recording_date_view::RecordingDateView,
     show_delete_replays_prompt: bool,
+    bulk_scan: BulkScanUi,
     save_feedback: Option<(std::time::Instant, Result<(), String>)>,
     prev_demo: Option<std::path::PathBuf>,
     next_demo: Option<std::path::PathBuf>,
@@ -630,7 +1088,7 @@ struct Gui {
     account_status: HashMap<u64, AccountStatus>,
     deleted_accounts: HashSet<u64>,
     existing_accounts: HashSet<u64>,
-    account_checker_send: std::sync::mpsc::Sender<u64>,
+    account_checker_send: std::sync::mpsc::Sender<AccountCheckRequest>,
     /// Lets the account checker thread repaint the UI when a lookup finishes after the analysis.
     account_checker_ctx: std::sync::Arc<std::sync::OnceLock<egui::Context>>,
     shared_reported_ids: std::sync::Arc<std::sync::RwLock<HashSet<u64>>>,
@@ -665,6 +1123,30 @@ impl Gui {
                 let _ = slot.set(update);
                 ctx.request_repaint();
             }
+        });
+    }
+
+    /// `--debug`: logs the TF2 folder search, file access and RCON related configs on a background
+    /// thread, so a slow drive or network folder does not hold the window up.
+    fn start_debug_diagnostics(&self) {
+        #[cfg(feature = "rcon")]
+        let password = match self.params.get("rcon").and_then(|p| p.get("password")) {
+            Some(Parameter::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        #[cfg(not(feature = "rcon"))]
+        let password: Option<String> = None;
+        #[cfg(feature = "rcon")]
+        debug_log!(
+            "RCON settings: live scanning={}, port={:?}",
+            matches!(self.params.get("rcon").and_then(|p| p.get("real_time_scanning")), Some(Parameter::Bool(true))),
+            self.params.get("rcon").and_then(|p| p.get("port")),
+        );
+        #[cfg(not(feature = "rcon"))]
+        debug_log!("RCON / live scanning: not part of this build");
+        let _ = std::thread::Builder::new().name("debug-diagnostics".to_string()).spawn(move || {
+            analysis_template::util::diagnostics::log_tf2_setup(password.as_deref());
+            debug_log!("--- Startup diagnostics finished ---");
         });
     }
 
@@ -997,6 +1479,9 @@ impl Gui {
             .or_insert(Parameter::Bool(false));
         // Kept in the stable build too, so saving there does not drop the setting.
         gen_params
+            .entry(Self::STEAM_API_KEY.to_string())
+            .or_insert(Parameter::String(String::new()));
+        gen_params
             .entry(Self::VOICE_GAP_KEY.to_string())
             .or_insert(Parameter::Float(Self::DEFAULT_VOICE_GAP_SECS));
         let tf2_dir =gen_params
@@ -1186,7 +1671,7 @@ impl Gui {
         };
 
         let (account_status_send, account_status_recv) = std::sync::mpsc::channel();
-        let (account_checker_send, account_checker_recv) = std::sync::mpsc::channel::<u64>();
+        let (account_checker_send, account_checker_recv) = std::sync::mpsc::channel::<AccountCheckRequest>();
         let shared_reported_ids = std::sync::Arc::new(std::sync::RwLock::new(initial_reported_ids.clone()));
         let account_checker_ctx = std::sync::Arc::new(std::sync::OnceLock::<egui::Context>::new());
 
@@ -1219,7 +1704,6 @@ impl Gui {
                             .unwrap_or_else(|| "unknown error".to_string());
                         Err(anyhow::anyhow!("The analysis crashed: {msg}"))
                     });
-                    analysis_template::set_detection_listener(None);
                     // A cancelled analysis must not make the next (live) scan abort as well
                     analysis_template::CANCEL_ANALYSIS.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = send.send(result);
@@ -1235,36 +1719,52 @@ impl Gui {
             std::thread::Builder::new()
                 .name("account-checker".to_string())
                 .spawn(move || {
-                    // The listener sends a player once per detection, so the same id arrives many
-                    // times. Resolved ids are never looked up again; failed ones (`Some(time)`) only
-                    // after a cooldown, otherwise every queued duplicate would trigger a request.
+                    // Every analysis and live scan queues all its flagged players again. Resolved
+                    // ids are never looked up again; failed ones (`Some(time)`) only after a
+                    // cooldown, otherwise every live scan would request them again.
                     let mut checked: HashMap<u64, Option<std::time::Instant>> = HashMap::new();
                     const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
                     const UNKNOWN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
                     let mut last_request: Option<std::time::Instant> = None;
                     let mut backoff: Option<std::time::Duration> = None;
-                    for id in account_checker_recv {
-                        if let Ok(guard) = reported.read() {
-                            if guard.contains(&id) {
-                                continue;
+                    while let Ok(request) = account_checker_recv.recv() {
+                        let AccountCheckRequest { mut ids, mut api_key } = request;
+                        // Requests queued meanwhile are handled together (one API request)
+                        while let Ok(more) = account_checker_recv.try_recv() {
+                            ids.extend(more.ids);
+                            api_key = more.api_key;
+                        }
+                        ids.sort_unstable();
+                        ids.dedup();
+                        let reported_now = reported.read().map(|g| g.clone()).unwrap_or_default();
+                        ids.retain(|id| {
+                            *id != 0
+                                && !reported_now.contains(id)
+                                && match checked.get(id) {
+                                    Some(None) => false,
+                                    Some(Some(failed_at)) => failed_at.elapsed() >= UNKNOWN_RETRY_AFTER,
+                                    None => true,
+                                }
+                        });
+                        let existing = existing_accounts_via_api(&ids, &mut api_key);
+                        for id in ids {
+                            let status = if existing.contains(&id) {
+                                AccountStatus::Exists
+                            } else {
+                                if let Some(wait) = last_request.and_then(|t| REQUEST_INTERVAL.checked_sub(t.elapsed())) {
+                                    std::thread::sleep(wait);
+                                }
+                                let status = check_steam_account(id, &mut backoff);
+                                last_request = Some(std::time::Instant::now());
+                                status
+                            };
+                            checked.insert(id, (status == AccountStatus::Unknown).then(std::time::Instant::now));
+                            if status_send.send((id, status)).is_err() {
+                                return;
                             }
-                        }
-                        match checked.get(&id) {
-                            Some(None) => continue,
-                            Some(Some(failed_at)) if failed_at.elapsed() < UNKNOWN_RETRY_AFTER => continue,
-                            _ => {}
-                        }
-                        if let Some(wait) = last_request.and_then(|t| REQUEST_INTERVAL.checked_sub(t.elapsed())) {
-                            std::thread::sleep(wait);
-                        }
-                        let status = check_steam_account(id, &mut backoff);
-                        last_request = Some(std::time::Instant::now());
-                        checked.insert(id, (status == AccountStatus::Unknown).then(std::time::Instant::now));
-                        if status_send.send((id, status)).is_err() {
-                            return;
-                        }
-                        if let Some(ctx) = repaint_ctx.get() {
-                            ctx.request_repaint();
+                            if let Some(ctx) = repaint_ctx.get() {
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 })
@@ -1289,7 +1789,10 @@ impl Gui {
             delete_replays_feedback: None,
             #[cfg(feature = "experimental")]
             voice_export_feedback: None,
+            // recording date
+            recording_date: analysis_template::recording_date_view::RecordingDateView::new(),
             show_delete_replays_prompt: false,
+            bulk_scan: BulkScanUi::new(),
             save_feedback: None,
             prev_demo: None,
             next_demo: None,
@@ -1543,6 +2046,26 @@ impl Gui {
     const SHOW_STRIP_KEY: &'static str = "show_strip_demo_button";
     const VOICE_GAP_KEY: &'static str = "voice_export_max_gap_seconds";
     const DEFAULT_VOICE_GAP_SECS: f32 = 1.0;
+    /// Steam Web API key, used by the recording date estimate to look up item drops.
+    const STEAM_API_KEY: &'static str = "steam_api_key";
+
+    fn steam_api_key(&self) -> String {
+        match self.params.get("general_settings").and_then(|g| g.get(Self::STEAM_API_KEY)) {
+            Some(Parameter::String(s)) => s.trim().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Queues the players shown in the results (`self.detections`, already through the sliding
+    /// window filter) for the deleted account check; already resolved ones are skipped there.
+    fn queue_account_checks(&self, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.detections.keys().copied().filter(|&p| p != 0).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let _ = self.account_checker_ctx.set(ctx.clone());
+        let _ = self.account_checker_send.send(AccountCheckRequest { ids, api_key: self.steam_api_key() });
+    }
 
     fn copy_detailed_detections(&self) -> bool {
         matches!(
@@ -1895,6 +2418,164 @@ impl Gui {
     }
 
 
+    /// Opens the bulk scan modal, filling the folder from the TF2 demos folder unless the user
+    /// picked another one this session.
+    fn open_bulk_scan(&mut self) {
+        let bulk = &mut self.bulk_scan;
+        if !bulk.is_running() && (!bulk.dir_edited || bulk.dir.trim().is_empty()) {
+            bulk.dir = analysis_template::util::helpers::find_default_tf2_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            bulk.dir_edited = false;
+        }
+        bulk.open = true;
+    }
+
+    fn start_bulk_scan(&mut self, ctx: &egui::Context) {
+        let job = BulkScanJob {
+            dir: std::path::PathBuf::from(self.bulk_scan.dir.trim()),
+            algos: self.algos.clone(),
+            params: self.params.clone(),
+            reported_ids: self.reported_ids.clone(),
+            ignore_marked: self.bulk_scan.ignore_marked,
+            ignore_deleted: self.bulk_scan.ignore_deleted,
+            move_demos: self.bulk_scan.move_demos,
+            valve_only: self.bulk_scan.valve_only,
+            known_accounts: self.account_status.clone(),
+            steam_api_key: self.steam_api_key(),
+        };
+        let progress = std::sync::Arc::new(BulkScanProgress::default());
+        self.bulk_scan.progress = Some(progress.clone());
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bulk-scan".to_string())
+            .spawn({
+                let progress = progress.clone();
+                move || run_bulk_scan(job, progress, ctx)
+            });
+        if let Err(e) = spawned {
+            *progress.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Failed to start the scan: {e}"));
+            progress.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn show_bulk_scan_modal(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if !self.bulk_scan.open {
+            return;
+        }
+        let running = self.bulk_scan.is_running();
+        let mut start = false;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new("bulk_scan_modal")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Bulk scan");
+            ui.label("Analyses every demo directly in the folder with the current settings.");
+            ui.add_space(6.0);
+            let bulk = &mut self.bulk_scan;
+            ui.add_enabled_ui(!running, |ui| {
+                ui.checkbox(&mut bulk.ignore_deleted, "Ignore deleted accounts")
+                    .on_hover_text("Detections on players whose Steam account no longer exists do not flag a demo");
+                ui.checkbox(&mut bulk.ignore_marked, "Ignore marked cheaters")
+                    .on_hover_text("Detections on players already in reported_ids.txt do not flag a demo");
+                ui.checkbox(&mut bulk.move_demos, "Move demos")
+                    .on_hover_text("Move each demo into the 'sus' or 'clean' subfolder. When off, demos stay where they are and the flagged ones are saved with their flag count to a text file next to the analyser.");
+                ui.checkbox(&mut bulk.valve_only, "Valve servers only")
+                    .on_hover_text("Demos from non-Valve servers are not analysed and count as clean");
+                ui.horizontal(|ui| {
+                    ui.label("Demo folder");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut bulk.dir)
+                            .desired_width(230.0)
+                            .hint_text("Folder with .dem files"),
+                    );
+                    if edit.changed() {
+                        bulk.dir_edited = true;
+                    }
+                    edit.on_hover_text("Defaults to the TF2 demos folder. Changing it here is not saved to params.json.");
+                    if ui.button("Browse...").clicked() {
+                        let mut dialog = rfd::FileDialog::new();
+                        if std::path::Path::new(bulk.dir.trim()).is_dir() {
+                            dialog = dialog.set_directory(bulk.dir.trim());
+                        }
+                        if let Some(path) = dialog.pick_folder() {
+                            bulk.dir = path.to_string_lossy().into_owned();
+                            bulk.dir_edited = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(progress) = &bulk.progress {
+                let total = progress.total.load(Ordering::Relaxed);
+                let done = progress.done.load(Ordering::Relaxed);
+                let flagged = progress.flagged.load(Ordering::Relaxed);
+                let failed = progress.failed.load(Ordering::Relaxed);
+                let error = progress.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else {
+                    let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total} demos")));
+                    let state = if running {
+                        ""
+                    } else if progress.cancel.load(Ordering::Relaxed) {
+                        " (cancelled)"
+                    } else {
+                        " (finished)"
+                    };
+                    ui.label(format!("Flagged demos: {flagged}{state}"));
+                    let non_valve = progress.non_valve.load(Ordering::Relaxed);
+                    if non_valve > 0 {
+                        ui.label(format!("Skipped non-Valve servers: {non_valve} (counted as clean)"));
+                    }
+                    if failed > 0 {
+                        let failures = progress.failures.lock().unwrap_or_else(|e| e.into_inner());
+                        let shown = failures.iter().take(20).join("\n");
+                        let more = failures.len().saturating_sub(20);
+                        let tip = if more > 0 { format!("{shown}\n... and {more} more") } else { shown };
+                        ui.label(format!("Failed: {failed} (left in place)")).on_hover_text(tip);
+                    }
+                }
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal(|ui| {
+                if running {
+                    let cancelling = bulk.progress.as_ref().is_some_and(|p| p.cancel.load(Ordering::Relaxed));
+                    let text = if cancelling { "Cancelling..." } else { "Cancel" };
+                    if ui.add_enabled(!cancelling, egui::Button::new(text)).clicked() {
+                        if let Some(p) = &bulk.progress {
+                            p.cancel.store(true, Ordering::Relaxed);
+                            // Aborts the demos being analysed right now
+                            analysis_template::CANCEL_ANALYSIS.store(true, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    let dir_ok = std::path::Path::new(bulk.dir.trim()).is_dir();
+                    if ui
+                        .add_enabled(dir_ok && !self.processing, egui::Button::new("Start"))
+                        .on_disabled_hover_text("Select an existing demo folder")
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+            });
+        });
+        // Escape / clicking outside closes the modal, but not while scanning
+        if close || (response.should_close() && !running) {
+            self.bulk_scan.open = false;
+        }
+        if start {
+            self.start_bulk_scan(ctx);
+        }
+    }
+
     fn analyse(&mut self, ctx: &egui::Context) {
         if self.file.is_none() {
             return;
@@ -1915,11 +2596,12 @@ impl Gui {
 
         let general_settings = GeneralSettings::from_config(&self.params);
         let file = self.file.clone().unwrap();
+        // recording date
+        self.recording_date.request(&file, &self.steam_api_key(), ctx);
         let send = self.send.clone();
         analysis_template::reset_progress(1);
         analysis_template::CANCEL_ANALYSIS.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = self.account_checker_ctx.set(ctx.clone());
-        analysis_template::set_detection_listener(Some(self.account_checker_send.clone()));
         self.analysis_error = None;
         self.cancel_requested = false;
 
@@ -2027,6 +2709,7 @@ impl Gui {
                             for det in &analyser.detections {
                                 self.detections.entry(det.player).or_default().push(det.clone());
                             }
+                            self.queue_account_checks(ctx);
                             analyser.print_detection_summary();
                             #[cfg(feature = "rcon")]
                             if live_rescan {
@@ -2105,12 +2788,7 @@ impl Gui {
                                 self.detections.entry(det.player).or_default().push(det.clone());
                             }
                         }
-                        // Live scans run without the detection listener; queue the flagged players
-                        // for the account check here (already resolved ones are skipped).
-                        let _ = self.account_checker_ctx.set(ctx.clone());
-                        for &player in self.detections.keys().filter(|&&p| p != 0) {
-                            let _ = self.account_checker_send.send(player);
-                        }
+                        self.queue_account_checks(ctx);
                         let now = chrono::Local::now().format("%H:%M:%S");
                         self.rt_status_message = if count > 0 {
                             if alerts_sent {
@@ -2159,7 +2837,7 @@ impl Gui {
 
         #[allow(unused_mut)]
         let mut has_open_subwindow =
-            self.header_window.is_open || self.playerlist_window.is_open || self.chat_window.is_open;
+            self.header_window.is_open || self.playerlist_window.is_open || self.chat_window.is_open || self.bulk_scan.open;
         #[cfg(feature = "tf2bd")]
         {
             has_open_subwindow |= self.tf2bd.any_modal_open();
@@ -2342,6 +3020,8 @@ impl Gui {
                                 "use old replay conversion",
                                 "show strip demo button",
                                 "tf2 folder override",
+                                "steam api key",
+                                "recording date",
                                 "ui scale",
                                 "zoom",
                                 "custom colors",
@@ -2411,6 +3091,20 @@ impl Gui {
                                     });
                                 }
                             }
+                            // deleted account checks, recording date
+                            if let Some(Parameter::String(key)) = gen_params.get_mut(Self::STEAM_API_KEY) {
+                                if search_matches(&["steam api key", "recording date", "deleted accounts"]) {
+                                    #[cfg(feature = "experimental")]
+                                    const KEY_TOOLTIP: &str = "Used for the deleted account checks of flagged players (avoids the Steam community rate limit) and to look up items found during the match in the finders' backpacks, which dates a demo more precisely. Without a key the accounts are checked through their community profiles and the date comes from trade holds and item IDs only. Get a key at steamcommunity.com/dev/apikey.";
+                                    #[cfg(not(feature = "experimental"))]
+                                    const KEY_TOOLTIP: &str = "Used for the deleted account checks of flagged players, which avoids the Steam community rate limit. Without a key the accounts are checked through their community profiles. Get a key at steamcommunity.com/dev/apikey.";
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(key).password(true).desired_width(190.0).hint_text("Steam Web API key (optional)"))
+                                            .on_hover_text(KEY_TOOLTIP);
+                                        ui.label(setting_label(gs, Self::STEAM_API_KEY, "Steam API key"));
+                                    });
+                                }
+                            }
                             if let Some(Parameter::String(dir)) = gen_params.get_mut(Self::TF2_DIR_KEY) {
                                 if search_matches(&["tf2 folder override"]) {
                                     ui.horizontal(|ui| {
@@ -2443,6 +3137,10 @@ impl Gui {
                                             analysis_template::util::helpers::set_tf2_dir_override(Some(
                                                 std::path::PathBuf::from(dir.as_str()),
                                             ));
+                                            debug_log!(
+                                                "TF2 folder setting changed to {dir:?}, resolves to {:?}",
+                                                analysis_template::util::helpers::find_default_tf2_dir()
+                                            );
                                         }
                                     });
                                 }
@@ -2817,7 +3515,7 @@ impl Gui {
                         let (extension, contents) = if self.copy_detailed_detections() {
                             ("json", format_detections_json(&self.detections, |id| self.get_player_name(id)))
                         } else {
-                            ("md", format_detections_markdown(&self.detections, &self.reported_ids, |id| self.get_player_name(id)))
+                            ("md", format_detections_markdown(&self.detections, &self.reported_ids, &self.deleted_accounts, |id| self.get_player_name(id)))
                         };
                         let demo_stem = self
                             .file
@@ -2851,7 +3549,7 @@ impl Gui {
                         let (extension, markdown) = if detailed {
                             ("json", format_detections_json(&self.detections, |id| self.get_player_name(id)))
                         } else {
-                            ("md", format_detections_markdown(&self.detections, &self.reported_ids, |id| self.get_player_name(id)))
+                            ("md", format_detections_markdown(&self.detections, &self.reported_ids, &self.deleted_accounts, |id| self.get_player_name(id)))
                         };
                         let demo_stem = self
                             .file
@@ -2926,8 +3624,9 @@ impl Gui {
                 });
             });
             ui.add_space(4.0);
-            ui.add_enabled_ui(self.file.is_some() && !self.processing, |ui| {
-                ui.horizontal(|ui| {
+            let demo_buttons_enabled = self.file.is_some() && !self.processing;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(demo_buttons_enabled, |ui| {
                     if ui.add_enabled(self.prev_demo.is_some(), egui::Button::new("Previous demo")).clicked() {
                         self.update_adjacent_demos();
                         if let Some(prev_path) = self.prev_demo.clone() {
@@ -3015,6 +3714,16 @@ impl Gui {
                     if delete_btn.clicked() {
                         self.show_delete_replays_prompt = true;
                     }
+                });
+                // Usable without a loaded demo, so it sits outside the demo buttons' enabled scope
+                if ui
+                    .add_enabled(!self.processing, egui::Button::new("Bulk scan"))
+                    .on_hover_text("Analyse every demo in a folder and sort them into 'sus' and 'clean' subfolders")
+                    .clicked()
+                {
+                    self.open_bulk_scan();
+                }
+                ui.add_enabled_ui(demo_buttons_enabled, |ui| {
                     if self.show_strip_demo_button() {
                     let strip_btn_text = match &self.strip_feedback {
                         Some((t, Ok(count))) if t.elapsed().as_secs_f32() < 1.5 => {
@@ -3158,7 +3867,16 @@ impl Gui {
                 ui.add_space(4.0);
             }
             if let Some(p) = &self.file {
-                ui.heading(p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                // recording date: shown right-aligned on the file name row
+                let right_edge = ui.ctx().screen_rect().max.x - 8.0;
+                let width = (right_edge - ui.cursor().min.x).max(50.0);
+                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.heading(name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.recording_date.show(ui);
+                    });
+                });
                 ui.label("Doubleclick steamid to open profile");
             }
             ui.separator();
@@ -3389,6 +4107,8 @@ impl Gui {
             }
         }
 
+        self.show_bulk_scan_modal(ctx);
+
         if self.show_delete_replays_prompt {
             egui::Window::new("Delete all replays")
                 .collapsible(false)
@@ -3485,13 +4205,14 @@ mod tests {
             _ => None,
         };
         let reported: HashSet<u64> = [1].into_iter().collect();
-        let md = format_detections_markdown(&detections, &reported, names);
+        let deleted: HashSet<u64> = [3].into_iter().collect();
+        let md = format_detections_markdown(&detections, &reported, &deleted, names);
         let ticks_20 = (0..20).map(|i| (i * 10).to_string()).collect::<Vec<_>>().join(", ");
         let expected = format!(
             "**Unknown - 2:**\n\n* bhop_a (25) - {ticks_20}\n\n\
              **ANGRY\\_TOBUSCUS - 1:**\n\n* ALREADY MARKED\n* autostrafe (3) - 2186, 12514, 15261\n\
              * fidoo/psilent5 (2) - 3228, 4089\n\n\
-             **Unknown - 3:**\n\n* x (1) - 5\n"
+             **Unknown - 3:**\n\n* DELETED ACCOUNT\n* x (1) - 5\n"
         );
         assert_eq!(md, expected);
     }

@@ -30,7 +30,7 @@ pub struct RecorderInfo {
 }
 
 #[derive(Default)]
-struct RecorderFinder {
+pub(crate) struct RecorderFinder {
     nick: String,
     /// Entity index of the recording client (player_slot + 1).
     entity: Option<u32>,

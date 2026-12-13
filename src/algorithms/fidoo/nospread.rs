@@ -5,7 +5,7 @@ use serde_json::json;
 use steamid_ng::SteamID;
 use tf_demo_parser::demo::message::packetentities::EntityId;
 use tf_demo_parser::demo::message::Message;
-use tf_demo_parser::demo::sendprop::SendPropIdentifier;
+use tf_demo_parser::demo::sendprop::{SendProp, SendPropIdentifier};
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
@@ -254,19 +254,27 @@ impl CorrSums {
     }
 }
 
-/// The four correlations (yaw/pitch excursion vs both pellet models) of the seed samples.
+/// Small seed offsets tested to tolerate 1–2 tick `playerperf` / `NoSpreadOffset` miscalibration (`0` first so exact wins ties).
+const SEED_OFFSETS: [i32; 5] = [0, -1, 1, -2, 2];
+
+/// The four correlations (yaw/pitch excursion vs both pellet models) across `SEED_OFFSETS`.
 #[derive(Default, Clone, Copy, Debug)]
 struct SeedSums {
-    amalgam: [CorrSums; 2],
-    first: [CorrSums; 2],
+    amalgam: [[CorrSums; 2]; SEED_OFFSETS.len()],
+    first: [[CorrSums; 2]; SEED_OFFSETS.len()],
 }
 
 impl SeedSums {
-    fn add(&mut self, s: &SeedSample, sign: f64) {
-        self.amalgam[0].add(s.exc_yaw, s.amalgam.0, sign);
-        self.amalgam[1].add(s.exc_pitch, s.amalgam.1, sign);
-        self.first[0].add(s.exc_yaw, s.first.0, sign);
-        self.first[1].add(s.exc_pitch, s.first.1, sign);
+    fn add(&mut self, exc_yaw: f32, exc_pitch: f32, seed: i32, bullets: u32, spread_deg: f32) {
+        for (idx, &offset) in SEED_OFFSETS.iter().enumerate() {
+            let s = seed.wrapping_add(offset);
+            let amalgam = amalgam_corrected_spread(s, bullets);
+            let first = bullet_spread(s);
+            self.amalgam[idx][0].add(exc_yaw, amalgam.0 * spread_deg, 1.0);
+            self.amalgam[idx][1].add(exc_pitch, amalgam.1 * spread_deg, 1.0);
+            self.first[idx][0].add(exc_yaw, first.0 * spread_deg, 1.0);
+            self.first[idx][1].add(exc_pitch, first.1 * spread_deg, 1.0);
+        }
     }
 }
 
@@ -328,11 +336,49 @@ const SERIES_GAP_TICKS: u32 = 20;
 const IDLE_CLEARANCE_TICKS: u32 = 15;
 const IDLE_SPACING_TICKS: u32 = 7;
 /// Bullets are paired with updates once this many ticks have passed.
-const SEED_EVAL_DELAY: u32 = 4;
+const SEED_EVAL_DELAY: u32 = 8;
 /// Shots after a longer pause fire a perfectly accurate first bullet, which no cheat corrects
 /// (FX_FireBullets: 0.25 s for multi-pellet weapons, 1.25 s for single bullets).
 const PERFECT_GAP_MULTI: u32 = 17;
 const PERFECT_GAP_SINGLE: u32 = 83;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FireBulletsState {
+    player: u32,
+    seed: i32,
+    spread: f32,
+    weapon_id: Option<u32>,
+}
+
+/// Decodes a `CTEFireBullets` temp entity against the previous `CTEFireBullets` state in the same message (or zero baseline).
+fn decode_fire_bullets_props(prev: Option<FireBulletsState>, props: &[SendProp]) -> FireBulletsState {
+    const BULLETS_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iPlayer");
+    const BULLETS_SEED: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iSeed");
+    const BULLETS_SPREAD: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_flSpread");
+    const BULLETS_WEAPON: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iWeaponID");
+
+    let mut state = prev.unwrap_or_default();
+    for prop in props {
+        if prop.identifier == BULLETS_PLAYER {
+            if let Ok(id) = i64::try_from(&prop.value) {
+                state.player = id as u32;
+            }
+        } else if prop.identifier == BULLETS_SEED {
+            if let Ok(seed) = i64::try_from(&prop.value) {
+                state.seed = seed as i32;
+            }
+        } else if prop.identifier == BULLETS_SPREAD {
+            if let Ok(spread) = f32::try_from(&prop.value) {
+                state.spread = spread;
+            }
+        } else if prop.identifier == BULLETS_WEAPON {
+            if let Ok(wep) = i64::try_from(&prop.value) {
+                state.weapon_id = Some(wep as u32);
+            }
+        }
+    }
+    state
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Shot {
@@ -347,15 +393,6 @@ impl Shot {
     fn spread_degrees(&self) -> f32 {
         self.spread.filter(|s| *s > 0.0).unwrap_or(self.weapon.default_spread).to_degrees()
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SeedSample {
-    exc_yaw: f32,
-    exc_pitch: f32,
-    // Predicted compensation (degrees) for Amalgam's pellet and for the first pellet (RijiN).
-    amalgam: (f32, f32),
-    first: (f32, f32),
 }
 
 /// One networked state of the player's eye angles.
@@ -479,12 +516,14 @@ struct PlayerTracker {
 }
 
 impl PlayerTracker {
-    fn seed_z(&self) -> (f64, &'static str) {
-        let mut best = (f64::NEG_INFINITY, "closest_to_average");
-        for (model, sums) in [("closest_to_average", self.seed_sums.amalgam), ("first_bullet", self.seed_sums.first)] {
-            let z = (sums[0].correlation_z().1 + sums[1].correlation_z().1) / std::f64::consts::SQRT_2;
-            if z > best.0 {
-                best = (z, model);
+    fn seed_z(&self) -> (f64, &'static str, i32) {
+        let mut best = (f64::NEG_INFINITY, "closest_to_average", 0);
+        for (model, by_offset) in [("closest_to_average", &self.seed_sums.amalgam), ("first_bullet", &self.seed_sums.first)] {
+            for (&offset, sums) in SEED_OFFSETS.iter().zip(by_offset.iter()) {
+                let z = (sums[0].correlation_z().1 + sums[1].correlation_z().1) / std::f64::consts::SQRT_2;
+                if z > best.0 {
+                    best = (z, model, offset);
+                }
             }
         }
         best
@@ -493,12 +532,59 @@ impl PlayerTracker {
 
 /// The deltas into and out of the middle of three consecutive updates, as excursion (yaw, pitch).
 fn excursion(a: &AngleUpdate, b: &AngleUpdate, c: &AngleUpdate) -> Option<(f32, f32)> {
-    if b.sim - a.sim > MAX_UPDATE_GAP || c.sim - b.sim > MAX_UPDATE_GAP {
+    if b.sim < a.sim || c.sim < b.sim || b.sim - a.sim > MAX_UPDATE_GAP || c.sim - b.sim > MAX_UPDATE_GAP {
         return None;
     }
     let d1 = (wrap_degrees(b.yaw - a.yaw), b.pitch - a.pitch);
     let d2 = (wrap_degrees(c.yaw - b.yaw), c.pitch - b.pitch);
     Some(((d1.0 - d2.0) / 2.0, (d1.1 - d2.1) / 2.0))
+}
+
+/// Excursion across a held 2-update plateau (jump out `a->b`, hold `b->c`, return `c->d`).
+fn plateau_excursion(a: &AngleUpdate, b: &AngleUpdate, c: &AngleUpdate, d: &AngleUpdate) -> Option<(f32, f32)> {
+    if b.sim < a.sim
+        || c.sim < b.sim
+        || d.sim < c.sim
+        || b.sim - a.sim > MAX_UPDATE_GAP
+        || c.sim - b.sim > MAX_UPDATE_GAP
+        || d.sim - c.sim > MAX_UPDATE_GAP
+    {
+        return None;
+    }
+    let d1 = (wrap_degrees(b.yaw - a.yaw), b.pitch - a.pitch);
+    let d2 = (wrap_degrees(c.yaw - b.yaw), c.pitch - b.pitch);
+    let d3 = (wrap_degrees(d.yaw - c.yaw), d.pitch - c.pitch);
+    let h1 = d1.0.hypot(d1.1);
+    let h2 = d2.0.hypot(d2.1);
+    let h3 = d3.0.hypot(d3.1);
+    if h1 >= 0.5 && h3 >= 0.5 && h2 <= 0.35 * h1.min(h3) && (d1.0 * d3.0 + d1.1 * d3.1) < 0.0 {
+        Some(((d1.0 - d3.0) / 2.0, (d1.1 - d3.1) / 2.0))
+    } else {
+        None
+    }
+}
+
+/// Excursion at update `i`, upgrading to a 2-update held plateau if one spans `i`.
+fn excursion_at(u: &VecDeque<AngleUpdate>, i: usize) -> Option<(f32, f32)> {
+    let mut best = excursion(&u[i - 1], &u[i], &u[i + 1])?;
+    let mut best_h = best.0.hypot(best.1);
+    if i + 2 < u.len() {
+        if let Some(p) = plateau_excursion(&u[i - 1], &u[i], &u[i + 1], &u[i + 2]) {
+            let h = p.0.hypot(p.1);
+            if h > best_h {
+                best = p;
+                best_h = h;
+            }
+        }
+    }
+    if i >= 2 {
+        if let Some(p) = plateau_excursion(&u[i - 2], &u[i - 1], &u[i], &u[i + 1]) {
+            if p.0.hypot(p.1) > best_h {
+                best = p;
+            }
+        }
+    }
+    Some(best)
 }
 
 /// A series that passed every series test, waiting for the player-level confirmation.
@@ -573,7 +659,7 @@ impl NoSpread {
             0.0
         };
         let p = binomial_sf(k, n, idle_rate.max(min_idle_rate as f64));
-        let (seed_z, model) = tracker.seed_z();
+        let (seed_z, model, seed_offset) = tracker.seed_z();
         let seeded = tracker.seed_shots >= min_seed_shots && seed_z >= min_seed_z as f64;
         if p > max_p as f64 && !seeded {
             return;
@@ -624,6 +710,7 @@ impl NoSpread {
                 "log10_p_value": (log10_p * 10.0).round() / 10.0,
                 "seed_z_score": if tracker.seed_shots >= 4 { Some((seed_z * 10.0).round() / 10.0) } else { None },
                 "seed_model": model,
+                "seed_offset": if tracker.seed_shots >= 4 { Some(seed_offset) } else { None },
             }),
         };
         self.candidates.push(Candidate { player: sid, log10_p, seeded, detection });
@@ -702,21 +789,11 @@ impl NoSpread {
             let u = &tracker.updates;
             let best = (1..u.len().saturating_sub(1))
                 .filter(|&i| u[i].tick == shot.tick)
-                .filter_map(|i| excursion(&u[i - 1], &u[i], &u[i + 1]))
+                .filter_map(|i| excursion_at(u, i))
                 .max_by(|x, y| (x.0.hypot(x.1)).total_cmp(&y.0.hypot(y.1)));
             let Some((exc_yaw, exc_pitch)) = best else { continue };
             let spread_deg = shot.spread_degrees();
-            let first = bullet_spread(seed);
-            let amalgam = amalgam_corrected_spread(seed, shot.weapon.bullets);
-            tracker.seed_sums.add(
-                &SeedSample {
-                    exc_yaw,
-                    exc_pitch,
-                    amalgam: (amalgam.0 * spread_deg, amalgam.1 * spread_deg),
-                    first: (first.0 * spread_deg, first.1 * spread_deg),
-                },
-                1.0,
-            );
+            tracker.seed_sums.add(exc_yaw, exc_pitch, seed, shot.weapon.bullets, spread_deg);
             tracker.seed_shots += 1;
         }
     }
@@ -766,56 +843,41 @@ impl<'a> CheatAlgorithm<'a> for NoSpread {
         self.jg.on_message(message, state, parser_state, tick);
 
         if let Message::TempEntities(msg) = message {
+            // Source delta-encodes consecutive TempEntities of the same class against the previous
+            // event (and the first event of a class against an all-zero baseline).
+            let mut prev_fb: Option<FireBulletsState> = None;
             for event in &msg.events {
                 let class = &parser_state.server_classes[usize::from(event.class_id)].name;
                 if class.as_str() != "CTEFireBullets" {
+                    prev_fb = None;
                     continue;
                 }
-                const BULLETS_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iPlayer");
-                const BULLETS_SEED: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iSeed");
-                const BULLETS_SPREAD: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_flSpread");
-                const BULLETS_WEAPON: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iWeaponID");
-
-                let mut player_opt = None;
-                let mut seed_opt = None;
-                let mut spread_opt = None;
-                let mut weapon_opt = None;
-
-                for prop in &event.props {
-                    if prop.identifier == BULLETS_PLAYER {
-                        if let Ok(id) = i64::try_from(&prop.value) {
-                            player_opt = Some(id as u32);
-                        }
-                    } else if prop.identifier == BULLETS_SEED {
-                        if let Ok(seed) = i64::try_from(&prop.value) {
-                            seed_opt = Some(seed as i32);
-                        }
-                    } else if prop.identifier == BULLETS_SPREAD {
-                        if let Ok(spread) = f32::try_from(&prop.value) {
-                            spread_opt = Some(spread);
-                        }
-                    } else if prop.identifier == BULLETS_WEAPON {
-                        if let Ok(wep) = i64::try_from(&prop.value) {
-                            weapon_opt = Some(wep as u32);
-                        }
-                    }
+                if prev_fb.is_none() && event.props.is_empty() {
+                    continue;
                 }
+                let fb = decode_fire_bullets_props(prev_fb, &event.props);
+                prev_fb = Some(fb);
 
-                let Some(player_raw) = player_opt else { continue };
-                let Some(sid) = resolve_player_sid(player_raw, state) else { continue };
-                let weapon_name = if weapon_opt.is_none() {
+                let Some(sid) = resolve_player_sid(fb.player, state) else { continue };
+                let weapon_name = if fb.weapon_id.is_none() {
                     state
                         .players
                         .iter()
-                        .find(|p| p.entity == EntityId::from(player_raw + 1))
+                        .find(|p| p.entity == EntityId::from(fb.player + 1))
                         .map(|p| state.get_player_weapon(p))
                         .unwrap_or_default()
                 } else {
                     String::new()
                 };
                 // Shots from weapons without spread (e.g. sniper rifles) are not evaluated.
-                let Some(weapon) = get_weapon_spread_info(weapon_opt, &weapon_name) else { continue };
-                let shot = Shot { tick: tick.into(), seed: seed_opt, spread: spread_opt, weapon, weapon_id: weapon_opt };
+                let Some(weapon) = get_weapon_spread_info(fb.weapon_id, &weapon_name) else { continue };
+                let shot = Shot {
+                    tick: tick.into(),
+                    seed: Some(fb.seed),
+                    spread: (fb.spread > 0.0).then_some(fb.spread),
+                    weapon,
+                    weapon_id: fb.weapon_id,
+                };
                 let tracker = self.trackers.entry(sid).or_default();
                 tracker.recent_shot_ticks.push_back(shot.tick);
                 while tracker.recent_shot_ticks.len() > 32 {
@@ -1059,5 +1121,90 @@ mod tests {
             removed.add(p.0 + 0.1 * ((i % 5) as f32 - 2.0), p.0, -1.0);
         }
         assert_eq!(removed.correlation_z(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn test_seed_offsets_detect_shifted_sync_and_prefer_zero_on_tie() {
+        let mut tracker_exact = PlayerTracker::default();
+        let mut tracker_plus1 = PlayerTracker::default();
+        let mut tracker_minus2 = PlayerTracker::default();
+        let spread_deg = 4.5f32;
+        for i in 0..40 {
+            let s = (i * 5) as i32;
+            let exact = amalgam_corrected_spread(s, 4);
+            tracker_exact.seed_sums.add(exact.0 * spread_deg, exact.1 * spread_deg, s, 4, spread_deg);
+            let p1 = amalgam_corrected_spread(s + 1, 4);
+            tracker_plus1.seed_sums.add(p1.0 * spread_deg, p1.1 * spread_deg, s, 4, spread_deg);
+            let m2 = amalgam_corrected_spread(s - 2, 4);
+            tracker_minus2.seed_sums.add(m2.0 * spread_deg, m2.1 * spread_deg, s, 4, spread_deg);
+        }
+        let (z0, model0, off0) = tracker_exact.seed_z();
+        assert!(z0 > 6.0 && model0 == "closest_to_average" && off0 == 0);
+        let (z1, _, off1) = tracker_plus1.seed_z();
+        assert!(z1 > 6.0 && off1 == 1);
+        let (z2, _, off2) = tracker_minus2.seed_z();
+        assert!(z2 > 6.0 && off2 == -2);
+    }
+
+    #[test]
+    fn test_excursion_at_handles_two_update_plateau_and_ignores_step() {
+        // Held 2-update plateau at ticks 2 and 3 (+2.0 deg yaw, -1.4 deg pitch).
+        let u = updates(&[
+            (0, 0.0, 0.0),
+            (1, 0.0, 0.0),
+            (2, -1.4, 2.0),
+            (3, -1.4, 2.0),
+            (4, 0.0, 0.0),
+            (5, 0.0, 0.0),
+        ]);
+        let fwd = excursion_at(&u, 2).unwrap();
+        let bwd = excursion_at(&u, 3).unwrap();
+        assert!((fwd.0 - 2.0).abs() < 1e-4 && (fwd.1 + 1.4).abs() < 1e-4);
+        assert!((bwd.0 - 2.0).abs() < 1e-4 && (bwd.1 + 1.4).abs() < 1e-4);
+
+        // Non-returning step must not be upgraded to a plateau.
+        let step = updates(&[
+            (0, 0.0, 0.0),
+            (1, 0.0, 0.0),
+            (2, 0.0, 2.0),
+            (3, 0.0, 2.0),
+            (4, 0.0, 2.0),
+        ]);
+        let e = excursion_at(&step, 2).unwrap();
+        assert!((e.0 - 1.0).abs() < 1e-4 && e.1.abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_decode_fire_bullets_props_carries_delta_fields() {
+        use tf_demo_parser::demo::sendprop::SendPropValue;
+        let p = |name: &'static str, val: SendPropValue| SendProp {
+            index: 0,
+            identifier: SendPropIdentifier::new("DT_TEFireBullets", name),
+            value: val,
+            bit_pos: 0,
+            bit_len: 0,
+        };
+        // First event omits m_iSeed (0) and m_iPlayer (0) against the zero baseline.
+        let first = decode_fire_bullets_props(
+            None,
+            &[
+                p("m_flSpread", SendPropValue::Float(0.078)),
+                p("m_iWeaponID", SendPropValue::Integer(18)),
+            ],
+        );
+        assert_eq!(first.player, 0);
+        assert_eq!(first.seed, 0);
+        assert!((first.spread - 0.078).abs() < 1e-6);
+        assert_eq!(first.weapon_id, Some(18));
+
+        // Second event in same message only updates player, omitting identical seed/spread/weapon.
+        let second = decode_fire_bullets_props(
+            Some(first),
+            &[p("m_iPlayer", SendPropValue::Integer(3))],
+        );
+        assert_eq!(second.player, 3);
+        assert_eq!(second.seed, 0);
+        assert!((second.spread - 0.078).abs() < 1e-6);
+        assert_eq!(second.weapon_id, Some(18));
     }
 }

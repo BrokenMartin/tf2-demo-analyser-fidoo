@@ -562,7 +562,7 @@ impl MlAimbot {
                 ("enabled".to_string(), Parameter::Bool(true)),
                 ("min_score".to_string(), Parameter::Float(0.33)),
                 ("min_hits".to_string(), Parameter::Int(5)),
-                ("max_detections".to_string(), Parameter::Int(3)),
+                ("max_detections".to_string(), Parameter::Int(20)),
             ]),
             jg: JankGuard::default(),
             history: FxHashMap::default(),

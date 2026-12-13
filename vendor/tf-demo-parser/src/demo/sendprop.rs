@@ -1221,12 +1221,26 @@ impl schemars::JsonSchema for SendPropIdentifier {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Display, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Display, Serialize, Deserialize)]
 #[display("{index} = {value}")]
 pub struct SendProp {
     pub index: u32,
     pub identifier: SendPropIdentifier,
     pub value: SendPropValue,
+    /// Bit offset of the encoded value inside the `svc_PacketEntities` data stream (0 when the
+    /// prop did not come from a packet payload, e.g. a static baseline).
+    #[serde(skip)]
+    pub bit_pos: u32,
+    /// Width of the encoded value in bits (0 when unknown).
+    #[serde(skip)]
+    pub bit_len: u32,
+}
+
+impl PartialEq for SendProp {
+    fn eq(&self, other: &Self) -> bool {
+        // Positions are layout metadata, not part of the prop's identity.
+        self.index == other.index && self.identifier == other.identifier && self.value == other.value
+    }
 }
 
 impl Debug for SendProp {

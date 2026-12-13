@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod scanner;
+pub mod setup;
 pub mod vote_notifier;
 
 pub use client::*;

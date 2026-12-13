@@ -32,6 +32,7 @@ pub mod algorithms {
 pub mod util {
     pub mod archive;
     pub mod bsp;
+    pub mod bulk_compress;
     pub mod datatable_validator;
     pub mod debug_log;
     pub mod diagnostics;

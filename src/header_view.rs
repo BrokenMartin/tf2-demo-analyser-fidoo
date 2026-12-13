@@ -7,8 +7,8 @@ use eframe::egui;
 use tf_demo_parser::demo::header::Header;
 use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::packet::Packet;
-use tf_demo_parser::demo::parser::RawPacketStream;
-use tf_demo_parser::{Demo, ParserState};
+use tf_demo_parser::demo::parser::{DemoHandler, RawPacketStream};
+use tf_demo_parser::Demo;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HeaderData {
@@ -19,6 +19,8 @@ pub struct HeaderData {
     pub server: String,
     pub server_name: String,
     pub nick: String,
+    #[serde(default)]
+    pub recorder_steam_id: Option<u64>,
     pub map: String,
     pub game: String,
     pub duration: f32,
@@ -27,6 +29,7 @@ pub struct HeaderData {
     pub signon: u32,
     pub avg_tickrate: f32,
     pub avg_framerate: f32,
+    pub cl_updaterate: Option<u32>,
 }
 
 impl HeaderData {
@@ -50,6 +53,7 @@ impl HeaderData {
             server: header.server.clone(),
             server_name,
             nick: header.nick.clone(),
+            recorder_steam_id: None,
             map: header.map.clone(),
             game: header.game.clone(),
             duration: header.duration,
@@ -58,6 +62,38 @@ impl HeaderData {
             signon: header.signon,
             avg_tickrate,
             avg_framerate,
+            cl_updaterate: None,
+        }
+    }
+
+    /// Estimates `cl_updaterate` (server snapshots per second) from sampled `Packet::Message` ticks.
+    fn estimate_updaterate_from_ticks(ticks: &[u32], tickrate: f32) -> Option<u32> {
+        if ticks.len() < 2 || !tickrate.is_finite() || tickrate <= 0.0 {
+            return None;
+        }
+        // Exclude >1s pauses/freezes while keeping short lag+burst pairs so they cancel out.
+        let max_normal_dt = (tickrate.round() as u32).max(1);
+
+        let mut sum: u64 = 0;
+        let mut count: u64 = 0;
+        for w in ticks.windows(2) {
+            if let Some(dt) = w[1].checked_sub(w[0]) {
+                if dt <= max_normal_dt {
+                    sum += dt as u64;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 || sum == 0 {
+            return None;
+        }
+        let avg_dt = sum as f32 / count as f32;
+        let rate = (tickrate / avg_dt).round().max(1.0) as u32;
+        // On standard 66.67-tick TF2 servers, cl_updaterate 66 with minor jitter measures 64-68.
+        if (65.0..=68.0).contains(&tickrate) && (64..=68).contains(&rate) {
+            Some(66)
+        } else {
+            Some(rate)
         }
     }
 
@@ -74,46 +110,86 @@ impl HeaderData {
         Self::parse_bytes(&file_bytes, file_name)
     }
 
-    /// Parses the header and the server name (from the first ServerInfo / hostname cvar),
-    /// stopping as soon as the server name is found.
+    /// Parses the header, server name (from the first ServerInfo / hostname cvar),
+    /// and estimated `cl_updaterate` from a small sample of `Packet::Message` ticks.
     pub fn parse_bytes(file_bytes: &[u8], file_name: String) -> Result<Self> {
         let demo = Demo::new(file_bytes);
         let mut stream = demo.get_stream();
         let header = Header::read(&mut stream)
             .with_context(|| "Failed to parse demo header from stream")?;
 
+        let skip_initial_packets: usize = (header.frames as usize / 4).min(500);
+        const MAX_SAMPLE_PACKETS: usize = 500;
+
         let mut server_name = String::new();
-        let parser_state = ParserState::new(header.protocol, |_| true, false);
+        let mut interval_per_tick: Option<f32> = None;
+        let mut msg_packet_count: usize = 0;
+        let mut sampled_ticks: Vec<u32> = Vec::with_capacity(MAX_SAMPLE_PACKETS);
+
+        let mut handler =
+            DemoHandler::with_analyser(crate::recorder_view::RecorderFinder::default());
+        handler.handle_header(&header);
         let mut packet_stream = RawPacketStream::new(stream);
-        while let Ok(Some(packet)) = packet_stream.next(&parser_state) {
-            match packet {
-                Packet::Signon(p) | Packet::Message(p) => {
-                    for msg in p.messages {
-                        match msg {
-                            Message::ServerInfo(si) => {
-                                server_name = si.server_name.to_string();
-                                break;
-                            }
-                            Message::SetConVar(cvar) => {
-                                for cv in cvar.vars {
-                                    if cv.key == "hostname" && server_name.is_empty() {
-                                        server_name = cv.value;
+        while let Ok(Some(packet)) = packet_stream.next(&handler.state_handler) {
+            let is_stop = matches!(packet, Packet::Stop(_));
+            if !is_stop {
+                if let Packet::Signon(ref p) | Packet::Message(ref p) = packet {
+                    if server_name.is_empty() || interval_per_tick.is_none() {
+                        for msg in &p.messages {
+                            match msg {
+                                Message::ServerInfo(si) => {
+                                    if server_name.is_empty() {
+                                        server_name = si.server_name.to_string();
+                                    }
+                                    if si.interval_per_tick.is_finite()
+                                        && si.interval_per_tick > 0.0
+                                    {
+                                        interval_per_tick = Some(si.interval_per_tick);
                                     }
                                 }
+                                Message::SetConVar(cvar) => {
+                                    for cv in &cvar.vars {
+                                        if cv.key == "hostname" && server_name.is_empty() {
+                                            server_name = cv.value.clone();
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
-                    if !server_name.is_empty() {
-                        break;
+                }
+                if let Packet::Message(ref p) = packet {
+                    msg_packet_count += 1;
+                    if msg_packet_count > skip_initial_packets {
+                        sampled_ticks.push(u32::from(p.tick));
+                        if sampled_ticks.len() >= MAX_SAMPLE_PACKETS && !server_name.is_empty() {
+                            break;
+                        }
                     }
                 }
-                Packet::Stop(_) => break,
-                _ => {}
+            }
+
+            if handler.handle_packet(packet).is_err() || is_stop {
+                break;
             }
         }
 
-        Ok(Self::from_header(&header, file_name, server_name))
+        let recorder = handler.into_output();
+        let mut data = Self::from_header(&header, file_name, server_name);
+        data.recorder_steam_id = recorder.steam_id;
+        let tickrate = interval_per_tick
+            .map(|ipt| 1.0 / ipt)
+            .filter(|&r| r.is_finite() && r > 0.0)
+            .unwrap_or_else(|| {
+                if data.avg_tickrate > 0.0 {
+                    data.avg_tickrate
+                } else {
+                    1.0 / 0.015
+                }
+            });
+        data.cl_updaterate = Self::estimate_updaterate_from_ticks(&sampled_ticks, tickrate);
+        Ok(data)
     }
 
     /// Valve casual/competitive servers, same check as nocrex/oob_pitch.
@@ -128,6 +204,7 @@ pub struct HeaderWindow {
     pub data: Option<HeaderData>,
     pub error: Option<String>,
     pub is_open: bool,
+    pub playerlist_request: Option<u64>,
 }
 
 #[cfg(feature = "gui")]
@@ -172,13 +249,14 @@ impl HeaderWindow {
         }
 
         let mut is_open = self.is_open;
+        let mut playerlist_request = None;
         egui::Window::new("Demo Header Info")
             .open(&mut is_open)
             .collapsible(false)
             .resizable(false)
-            .default_size([540.0, 440.0])
-            .min_size([540.0, 440.0])
-            .max_size([540.0, 440.0])
+            .default_size([540.0, 510.0])
+            .min_size([540.0, 510.0])
+            .max_size([540.0, 510.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
 
@@ -255,9 +333,44 @@ impl HeaderWindow {
 
                         ui.strong("Recorder (Nick):");
                         ui.horizontal(|ui| {
-                            ui.label(&data.nick);
-                            if ui.small_button("Copy").clicked() {
+                            let display_nick = if data.nick.is_empty() {
+                                "Unknown"
+                            } else {
+                                &data.nick
+                            };
+                            if let Some(steam_id) = data.recorder_steam_id {
+                                if ui
+                                    .link(display_nick)
+                                    .on_hover_text("Open recorder in playerlist")
+                                    .clicked()
+                                {
+                                    playerlist_request = Some(steam_id);
+                                }
+                            } else {
+                                ui.label(display_nick);
+                            }
+                            if !data.nick.is_empty() && ui.small_button("Copy").clicked() {
                                 ui.ctx().copy_text(data.nick.clone());
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.strong("Recorder SteamID:");
+                        ui.horizontal(|ui| {
+                            if let Some(steam_id) = data.recorder_steam_id {
+                                let sid_str = steam_id.to_string();
+                                if ui
+                                    .link(egui::RichText::new(&sid_str).monospace())
+                                    .on_hover_text("Open recorder in playerlist")
+                                    .clicked()
+                                {
+                                    playerlist_request = Some(steam_id);
+                                }
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(sid_str);
+                                }
+                            } else {
+                                ui.label("Unknown");
                             }
                         });
                         ui.end_row();
@@ -282,6 +395,35 @@ impl HeaderWindow {
                         ui.label(format!("{:.2} fps", data.avg_framerate));
                         ui.end_row();
 
+                        ui.strong("cl_updaterate:");
+                        match data.cl_updaterate {
+                            Some(rate) if rate < 66 => {
+                                ui.vertical(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 190, 60),
+                                        egui::RichText::new(format!("{}", rate)).strong(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "Use cl_updaterate 66 for higher quality demos.",
+                                            )
+                                            .color(egui::Color32::from_rgb(255, 200, 70))
+                                            .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            }
+                            Some(rate) => {
+                                ui.label(format!("{}", rate));
+                            }
+                            None => {
+                                ui.label("Unknown");
+                            }
+                        }
+                        ui.end_row();
+
                         ui.strong("Game Directory:");
                         ui.label(&data.game);
                         ui.end_row();
@@ -301,5 +443,53 @@ impl HeaderWindow {
             });
 
         self.is_open = is_open;
+        if playerlist_request.is_some() {
+            self.playerlist_request = playerlist_request;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeaderData;
+
+    #[test]
+    fn estimate_updaterate_66_tick_full_rate() {
+        // 100 packets advancing by 1 tick each at 66.6667 ticks/sec -> snapped to 66
+        let ticks: Vec<u32> = (100..200).collect();
+        let rate = HeaderData::estimate_updaterate_from_ticks(&ticks, 1.0 / 0.015);
+        assert_eq!(rate, Some(66));
+    }
+
+    #[test]
+    fn estimate_updaterate_66_with_lag_spike() {
+        // 99 steps of dt=1, 1 step of dt=2 (66/66.67), plus one 100-tick (>1s) pause
+        let mut ticks = Vec::new();
+        let mut t = 100u32;
+        for i in 0..100 {
+            ticks.push(t);
+            t += if i == 50 { 100 } else if i == 25 { 2 } else { 1 };
+        }
+        let rate = HeaderData::estimate_updaterate_from_ticks(&ticks, 1.0 / 0.015);
+        assert_eq!(rate, Some(66));
+    }
+
+    #[test]
+    fn estimate_updaterate_20_hz() {
+        // Alternating 3, 3, 4 ticks -> avg 3.333 ticks -> 20 Hz
+        let mut ticks = Vec::new();
+        let mut t = 100u32;
+        for i in 0..90 {
+            ticks.push(t);
+            t += if i % 3 == 2 { 4 } else { 3 };
+        }
+        let rate = HeaderData::estimate_updaterate_from_ticks(&ticks, 1.0 / 0.015);
+        assert_eq!(rate, Some(20));
+    }
+
+    #[test]
+    fn estimate_updaterate_empty_returns_none() {
+        assert_eq!(HeaderData::estimate_updaterate_from_ticks(&[], 66.67), None);
+        assert_eq!(HeaderData::estimate_updaterate_from_ticks(&[10], 66.67), None);
     }
 }

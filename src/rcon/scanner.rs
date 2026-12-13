@@ -4,7 +4,7 @@
 //! player death or configurable intervals, and notifies the in-game party chat
 //! via RCON when cheats are detected.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::base::cheat_analyser_base::CheatAnalyser;
-use crate::lib::algorithm::{analyse_sequential_from_tick, get_algorithms, CheatAlgorithm, Demo};
+use crate::lib::algorithm::{analyse_sequential_from_tick, get_algorithms, CheatAlgorithm, Demo, Detection};
 use crate::lib::live_scan::{
-    analysed_until, LiveScanGate, LiveScanProgress, DEFAULT_LIVE_SCAN_INTERVAL_SECONDS,
+    analysed_until, demo_recorder_id, LiveScanGate, LiveScanProgress, DEFAULT_LIVE_SCAN_INTERVAL_SECONDS,
 };
 use crate::lib::general_settings::GeneralSettings;
 use crate::lib::parameters::{Parameter, Parameters};
@@ -122,24 +122,6 @@ pub fn local_steam_id() -> Option<u64> {
     None
 }
 
-/// The recorder's SteamID64 from the demo: the only player named like the header nick.
-fn demo_recorder_id(analyser: &CheatAnalyser) -> Option<u64> {
-    let nick = analyser.state.header.as_ref()?.nick.trim_matches('\0').trim().to_string();
-    if nick.is_empty() {
-        return None;
-    }
-    let mut ids = analyser
-        .state
-        .player_names
-        .iter()
-        .filter(|(_, name)| name.trim() == nick)
-        .map(|(&id, _)| id);
-    match (ids.next(), ids.next()) {
-        (Some(id), None) => Some(id),
-        _ => None,
-    }
-}
-
 /// Parses the player rows of a `status` output into `(steam_id64, name)` pairs.
 /// Rows look like: `#    123 "Some Name"   [U:1:12345678]   12:34   50  0 active`.
 /// Bots (`BOT` unique id) and the header row are skipped.
@@ -205,6 +187,8 @@ pub enum RealTimeScanEvent {
     },
     RconStatus(String),
     RconConnected(bool),
+    /// Queued party chat alerts delivered later (e.g. after RCON reconnected or a manual rescan).
+    PartyAlertsSent(usize),
     /// Marked cheaters found on the current server and announced in party chat.
     MarkedCheatersOnServer(Vec<String>),
 }
@@ -635,18 +619,219 @@ pub fn ensure_vote_algorithm(algorithms: &mut Vec<Box<dyn CheatAlgorithm<'static
     }
 }
 
-/// Sends each line to the party chat, spaced out so the game does not drop any.
-fn send_party_lines(rcon_client: &mut RconClient, lines: &[String]) {
-    if !rcon_client.is_connected() {
-        return;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPartyAlert {
+    player: u64,
+    player_name: String,
+    algorithm: String,
+}
+
+/// Tracks cheat detections already reported to the UI (`seen`), already delivered to party chat
+/// (`notified`), and waiting for RCON delivery (`pending`).
+///
+/// Keeping `seen` and `notified` separate ensures detections found while RCON is disconnected
+/// (or whose `say_party` command fails) are not permanently dropped: they remain in `pending`
+/// and are flushed as soon as RCON is connected again.
+#[derive(Default)]
+struct PartyAlertQueue {
+    seen: HashSet<(u64, String)>,
+    notified: HashSet<(u64, String)>,
+    pending: VecDeque<PendingPartyAlert>,
+}
+
+impl PartyAlertQueue {
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.notified.clear();
+        self.pending.clear();
     }
-    for line in lines {
-        live_log!("[Live Scanner] Party alert sent: {line}");
-        if let Err(e) = rcon_client.send_party_chat(line) {
-            debug_log!("[Live Scanner] Party chat send failed: {e}");
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    fn drop_ignored(&mut self, ignored_recorder: Option<u64>) {
+        if let Some(ignored) = ignored_recorder {
+            self.pending.retain(|a| a.player != ignored);
         }
-        std::thread::sleep(Duration::from_millis(300));
     }
+
+    fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn sync_detections(
+        &mut self,
+        detections: &[Detection],
+        player_name_of: impl Fn(u64) -> String,
+        ignored_recorder: Option<u64>,
+        party_chat_alerts: bool,
+    ) -> Vec<(String, String, u32)> {
+        let mut new_notifications = Vec::new();
+        let mut active_keys: HashSet<(u64, String)> = HashSet::new();
+        let mut names: HashMap<u64, String> = HashMap::new();
+        let mut active_order: Vec<(u64, String, String)> = Vec::new();
+
+        for det in detections
+            .iter()
+            .filter(|d| d.algorithm != VOTE_ALGORITHM && ignored_recorder != Some(d.player))
+        {
+            let key = (det.player, det.algorithm.clone());
+            let player_name = names
+                .entry(det.player)
+                .or_insert_with(|| player_name_of(det.player))
+                .clone();
+
+            if self.seen.insert(key.clone()) {
+                new_notifications.push((player_name.clone(), det.algorithm.clone(), det.tick));
+            }
+            if active_keys.insert(key) {
+                active_order.push((det.player, player_name, det.algorithm.clone()));
+            }
+        }
+
+        if !party_chat_alerts {
+            // Do not mark active detections as notified while alerts are disabled so enabling the
+            // setting later can still announce them.
+            self.pending.clear();
+            return new_notifications;
+        }
+
+        // Prune retracted provisional detections / newly ignored recorder and refresh player names
+        self.pending.retain_mut(|alert| {
+            let key = (alert.player, alert.algorithm.clone());
+            if !active_keys.contains(&key) || self.notified.contains(&key) {
+                return false;
+            }
+            if let Some(name) = names.get(&alert.player) {
+                alert.player_name.clone_from(name);
+            }
+            true
+        });
+
+        let mut queued_keys: HashSet<(u64, String)> = self
+            .pending
+            .iter()
+            .map(|a| (a.player, a.algorithm.clone()))
+            .collect();
+
+        for (player, player_name, algorithm) in active_order {
+            let key = (player, algorithm.clone());
+            if !self.notified.contains(&key) && queued_keys.insert(key) {
+                self.pending.push_back(PendingPartyAlert {
+                    player,
+                    player_name,
+                    algorithm,
+                });
+            }
+        }
+
+        new_notifications
+    }
+
+    fn flush_with(
+        &mut self,
+        ignored_recorder: Option<u64>,
+        mut send: impl FnMut(&str) -> Result<(), String>,
+        mut on_sent: impl FnMut(&str),
+        mut on_err: impl FnMut(&str),
+        mut space: impl FnMut(),
+    ) -> usize {
+        let mut sent = 0usize;
+        while let Some(front) = self.pending.front() {
+            if ignored_recorder == Some(front.player)
+                || self.notified.contains(&(front.player, front.algorithm.clone()))
+            {
+                self.pending.pop_front();
+                continue;
+            }
+            let alert = format!("[Analyser] {} flagged for {}", front.player_name, front.algorithm);
+            match send(&alert) {
+                Ok(()) => {
+                    let item = self.pending.pop_front().unwrap();
+                    self.notified.insert((item.player, item.algorithm));
+                    on_sent(&alert);
+                    sent += 1;
+                    if !self.pending.is_empty() {
+                        space();
+                    }
+                }
+                Err(e) => {
+                    on_err(&e);
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    fn flush_rcon(&mut self, rcon_client: &mut RconClient, ignored_recorder: Option<u64>) -> usize {
+        if !rcon_client.is_connected() {
+            return 0;
+        }
+        self.flush_with(
+            ignored_recorder,
+            |msg| rcon_client.send_party_chat(msg).map(|_| ()),
+            |msg| live_log!("[Live Scanner] Party alert sent: {msg}"),
+            |e| debug_log!("[Live Scanner] Party chat send failed (will retry on reconnect): {e}"),
+            || std::thread::sleep(Duration::from_millis(300)),
+        )
+    }
+}
+
+fn flush_party_lines_with(
+    pending_lines: &mut VecDeque<String>,
+    mut send: impl FnMut(&str) -> Result<(), String>,
+    mut on_sent: impl FnMut(&str),
+    mut on_err: impl FnMut(&str),
+    mut space: impl FnMut(),
+) -> usize {
+    let mut sent = 0usize;
+    while let Some(line) = pending_lines.front() {
+        match send(line) {
+            Ok(()) => {
+                let sent_line = pending_lines.pop_front().unwrap();
+                on_sent(&sent_line);
+                sent += 1;
+                if !pending_lines.is_empty() {
+                    space();
+                }
+            }
+            Err(e) => {
+                on_err(&e);
+                break;
+            }
+        }
+    }
+    sent
+}
+
+/// Sends queued lines to the party chat, spaced out so the game does not drop any.
+/// Stops on the first RCON failure so remaining lines stay queued for retry after reconnect.
+fn flush_party_lines(rcon_client: &mut RconClient, pending_lines: &mut VecDeque<String>) -> usize {
+    if !rcon_client.is_connected() {
+        return 0;
+    }
+    flush_party_lines_with(
+        pending_lines,
+        |line| rcon_client.send_party_chat(line).map(|_| ()),
+        |line| live_log!("[Live Scanner] Party alert sent: {line}"),
+        |e| debug_log!("[Live Scanner] Party chat send failed (will retry on reconnect): {e}"),
+        || std::thread::sleep(Duration::from_millis(300)),
+    )
+}
+
+fn sync_rcon_connected_event(
+    tx: &std::sync::mpsc::Sender<RealTimeScanEvent>,
+    rcon_client: &RconClient,
+    prev_rcon_connected: &mut Option<bool>,
+) -> bool {
+    let connected = rcon_client.is_connected();
+    if *prev_rcon_connected != Some(connected) {
+        *prev_rcon_connected = Some(connected);
+        let _ = tx.send(RealTimeScanEvent::RconConnected(connected));
+    }
+    connected
 }
 
 /// `--debug`: checks that RCON commands really run in TF2 by echoing a unique line into its console,
@@ -747,18 +932,75 @@ impl RealTimeScanner {
     }
 
     /// Takes over the results of a manual rescan of `demo_path`, if there are any: they replace all
-    /// detections found so far and the next scan starts where the rescan ended.
-    fn adopt_manual_rescan(&self, live_progress: &mut LiveScanProgress, demo_path: &Path) {
-        if let Some(rescan) = self.gate.take_rescan() {
-            if rescan.demo_path == demo_path {
-                println!(
-                    "[Live Scanner] Manual rescan adopted ({} detections, up to tick {})",
-                    rescan.detections.len(),
-                    rescan.analysed_until
-                );
-                live_progress.adopt_rescan(rescan);
+    /// detections found so far, enqueue/deliver any newly visible party chat alerts, and the next
+    /// scan starts where the rescan ended.
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_manual_rescan(
+        &self,
+        live_progress: &mut LiveScanProgress,
+        demo_path: &Path,
+        cfg: &RealTimeScanConfig,
+        recorder_id_from_demo: &mut Option<u64>,
+        vote_notifier: &mut Option<VoteNotifier>,
+        pending_vote_lines: &mut VecDeque<String>,
+        alert_queue: &mut PartyAlertQueue,
+        rcon_client: &mut RconClient,
+        prev_rcon_connected: &mut Option<bool>,
+    ) {
+        let Some(mut rescan) = self.gate.take_rescan() else {
+            return;
+        };
+        if rescan.demo_path != demo_path {
+            return;
+        }
+        println!(
+            "[Live Scanner] Manual rescan adopted ({} detections, up to tick {})",
+            rescan.detections.len(),
+            rescan.analysed_until
+        );
+        let player_names = std::mem::take(&mut rescan.player_names);
+        let rescan_until = rescan.analysed_until;
+        if recorder_id_from_demo.is_none() {
+            *recorder_id_from_demo = rescan.recorder_id;
+        }
+        live_progress.adopt_rescan(rescan);
+
+        let ignored_recorder = if cfg.ignore_recorder {
+            local_steam_id().or(*recorder_id_from_demo)
+        } else {
+            None
+        };
+
+        if let Some(notifier) = vote_notifier.as_mut() {
+            let vote_lines = notifier.collect(&live_progress.raw_detections, rescan_until);
+            for line in notifier.console_lines(&live_progress.raw_detections) {
+                live_log!("[Live Scanner] {line}");
+            }
+            pending_vote_lines.extend(vote_lines);
+        }
+
+        let general_settings = {
+            let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
+            GeneralSettings::from_config(&p_map)
+        };
+        let filtered = general_settings.filter_detections(&live_progress.raw_detections);
+        alert_queue.sync_detections(
+            &filtered,
+            |id| player_names.get(&id).cloned().unwrap_or_else(|| id.to_string()),
+            ignored_recorder,
+            cfg.party_chat_alerts,
+        );
+
+        if cfg.party_chat_alerts {
+            let sent = alert_queue.flush_rcon(rcon_client, ignored_recorder);
+            if sent > 0 {
+                let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(sent));
             }
         }
+        if cfg.vote_notifications {
+            flush_party_lines(rcon_client, pending_vote_lines);
+        }
+        sync_rcon_connected_event(&self.tx, rcon_client, prev_rcon_connected);
     }
 
     /// Spawns the background scanner thread.
@@ -798,10 +1040,11 @@ impl RealTimeScanner {
         // Recorder resolved from the scanned demo, used when Steam's logged in account is unknown
         let mut recorder_id_from_demo: Option<u64> = None;
         let mut death_tracker: Option<DeathTracker> = None;
-        let mut notified_detections: HashSet<(u64, String)> = HashSet::new();
+        let mut alert_queue = PartyAlertQueue::default();
         let mut live_progress = LiveScanProgress::default();
         // Only exists while vote notifications are enabled
         let mut vote_notifier: Option<VoteNotifier> = None;
+        let mut pending_vote_lines: VecDeque<String> = VecDeque::new();
         let mut last_scan_time = Instant::now();
         let mut last_death_scan_time = Instant::now();
         // A scan was due while a manual rescan was running and starts as soon as that has finished
@@ -845,7 +1088,8 @@ impl RealTimeScanner {
                 recorder_name = None;
                 recorder_id_from_demo = None;
                 death_tracker = None;
-                notified_detections.clear();
+                alert_queue.clear();
+                pending_vote_lines.clear();
                 live_progress = LiveScanProgress::default();
                 scan_pending = false;
                 let _ = self.gate.take_rescan();
@@ -906,7 +1150,12 @@ impl RealTimeScanner {
                 vote_notifier.get_or_insert_with(VoteNotifier::new);
             } else {
                 vote_notifier = None;
+                pending_vote_lines.clear();
             }
+            if !cfg.party_chat_alerts {
+                alert_queue.clear_pending();
+            }
+            alert_queue.drop_ignored(ignored_recorder);
 
             // Maintain RCON connection
             let target_addr = format!("127.0.0.1:{}", cfg.port);
@@ -962,11 +1211,8 @@ impl RealTimeScanner {
                 }
             }
 
-            let currently_connected = rcon_client.is_connected();
-            if prev_rcon_connected != Some(currently_connected) {
-                prev_rcon_connected = Some(currently_connected);
-                let _ = self.tx.send(RealTimeScanEvent::RconConnected(currently_connected));
-            }
+            let currently_connected =
+                sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
 
             // Warn about marked cheaters and tagged players present on the server
             let watch_tagged = !self.tagged_players.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -1007,21 +1253,32 @@ impl RealTimeScanner {
                                     if ignored_recorder == Some(*id) {
                                         continue;
                                     }
-                                    let is_marked = marked.contains(id) && warned_marked.insert(*id);
-                                    let tag = tag.filter(|_| warned_tagged.insert(*id));
-                                    let alert = match (is_marked, tag) {
+                                    let is_marked = marked.contains(id) && !warned_marked.contains(id);
+                                    let tag_to_warn = tag.filter(|_| !warned_tagged.contains(id));
+                                    let alert = match (is_marked, &tag_to_warn) {
                                         (true, Some(tag)) => format!("[Analyser] Marked cheater on server ({tag}): {name}"),
                                         (true, None) => format!("[Analyser] Marked cheater on server: {name}"),
                                         // TF2BD playerlist entries are not necessarily cheaters
                                         (false, Some(tag)) => format!("[Analyser] Marked player on server ({tag}): {name}"),
                                         (false, None) => continue,
                                     };
-                                    live_log!("[Live Scanner] Party alert sent: {alert}");
-                                    if let Err(e) = rcon_client.send_party_chat(&alert) {
-                                        debug_log!("[Live Scanner] Party chat send failed: {e}");
+                                    match rcon_client.send_party_chat(&alert) {
+                                        Ok(_) => {
+                                            live_log!("[Live Scanner] Party alert sent: {alert}");
+                                            if is_marked {
+                                                warned_marked.insert(*id);
+                                            }
+                                            if tag_to_warn.is_some() {
+                                                warned_tagged.insert(*id);
+                                            }
+                                            announced.push(name.clone());
+                                            std::thread::sleep(Duration::from_millis(300));
+                                        }
+                                        Err(e) => {
+                                            debug_log!("[Live Scanner] Party chat send failed: {e}");
+                                            break;
+                                        }
                                     }
-                                    announced.push(name.clone());
-                                    std::thread::sleep(Duration::from_millis(300));
                                 }
                                 if !announced.is_empty() {
                                     let _ = self.tx.send(RealTimeScanEvent::MarkedCheatersOnServer(announced));
@@ -1038,6 +1295,23 @@ impl RealTimeScanner {
                     }
                 }
             }
+
+            // Flush any queued party alerts / vote summaries whenever RCON is connected,
+            // including right after a reconnect or while a manual rescan holds the scan gate.
+            let currently_connected =
+                sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
+            if currently_connected {
+                if cfg.party_chat_alerts {
+                    let flushed = alert_queue.flush_rcon(&mut rcon_client, ignored_recorder);
+                    if flushed > 0 {
+                        let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(flushed));
+                    }
+                }
+                if cfg.vote_notifications {
+                    flush_party_lines(&mut rcon_client, &mut pending_vote_lines);
+                }
+            }
+            sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
 
             // The demo the console says is being recorded (right from the start, whatever the file's age)
             let console_demo = find_tf2_root_dir().and_then(|dir| console_demo_tracker.poll(&dir));
@@ -1071,14 +1345,16 @@ impl RealTimeScanner {
                     live_log!("[Live Scanner] Recording stopped: {} — no longer scanning it", path.display());
                     // Announce a votekick that was still going on when the recording ended
                     if let Some(notifier) = vote_notifier.as_mut() {
-                        let lines = notifier.flush(&live_progress.raw_detections);
-                        send_party_lines(&mut rcon_client, &lines);
+                        pending_vote_lines.extend(notifier.flush(&live_progress.raw_detections));
                     }
+                    flush_party_lines(&mut rcon_client, &mut pending_vote_lines);
+                    sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
+                    pending_vote_lines.clear();
                     vote_notifier = None;
                     recorder_name = None;
                     recorder_id_from_demo = None;
                     death_tracker = None;
-                    notified_detections.clear();
+                    alert_queue.clear();
                     live_progress = LiveScanProgress::default();
                     scan_pending = false;
                     let _ = self.tx.send(RealTimeScanEvent::RecordingStopped(path));
@@ -1118,7 +1394,8 @@ impl RealTimeScanner {
             // If a new recording demo was started:
             if active_demo.as_ref() != Some(&demo_path) {
                 active_demo = Some(demo_path.clone());
-                notified_detections.clear();
+                alert_queue.clear();
+                pending_vote_lines.clear();
                 live_progress = LiveScanProgress::default();
                 scan_pending = false;
                 vote_notifier = cfg.vote_notifications.then(VoteNotifier::new);
@@ -1141,7 +1418,18 @@ impl RealTimeScanner {
 
             // A manual rescan of the whole demo (Analyse button) replaces everything found so far.
             // The next scan then covers what was recorded after the point the rescan ended at.
-            self.adopt_manual_rescan(&mut live_progress, &demo_path);
+            self.adopt_manual_rescan(
+                &mut live_progress,
+                &demo_path,
+                &cfg,
+                &mut recorder_id_from_demo,
+                &mut vote_notifier,
+                &mut pending_vote_lines,
+                &mut alert_queue,
+                &mut rcon_client,
+                &mut prev_rcon_connected,
+            );
+            let currently_connected = rcon_client.is_connected();
 
             // Check if scan should trigger
             let mut should_scan = scan_pending;
@@ -1190,7 +1478,17 @@ impl RealTimeScanner {
                 scan_pending = false;
                 last_scan_time = Instant::now();
                 // A rescan that finished since the check above
-                self.adopt_manual_rescan(&mut live_progress, &demo_path);
+                self.adopt_manual_rescan(
+                    &mut live_progress,
+                    &demo_path,
+                    &cfg,
+                    &mut recorder_id_from_demo,
+                    &mut vote_notifier,
+                    &mut pending_vote_lines,
+                    &mut alert_queue,
+                    &mut rcon_client,
+                    &mut prev_rcon_connected,
+                );
                 let scan_epoch = self.gate.epoch();
 
                 let bytes = match read_recording_demo_bytes(&demo_path) {
@@ -1239,7 +1537,8 @@ impl RealTimeScanner {
                 if bytes.len() < live_progress.analysed_bytes {
                     // The file shrank: a new recording replaced the old one under the same name.
                     live_progress = LiveScanProgress::default();
-                    notified_detections.clear();
+                    alert_queue.clear();
+                    pending_vote_lines.clear();
                     vote_notifier = cfg.vote_notifications.then(VoteNotifier::new);
                 }
                 let from_tick = live_progress.next_start_tick(&algorithm_names);
@@ -1312,45 +1611,39 @@ impl RealTimeScanner {
                         analyser.detections.retain(|d| d.algorithm != VOTE_ALGORITHM);
                     }
 
-                    let mut new_notifications = Vec::new();
-                    for det in analyser
-                        .detections
-                        .iter()
-                        .filter(|d| d.algorithm != VOTE_ALGORITHM && ignored_recorder != Some(d.player))
-                    {
-                        let key = (det.player, det.algorithm.clone());
-                        if !notified_detections.contains(&key) {
-                            notified_detections.insert(key);
-                            let player_name = analyser
+                    let new_notifications = alert_queue.sync_detections(
+                        &analyser.detections,
+                        |id| {
+                            analyser
                                 .state
-                                .get_player_name(det.player)
+                                .get_player_name(id)
                                 .map(|s| s.to_string())
-                                .unwrap_or_else(|| det.player.to_string());
-                            new_notifications.push((player_name, det.algorithm.clone(), det.tick));
-                        }
-                    }
+                                .unwrap_or_else(|| id.to_string())
+                        },
+                        ignored_recorder,
+                        cfg.party_chat_alerts,
+                    );
 
-                    // Send party chat alerts through RCON ONLY if enabled and RCON is connected
-                    let alerts_sent = if cfg.party_chat_alerts && !new_notifications.is_empty() && rcon_client.is_connected() {
-                        for (player_name, algo, _tick) in &new_notifications {
-                            let alert = format!("[Analyser] {} flagged for {}", player_name, algo);
-                            live_log!("[Live Scanner] Party alert sent: {alert}");
-                            if let Err(e) = rcon_client.send_party_chat(&alert) {
-                                        debug_log!("[Live Scanner] Party chat send failed: {e}");
-                                    }
-                            std::thread::sleep(Duration::from_millis(300));
-                        }
-                        true
+                    // Send party chat alerts through RCON ONLY if enabled and RCON is connected;
+                    // unsent alerts remain queued in `alert_queue` and are delivered on reconnect.
+                    let sent_count = if cfg.party_chat_alerts {
+                        alert_queue.flush_rcon(&mut rcon_client, ignored_recorder)
                     } else {
-                        false
+                        0
                     };
-                    send_party_lines(&mut rcon_client, &vote_lines);
+                    let alerts_sent = sent_count > 0;
+                    if cfg.vote_notifications {
+                        pending_vote_lines.extend(vote_lines);
+                        flush_party_lines(&mut rcon_client, &mut pending_vote_lines);
+                    }
+                    sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
 
                     println!(
-                        "[Live Scanner] Scan finished ({} detections, {} new notifications, alerts_sent={})",
+                        "[Live Scanner] Scan finished ({} detections, {} new notifications, alerts_sent={}, pending_alerts={})",
                         analyser.detections.len(),
                         new_notifications.len(),
-                        alerts_sent
+                        alerts_sent,
+                        alert_queue.pending_len(),
                     );
                     let _ = self.tx.send(RealTimeScanEvent::ScanFinished {
                         demo_path: demo_path.clone(),
@@ -1480,6 +1773,212 @@ mod tests {
         assert_eq!(
             parse_death_victim("Connected to 127.0.0.1:27015"),
             None
+        );
+    }
+
+    fn make_det(tick: u32, player: u64, algorithm: &str) -> Detection {
+        Detection {
+            tick,
+            algorithm: algorithm.to_string(),
+            player,
+            data: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn queued_alerts_survive_disconnected_scan_and_flush_on_reconnect() {
+        let mut queue = PartyAlertQueue::default();
+        let dets = vec![make_det(100, 76561198000000001, "fidoo/psilent5")];
+        let name_of = |id: u64| format!("Player_{id}");
+
+        let new_notifs = queue.sync_detections(&dets, name_of, None, true);
+        assert_eq!(new_notifs.len(), 1);
+        assert_eq!(queue.pending_len(), 1);
+
+        // Scan again while still disconnected: UI doesn't re-report `new_notifications`,
+        // but the alert remains queued for party chat delivery.
+        let new_notifs_2 = queue.sync_detections(&dets, name_of, None, true);
+        assert!(new_notifs_2.is_empty());
+        assert_eq!(queue.pending_len(), 1);
+
+        // RCON reconnects and flushes
+        let mut sent = Vec::new();
+        let count = queue.flush_with(
+            None,
+            |msg| {
+                sent.push(msg.to_string());
+                Ok(())
+            },
+            |_| {},
+            |_| {},
+            || {},
+        );
+        assert_eq!(count, 1);
+        assert_eq!(sent, vec!["[Analyser] Player_76561198000000001 flagged for fidoo/psilent5"]);
+        assert_eq!(queue.pending_len(), 0);
+
+        // Subsequent scans do not re-send already delivered alerts
+        assert!(queue.sync_detections(&dets, name_of, None, true).is_empty());
+        assert_eq!(queue.pending_len(), 0);
+    }
+
+    #[test]
+    fn mid_batch_send_failure_retries_only_unsent_alerts() {
+        let mut queue = PartyAlertQueue::default();
+        let dets = vec![
+            make_det(100, 1, "algo_a"),
+            make_det(200, 2, "algo_b"),
+            make_det(300, 3, "algo_c"),
+        ];
+        let name_of = |id: u64| format!("P{id}");
+        queue.sync_detections(&dets, name_of, None, true);
+        assert_eq!(queue.pending_len(), 3);
+
+        // 1st succeeds, 2nd fails (simulating RCON disconnect mid-batch); 3rd must not be attempted.
+        let mut attempts = Vec::new();
+        let mut spaces = 0usize;
+        let sent_first = queue.flush_with(
+            None,
+            |msg| {
+                attempts.push(msg.to_string());
+                if attempts.len() == 2 {
+                    Err("Connection lost".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+            |_| {},
+            || spaces += 1,
+        );
+        assert_eq!(sent_first, 1);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(spaces, 1);
+        assert_eq!(queue.pending_len(), 2);
+
+        // Reconnect: only 2nd and 3rd are sent, 1st is never duplicated.
+        let mut resent = Vec::new();
+        let sent_second = queue.flush_with(
+            None,
+            |msg| {
+                resent.push(msg.to_string());
+                Ok(())
+            },
+            |_| {},
+            |_| {},
+            || {},
+        );
+        assert_eq!(sent_second, 2);
+        assert_eq!(
+            resent,
+            vec![
+                "[Analyser] P2 flagged for algo_b",
+                "[Analyser] P3 flagged for algo_c",
+            ]
+        );
+        assert_eq!(queue.pending_len(), 0);
+    }
+
+    #[test]
+    fn retracted_detection_is_pruned_and_player_name_is_refreshed() {
+        let mut queue = PartyAlertQueue::default();
+        let dets1 = vec![
+            make_det(100, 10, "algo_a"),
+            make_det(200, 20, "algo_b"),
+        ];
+        // Initially player 10's name wasn't resolved yet
+        queue.sync_detections(&dets1, |id| id.to_string(), None, true);
+        assert_eq!(queue.pending_len(), 2);
+
+        // Next scan: player 20's provisional detection was retracted, and player 10's name resolved
+        let dets2 = vec![make_det(100, 10, "algo_a")];
+        queue.sync_detections(
+            &dets2,
+            |id| if id == 10 { "ResolvedName".to_string() } else { id.to_string() },
+            None,
+            true,
+        );
+        assert_eq!(queue.pending_len(), 1);
+
+        let mut sent = Vec::new();
+        queue.flush_with(None, |m| { sent.push(m.to_string()); Ok(()) }, |_| {}, |_| {}, || {});
+        assert_eq!(sent, vec!["[Analyser] ResolvedName flagged for algo_a"]);
+    }
+
+    #[test]
+    fn toggling_party_alerts_and_ignore_recorder_behaves_cleanly() {
+        let mut queue = PartyAlertQueue::default();
+        let dets = vec![
+            make_det(100, 42, "algo_a"),
+            make_det(120, 99, "algo_b"),
+        ];
+        let name_of = |id: u64| format!("P{id}");
+
+        // Alerts disabled: seen is updated, pending stays empty, notified is NOT poisoned
+        queue.sync_detections(&dets, name_of, None, false);
+        assert_eq!(queue.pending_len(), 0);
+
+        // Enabling alerts later allows active detections to be queued
+        queue.sync_detections(&dets, name_of, None, true);
+        assert_eq!(queue.pending_len(), 2);
+
+        // Enabling ignore_recorder drops queued alert for recorder (player 42)
+        queue.drop_ignored(Some(42));
+        assert_eq!(queue.pending_len(), 1);
+
+        let mut sent = Vec::new();
+        queue.flush_with(Some(42), |m| { sent.push(m.to_string()); Ok(()) }, |_| {}, |_| {}, || {});
+        assert_eq!(sent, vec!["[Analyser] P99 flagged for algo_b"]);
+    }
+
+    #[test]
+    fn flush_party_lines_preserves_unsent_lines_on_error() {
+        let mut lines: VecDeque<String> = vec![
+            "[Analyser] Votekick: A -> B".to_string(),
+            "[Analyser] Yes (1): A".to_string(),
+            "[Analyser] No (1): B".to_string(),
+        ]
+        .into();
+
+        let mut attempts = 0usize;
+        let mut delivered = Vec::new();
+        let count1 = flush_party_lines_with(
+            &mut lines,
+            |line| {
+                attempts += 1;
+                if attempts == 2 {
+                    Err("disconnected".to_string())
+                } else {
+                    delivered.push(line.to_string());
+                    Ok(())
+                }
+            },
+            |_| {},
+            |_| {},
+            || {},
+        );
+        assert_eq!(count1, 1);
+        assert_eq!(lines.len(), 2);
+
+        let count2 = flush_party_lines_with(
+            &mut lines,
+            |line| {
+                delivered.push(line.to_string());
+                Ok(())
+            },
+            |_| {},
+            |_| {},
+            || {},
+        );
+        assert_eq!(count2, 2);
+        assert!(lines.is_empty());
+        assert_eq!(
+            delivered,
+            vec![
+                "[Analyser] Votekick: A -> B",
+                "[Analyser] Yes (1): A",
+                "[Analyser] No (1): B",
+            ]
         );
     }
 }

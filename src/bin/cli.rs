@@ -7,13 +7,13 @@ use analysis_template::{
     dev_print,
     header_view::HeaderData,
     lib::{
-        algorithm::{analyse_bytes_with_settings, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm},
-        general_settings::GeneralSettings,
+        algorithm::{analyse_bytes_with_settings_and_threads, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm},
+        general_settings::{GeneralSettings, ThreadLimitSettings},
         parameters::{strip_session_only_parameters, Parameter, Parameters},
     },
     playerlist_view::parse_playerlist,
     recorder_view::parse_recorder,
-    util::archive::{extract_demo_to_temp, is_archive_path, list_demos_in_archive},
+    util::archive::{extract_all_demos_st, extract_demo_to_temp, is_archive_path, is_bulk_scannable_file, list_demos_in_archive},
     util::helpers::{
         convert_demo_to_replay, convert_demo_to_replay_with_takes, find_default_tf2_dir,
         format_sus_demo_filename, strip_consolecmds_from_bytes,
@@ -21,6 +21,10 @@ use analysis_template::{
         ReplaySuspect, ReplayTakeInput,
     },
     SILENT,
+};
+use analysis_template::util::bulk_compress::{
+    compress_mode_name, parse_compress_mode, run_bulk_compress, run_bulk_decompress,
+    BulkCompressProgress, BulkDecompressProgress, CompressMode,
 };
 
 use std::{
@@ -517,6 +521,8 @@ enum BulkDemoResult {
         server_name: String,
         stripped_count: Option<usize>,
     },
+    /// Archive contained zero `.dem` entries; skipped without moving or failing.
+    EmptyArchive,
     ReadFailed(std::io::Error),
     AnalysisFailed(Error),
     StripFailed(String),
@@ -561,66 +567,149 @@ fn analyse_bulk_demo_unguarded(
     scratch_dir: &Option<PathBuf>,
     keep_stripped_bytes: bool,
 ) -> BulkDemoResult {
-    let file_bytes = match fs::read(demo_path) {
-        Ok(bytes) => bytes,
-        Err(e) => return BulkDemoResult::ReadFailed(e),
+    let entries: Vec<(String, Vec<u8>)> = if is_archive_path(demo_path) {
+        match extract_all_demos_st(demo_path) {
+            Ok(extracted) if extracted.is_empty() => return BulkDemoResult::EmptyArchive,
+            Ok(extracted) => extracted
+                .into_iter()
+                .map(|(entry, bytes)| (entry.file_name, bytes))
+                .collect(),
+            Err(e) => return BulkDemoResult::AnalysisFailed(e),
+        }
+    } else {
+        match fs::read(demo_path) {
+            Ok(bytes) => {
+                let name = demo_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unknown.dem".to_string());
+                vec![(name, bytes)]
+            }
+            Err(e) => return BulkDemoResult::ReadFailed(e),
+        }
     };
 
-    let (bytes_to_analyse, stripped_count) = if strip || strip_only {
-        let (stripped_bytes, count) = match strip_consolecmds_from_bytes(&file_bytes) {
-            Ok(res) => res,
-            Err(e) => return BulkDemoResult::StripFailed(e),
+    let general_settings = GeneralSettings::from_config_opt(config);
+    let mut total_stripped = 0usize;
+    let mut combined: Option<CheatAnalyser<'static>> = None;
+    let mut first_stripped_bytes: Option<Vec<u8>> = None;
+    let mut last_non_valve_server: Option<String> = None;
+
+    for (entry_name, file_bytes) in entries {
+        let bytes_to_analyse = if strip || strip_only {
+            let (stripped_bytes, count) = match strip_consolecmds_from_bytes(&file_bytes) {
+                Ok(res) => res,
+                Err(e) => return BulkDemoResult::StripFailed(e),
+            };
+            total_stripped += count;
+            if let Some(scratch) = scratch_dir {
+                let target_scratch = scratch.join(&entry_name);
+                if let Err(e) = fs::write(&target_scratch, &stripped_bytes) {
+                    return BulkDemoResult::StripFailed(format!(
+                        "Failed to write to '{}': {e}",
+                        target_scratch.display()
+                    ));
+                }
+            }
+            stripped_bytes
+        } else {
+            file_bytes
         };
-        if let Some(scratch) = scratch_dir {
-            let filename = demo_path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("unknown.dem"));
-            let target_scratch = scratch.join(filename);
-            if let Err(e) = fs::write(&target_scratch, &stripped_bytes) {
-                return BulkDemoResult::StripFailed(format!(
-                    "Failed to write to '{}': {e}",
-                    target_scratch.display()
-                ));
+
+        if strip_only {
+            continue;
+        }
+
+        if valve_only {
+            match HeaderData::parse_bytes(&bytes_to_analyse, String::new()) {
+                Ok(header) if header.is_valve_server() => {}
+                Ok(header) => {
+                    last_non_valve_server = Some(header.server_name);
+                    continue;
+                }
+                Err(e) => return BulkDemoResult::AnalysisFailed(e),
             }
         }
-        (stripped_bytes, Some(count))
-    } else {
-        (file_bytes, None)
-    };
 
-    if strip_only {
-        return BulkDemoResult::StrippedOnly {
-            stripped_count: stripped_count.unwrap_or(0),
-        };
-    }
-
-    if valve_only {
-        match HeaderData::parse_bytes(&bytes_to_analyse, String::new()) {
-            Ok(header) if header.is_valve_server() => {}
-            Ok(header) => return BulkDemoResult::NotValveServer { server_name: header.server_name, stripped_count },
+        let algorithms = prepare_algorithms(config, specified_algorithms);
+        match analyse_with_settings(&Demo::new(&bytes_to_analyse), algorithms, &general_settings) {
+            Ok(mut analyser) => {
+                // Free the algorithms' state while the result waits to be handled in file order.
+                analyser.algorithms.clear();
+                if keep_stripped_bytes && first_stripped_bytes.is_none() {
+                    first_stripped_bytes = Some(bytes_to_analyse);
+                }
+                if let Some(acc) = combined.as_mut() {
+                    acc.detections.extend(analyser.detections);
+                    for (k, v) in analyser.state.player_names {
+                        acc.state.player_names.entry(k).or_insert(v);
+                    }
+                    for (k, v) in analyser.state.user_info_history {
+                        acc.state.user_info_history.entry(k).or_insert(v);
+                    }
+                    if let Some(err) = analyser.parse_error {
+                        match &mut acc.parse_error {
+                            Some(existing) => {
+                                existing.push_str("; ");
+                                existing.push_str(&err);
+                            }
+                            None => acc.parse_error = Some(err),
+                        }
+                    }
+                } else {
+                    combined = Some(analyser);
+                }
+            }
             Err(e) => return BulkDemoResult::AnalysisFailed(e),
         }
     }
 
-    let algorithms = prepare_algorithms(config, specified_algorithms);
-    let general_settings = GeneralSettings::from_config_opt(config);
-    match analyse_with_settings(&Demo::new(&bytes_to_analyse), algorithms, &general_settings) {
-        Ok(mut analyser) => {
-            // Free the algorithms' state while the result waits to be handled in file order.
-            analyser.algorithms.clear();
-            let stripped_bytes_opt = if keep_stripped_bytes {
-                Some(bytes_to_analyse)
-            } else {
-                None
-            };
-            BulkDemoResult::Analysed {
-                analyser,
-                stripped_count,
-                stripped_bytes: stripped_bytes_opt,
-            }
-        }
-        Err(e) => BulkDemoResult::AnalysisFailed(e),
+    let stripped_count = if strip || strip_only {
+        Some(total_stripped)
+    } else {
+        None
+    };
+
+    if strip_only {
+        return BulkDemoResult::StrippedOnly {
+            stripped_count: total_stripped,
+        };
     }
+
+    if let Some(analyser) = combined {
+        BulkDemoResult::Analysed {
+            analyser,
+            stripped_count,
+            stripped_bytes: first_stripped_bytes,
+        }
+    } else {
+        BulkDemoResult::NotValveServer {
+            server_name: last_non_valve_server.unwrap_or_default(),
+            stripped_count,
+        }
+    }
+}
+
+fn parse_threads_arg(raw: &str) -> Result<usize, Error> {
+    let trimmed = raw.trim();
+    let parsed = trimmed.parse::<usize>().map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid --threads value '{}': {} (expected a positive integer)",
+            raw,
+            e
+        )
+    })?;
+    if parsed == 0 {
+        anyhow::bail!("Invalid --threads value '{}': thread count must be at least 1", raw);
+    }
+    Ok(ThreadLimitSettings::clamp_threads(parsed))
+}
+
+fn resolve_cli_max_threads(
+    cli_override: Option<usize>,
+    config: &Option<HashMap<String, Parameters>>,
+) -> Option<usize> {
+    cli_override.or_else(|| ThreadLimitSettings::from_config_opt(config).effective_limit())
 }
 
 fn run_bulk_scan(
@@ -640,6 +729,7 @@ fn run_bulk_scan(
     valve_only: bool,
     custom_scratch_dir: Option<PathBuf>,
     cleanup_jsons: bool,
+    max_threads: Option<usize>,
 ) -> Result<(), Error> {
     let replay_creation = replay_old || replay_new;
     let use_scratch = strip_only || (strip && !replay_creation);
@@ -659,12 +749,8 @@ fn run_bulk_scan(
     for entry in fs::read_dir(dir_path)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("dem") {
-                    demo_files.push(path);
-                }
-            }
+        if path.is_file() && is_bulk_scannable_file(&path) {
+            demo_files.push(path);
         }
     }
     demo_files.sort();
@@ -710,7 +796,7 @@ fn run_bulk_scan(
 
     if total == 0 {
         if !silent {
-            println!("No .dem files found directly in '{}'.", dir_path.display());
+            println!("No .dem or archive files found directly in '{}'.", dir_path.display());
         } else {
             let mut res = serde_json::json!({
                 "directory": dir_path.to_string_lossy(),
@@ -742,9 +828,7 @@ fn run_bulk_scan(
 
     // Several demos are analysed at once, one thread each. Results are still handled (printed,
     // moved, converted to replays) in file order on this thread.
-    let analysis_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    let analysis_threads = ThreadLimitSettings::resolve_max_threads(max_threads)
         .min(total)
         .max(1);
     // The per-demo analyser output (map, duration, tick progress) would interleave between the
@@ -880,6 +964,12 @@ fn run_bulk_scan(
                     }));
                     continue;
                 }
+                BulkDemoResult::EmptyArchive => {
+                    if !silent {
+                        println!("[{}/{}] Skipping {} (archive contains no .dem files)", idx + 1, total, file_name_str);
+                    }
+                    continue;
+                }
                 BulkDemoResult::StripFailed(e) => {
                     if !silent {
                         println!("[{}/{}] ERROR: failed to strip consolecmds from {}: {}", idx + 1, total, file_name_str, e);
@@ -978,10 +1068,29 @@ fn run_bulk_scan(
                     player_algos.entry(d.player).or_default().push(d.algorithm.clone());
                 }
 
+                // Extracted `.dem` guard when converting an archived suspect demo into a TF2 replay.
+                let extracted_replay_demo = if (replay_old || replay_new) && is_archive_path(&dest_path) {
+                    match extract_demo_to_temp(&dest_path, 0) {
+                        Ok(tmp) => Some(tmp),
+                        Err(e) => {
+                            if !silent {
+                                println!("       Warning: Failed to extract demo from archive for replay: {}", e);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let replay_demo_path: &Path = extracted_replay_demo
+                    .as_ref()
+                    .map(|tmp| tmp.path.as_path())
+                    .unwrap_or(&dest_path);
+
                 // When strip is run with replay creation, write the stripped demo directly into the replay folder
                 if strip && (replay_old || replay_new) {
                     if let Some(bytes) = &stripped_bytes {
-                        if let Err(e) = write_stripped_demo_to_replays(&dest_path, bytes) {
+                        if let Err(e) = write_stripped_demo_to_replays(replay_demo_path, bytes) {
                             if !silent {
                                 println!("       Warning: Failed to write stripped demo to replays folder: {}", e);
                             }
@@ -992,7 +1101,7 @@ fn run_bulk_scan(
                 // Optional replay creation in tf/replay/client/replays
                 let header_info = analyser.header.as_ref().map(|h| (h.map.as_str(), h.duration));
                 let replay_handle = if replay_old {
-                    match convert_demo_to_replay(&dest_path, header_info) {
+                    match convert_demo_to_replay(replay_demo_path, header_info) {
                         Ok(handle) => Some(handle),
                         Err(e) => {
                             if !silent {
@@ -1039,7 +1148,7 @@ fn run_bulk_scan(
                             algorithm: d.algorithm.clone(),
                         })
                         .collect();
-                    match convert_demo_to_replay_with_takes(&dest_path, header_info, &suspects, &all_detections) {
+                    match convert_demo_to_replay_with_takes(replay_demo_path, header_info, &suspects, &all_detections) {
                         Ok(handles) => handles,
                         Err(e) => {
                             if !silent {
@@ -1248,6 +1357,337 @@ fn run_bulk_scan(
     Ok(())
 }
 
+fn run_cli_compress_only(
+    dir_path: &Path,
+    mode: CompressMode,
+    max_threads: Option<usize>,
+    silent: bool,
+    pretty: bool,
+) -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+
+    let effective_threads = ThreadLimitSettings::resolve_max_threads(max_threads);
+    if !silent {
+        println!("Compress-Only Directory: {}", dir_path.display());
+        println!(
+            "Mode: {} | Worker threads: {}",
+            compress_mode_name(mode),
+            effective_threads
+        );
+        println!("--------------------------------------------------");
+    }
+
+    let progress = BulkCompressProgress::default();
+    let start = std::time::Instant::now();
+    let mut last_log = std::time::Instant::now();
+
+    run_bulk_compress(dir_path, mode, max_threads, &progress, |ev| {
+        if silent {
+            return;
+        }
+        if let Some(ref err) = ev.error {
+            println!(
+                "[{}/{}] ERROR compressing {}: {}",
+                progress.done_files.load(Ordering::Relaxed),
+                ev.total,
+                ev.source_name,
+                err
+            );
+            return;
+        }
+        if ev.skipped_empty {
+            println!(
+                "[{}/{}] Skipping {} (archive contains no .dem files)",
+                progress.done_files.load(Ordering::Relaxed),
+                ev.total,
+                ev.source_name
+            );
+            return;
+        }
+
+        let done = progress.done_files.load(Ordering::Relaxed);
+        let should_log = ev.total <= 200
+            || done == ev.total
+            || done % 25 == 0
+            || last_log.elapsed().as_secs_f64() >= 2.0;
+        if should_log {
+            last_log = std::time::Instant::now();
+            let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+            let in_tot = progress.input_bytes.load(Ordering::Relaxed) as f64;
+            let raw_tot = progress.raw_bytes.load(Ordering::Relaxed) as f64;
+            let out_tot = progress.output_bytes.load(Ordering::Relaxed) as f64;
+            let saved = (in_tot - out_tot) / 1e6;
+            let raw_mb_s = (raw_tot / 1e6) / elapsed;
+            let eta_s = if done > 0 && done < ev.total {
+                elapsed * ((ev.total - done) as f64 / done as f64)
+            } else {
+                0.0
+            };
+            if ev.total <= 200 {
+                println!(
+                    "[{done}/{}] {} ({} demo(s)): {:.2} MB -> {:.2} MB (raw {:.2} MB) | cumulative saved {:.1} MB | {:.1} MB/s raw",
+                    ev.total,
+                    ev.source_name,
+                    ev.demos_written,
+                    ev.input_bytes as f64 / 1e6,
+                    ev.output_bytes as f64 / 1e6,
+                    ev.raw_bytes as f64 / 1e6,
+                    saved,
+                    raw_mb_s,
+                );
+            } else {
+                println!(
+                    "[{done}/{}] Compressed: {} demos | raw {:.2} MB -> .tfd {:.2} MB | net saved vs input: {:.2} MB | {:.1} MB/s | ETA {:.0}s",
+                    ev.total,
+                    progress.demos_written.load(Ordering::Relaxed),
+                    raw_tot / 1e6,
+                    out_tot / 1e6,
+                    saved,
+                    raw_mb_s,
+                    eta_s,
+                );
+            }
+        }
+    });
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let total_files = progress.total_files.load(Ordering::Relaxed);
+    let compressed_files = progress.compressed_files.load(Ordering::Relaxed);
+    let demos_written = progress.demos_written.load(Ordering::Relaxed);
+    let skipped_tfd = progress.skipped_already_tfd.load(Ordering::Relaxed);
+    let skipped_empty = progress.skipped_empty_archives.load(Ordering::Relaxed);
+    let failed_files = progress.failed_files.load(Ordering::Relaxed);
+    let input_bytes = progress.input_bytes.load(Ordering::Relaxed);
+    let raw_bytes = progress.raw_bytes.load(Ordering::Relaxed);
+    let output_bytes = progress.output_bytes.load(Ordering::Relaxed);
+    let fatal_err = progress.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let failures = progress.failures.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    if let Some(err) = fatal_err {
+        if silent {
+            let res = serde_json::json!({
+                "directory": dir_path.to_string_lossy(),
+                "mode": compress_mode_name(mode),
+                "error": err,
+                "skipped_already_tfd": skipped_tfd,
+            });
+            println!("{}", if pretty { serde_json::to_string_pretty(&res)? } else { serde_json::to_string(&res)? });
+            return Err(anyhow::anyhow!("{}", err));
+        }
+        println!("{}", err);
+        if skipped_tfd > 0 {
+            println!("Already .tfd/.dem.tfd skipped: {}", skipped_tfd);
+        }
+        return Err(anyhow::anyhow!("{}", err));
+    }
+
+    if !silent {
+        println!("--------------------------------------------------");
+        println!("Compression Completed in {:.2}s (mode: {})", elapsed, compress_mode_name(mode));
+        println!(
+            "Files: {compressed_files}/{total_files} compressed ({demos_written} demo(s) written) | {skipped_tfd} already .tfd | {skipped_empty} empty archive(s) | {failed_files} failed"
+        );
+        let pct_raw = if raw_bytes > 0 {
+            output_bytes as f64 / raw_bytes as f64 * 100.0
+        } else {
+            0.0
+        };
+        let pct_in = if input_bytes > 0 {
+            output_bytes as f64 / input_bytes as f64 * 100.0
+        } else {
+            0.0
+        };
+        let saved_mb = (input_bytes as f64 - output_bytes as f64) / 1e6;
+        println!(
+            "Size: {:.2} MB input (raw {:.2} MB) -> {:.2} MB .dem.tfd ({:.2}% of raw, {:.2}% of input, net saved {:.2} MB)",
+            input_bytes as f64 / 1e6,
+            raw_bytes as f64 / 1e6,
+            output_bytes as f64 / 1e6,
+            pct_raw,
+            pct_in,
+            saved_mb,
+        );
+        if !failures.is_empty() {
+            println!("Failed ({}):", failures.len());
+            for f in &failures {
+                println!("  {}", f);
+            }
+        }
+        println!("--------------------------------------------------");
+    } else {
+        let res = serde_json::json!({
+            "directory": dir_path.to_string_lossy(),
+            "mode": compress_mode_name(mode),
+            "elapsed_seconds": elapsed,
+            "total_files": total_files,
+            "compressed_files": compressed_files,
+            "demos_written": demos_written,
+            "skipped_already_tfd": skipped_tfd,
+            "skipped_empty_archives": skipped_empty,
+            "failed_files": failed_files,
+            "input_bytes": input_bytes,
+            "raw_bytes": raw_bytes,
+            "output_bytes": output_bytes,
+            "failures": failures,
+        });
+        println!("{}", if pretty { serde_json::to_string_pretty(&res)? } else { serde_json::to_string(&res)? });
+    }
+
+    Ok(())
+}
+
+fn run_cli_decompress_only(
+    dir_path: &Path,
+    max_threads: Option<usize>,
+    silent: bool,
+    pretty: bool,
+) -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+
+    let effective_threads = ThreadLimitSettings::resolve_max_threads(max_threads);
+    if !silent {
+        println!("Decompress-Only Directory: {}", dir_path.display());
+        println!("Worker threads: {}", effective_threads);
+        println!("--------------------------------------------------");
+    }
+
+    let progress = BulkDecompressProgress::default();
+    let start = std::time::Instant::now();
+    let mut last_log = std::time::Instant::now();
+
+    run_bulk_decompress(dir_path, max_threads, &progress, |ev| {
+        if silent {
+            return;
+        }
+        if let Some(ref err) = ev.error {
+            println!(
+                "[{}/{}] ERROR decompressing {}: {}",
+                progress.done_files.load(Ordering::Relaxed),
+                ev.total,
+                ev.source_name,
+                err
+            );
+            return;
+        }
+        if ev.skipped_empty {
+            println!(
+                "[{}/{}] Skipping {} (archive contains no .dem files)",
+                progress.done_files.load(Ordering::Relaxed),
+                ev.total,
+                ev.source_name
+            );
+            return;
+        }
+
+        let done = progress.done_files.load(Ordering::Relaxed);
+        let should_log = ev.total <= 200
+            || done == ev.total
+            || done % 25 == 0
+            || last_log.elapsed().as_secs_f64() >= 2.0;
+        if should_log {
+            last_log = std::time::Instant::now();
+            let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+            let in_tot = progress.input_bytes.load(Ordering::Relaxed) as f64;
+            let out_tot = progress.output_bytes.load(Ordering::Relaxed) as f64;
+            let out_mb_s = (out_tot / 1e6) / elapsed;
+            let eta_s = if done > 0 && done < ev.total {
+                elapsed * ((ev.total - done) as f64 / done as f64)
+            } else {
+                0.0
+            };
+            if ev.total <= 200 {
+                println!(
+                    "[{done}/{}] {} ({} demo(s)): {:.2} MB -> {:.2} MB | total {:.2} MB -> {:.2} MB | {:.1} MB/s",
+                    ev.total,
+                    ev.source_name,
+                    ev.demos_written,
+                    ev.input_bytes as f64 / 1e6,
+                    ev.output_bytes as f64 / 1e6,
+                    in_tot / 1e6,
+                    out_tot / 1e6,
+                    out_mb_s,
+                );
+            } else {
+                println!(
+                    "[{done}/{}] Decompressed: {} demos | {:.2} MB -> {:.2} MB | {:.1} MB/s | ETA {:.0}s",
+                    ev.total,
+                    progress.demos_written.load(Ordering::Relaxed),
+                    in_tot / 1e6,
+                    out_tot / 1e6,
+                    out_mb_s,
+                    eta_s,
+                );
+            }
+        }
+    });
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let total_files = progress.total_files.load(Ordering::Relaxed);
+    let decompressed_files = progress.decompressed_files.load(Ordering::Relaxed);
+    let demos_written = progress.demos_written.load(Ordering::Relaxed);
+    let skipped_dem = progress.skipped_already_dem.load(Ordering::Relaxed);
+    let skipped_empty = progress.skipped_empty_archives.load(Ordering::Relaxed);
+    let failed_files = progress.failed_files.load(Ordering::Relaxed);
+    let input_bytes = progress.input_bytes.load(Ordering::Relaxed);
+    let output_bytes = progress.output_bytes.load(Ordering::Relaxed);
+    let fatal_err = progress.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let failures = progress.failures.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    if let Some(err) = fatal_err {
+        if silent {
+            let res = serde_json::json!({
+                "directory": dir_path.to_string_lossy(),
+                "error": err,
+                "skipped_already_dem": skipped_dem,
+            });
+            println!("{}", if pretty { serde_json::to_string_pretty(&res)? } else { serde_json::to_string(&res)? });
+            return Err(anyhow::anyhow!("{}", err));
+        }
+        println!("{}", err);
+        if skipped_dem > 0 {
+            println!("Already .dem skipped: {}", skipped_dem);
+        }
+        return Err(anyhow::anyhow!("{}", err));
+    }
+
+    if !silent {
+        println!("--------------------------------------------------");
+        println!("Decompression Completed in {:.2}s", elapsed);
+        println!(
+            "Files: {decompressed_files}/{total_files} decompressed ({demos_written} demo(s) written) | {skipped_dem} already .dem | {skipped_empty} empty archive(s) | {failed_files} failed"
+        );
+        println!(
+            "Size: {:.2} MB input -> {:.2} MB .dem",
+            input_bytes as f64 / 1e6,
+            output_bytes as f64 / 1e6,
+        );
+        if !failures.is_empty() {
+            println!("Failed ({}):", failures.len());
+            for f in &failures {
+                println!("  {}", f);
+            }
+        }
+        println!("--------------------------------------------------");
+    } else {
+        let res = serde_json::json!({
+            "directory": dir_path.to_string_lossy(),
+            "elapsed_seconds": elapsed,
+            "total_files": total_files,
+            "decompressed_files": decompressed_files,
+            "demos_written": demos_written,
+            "skipped_already_dem": skipped_dem,
+            "skipped_empty_archives": skipped_empty,
+            "failed_files": failed_files,
+            "input_bytes": input_bytes,
+            "output_bytes": output_bytes,
+            "failures": failures,
+        });
+        println!("{}", if pretty { serde_json::to_string_pretty(&res)? } else { serde_json::to_string(&res)? });
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Error> {
     let mut opts = Options::new();
     opts.optopt("i", "input", "set input demo or archive file path", "PATH");
@@ -1405,6 +1845,29 @@ fn main() -> Result<(), Error> {
         "valve-only",
         "during bulk scan, do not analyse demos from non-Valve servers and count them as clean (like demos whose detections were all ignored)",
     );
+    opts.optopt(
+        "",
+        "threads",
+        "maximum concurrent threads for single-demo and bulk analysis (overrides params.json; default: physical CPU cores, max: logical threads)",
+        "COUNT",
+    );
+    opts.optflagopt(
+        "",
+        "compress-only",
+        "compress/recompress all demos and archives in a folder to .dem.tfd (in-place after roundtrip verification, no analysis). Optional mode: max (default), balanced, fast",
+        "MODE",
+    );
+    opts.optopt(
+        "",
+        "compress-mode",
+        "compression mode for --compress-only: max (default), balanced, or fast",
+        "MODE",
+    );
+    opts.optflag(
+        "",
+        "decompress-only",
+        "decompress/extract all .tfd and supported archive files in a folder to raw .dem (in-place, no analysis)",
+    );
 
     fn print_help(opts: &getopts::Options) {
         println!("{}", opts.usage("Usage: analysis-template [options]"));
@@ -1431,6 +1894,16 @@ fn main() -> Result<(), Error> {
     let strip = matches.opt_present("s") || matches.opt_present("strip");
     let strip_only = matches.opt_present("strip-only");
     let custom_scratch_dir = matches.opt_str("scratch-dir").map(PathBuf::from);
+    let cli_threads_override: Option<usize> = match matches.opt_str("threads") {
+        Some(raw) => match parse_threads_arg(&raw) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return Err(e);
+            }
+        },
+        None => None,
+    };
 
     // Check if ignoring marked cheaters is requested
     let ignore_marked = matches.opt_present("m")
@@ -1551,7 +2024,12 @@ fn main() -> Result<(), Error> {
                 let trimmed_k = raw_k.trim();
                 let is_general_setting = matches!(
                     trimmed_k,
-                    "sliding_window_ticks" | "sliding_window_detections" | "global_sliding_window_enabled" | "per_algorithm"
+                    "sliding_window_ticks"
+                        | "sliding_window_detections"
+                        | "global_sliding_window_enabled"
+                        | "per_algorithm"
+                        | ThreadLimitSettings::ENABLED_KEY
+                        | ThreadLimitSettings::MAX_THREADS_KEY
                 );
 
                 if let Some((algo, param_name)) = trimmed_k.split_once('.').or_else(|| trimmed_k.split_once(':')) {
@@ -1570,6 +2048,8 @@ fn main() -> Result<(), Error> {
             }
         }
     }
+
+    let max_threads = resolve_cli_max_threads(cli_threads_override, &config);
 
     let list_requested = matches.opt_present("l")
         || matches.opt_present("list-algorithms")
@@ -1602,6 +2082,91 @@ fn main() -> Result<(), Error> {
 
     // Also detect if -i was passed pointing to an existing directory
     let input_is_dir = input_opt.as_ref().map_or(false, |p| Path::new(p).is_dir());
+
+    if matches.opt_present("compress-only") && matches.opt_present("decompress-only") {
+        anyhow::bail!("--compress-only and --decompress-only cannot be used together");
+    }
+
+    if matches.opt_present("compress-only") {
+        let mut free_iter = matches.free.iter().cloned().collect::<std::collections::VecDeque<_>>();
+        let explicit_mode = matches
+            .opt_str("compress-mode")
+            .or_else(|| matches.opt_str("compress-only"));
+        let compress_mode = if let Some(raw_mode) = explicit_mode {
+            parse_compress_mode(&raw_mode)?
+        } else if free_iter.len() >= 2 && parse_compress_mode(&free_iter[0]).is_ok() {
+            let m = free_iter.pop_front().unwrap();
+            parse_compress_mode(&m)?
+        } else {
+            CompressMode::Max
+        };
+
+        let compress_dir_arg = matches
+            .opt_str("b")
+            .or_else(|| matches.opt_str("bulk"))
+            .or_else(|| matches.opt_str("scan"))
+            .or_else(|| free_iter.pop_front())
+            .or_else(|| if input_is_dir { input_opt.clone() } else { None });
+
+        let target_dir = match compress_dir_arg {
+            Some(dir_str) => {
+                let p = PathBuf::from(dir_str);
+                if !p.exists() {
+                    eprintln!("Error: Directory '{}' does not exist.", p.display());
+                    return Ok(());
+                }
+                if !p.is_dir() {
+                    eprintln!("Error: '{}' is not a directory.", p.display());
+                    return Ok(());
+                }
+                p
+            }
+            None => match find_default_tf2_dir() {
+                Some(dir) => dir,
+                None => {
+                    eprintln!("Error: Could not locate default Team Fortress 2 demo directory ('tf').");
+                    eprintln!("Please specify the demo directory explicitly: --bulk <DIR> --compress-only");
+                    return Ok(());
+                }
+            },
+        };
+
+        return run_cli_compress_only(&target_dir, compress_mode, max_threads, silent, pretty);
+    }
+
+    if matches.opt_present("decompress-only") {
+        let decompress_dir_arg = matches
+            .opt_str("b")
+            .or_else(|| matches.opt_str("bulk"))
+            .or_else(|| matches.opt_str("scan"))
+            .or_else(|| matches.free.first().cloned())
+            .or_else(|| if input_is_dir { input_opt.clone() } else { None });
+
+        let target_dir = match decompress_dir_arg {
+            Some(dir_str) => {
+                let p = PathBuf::from(dir_str);
+                if !p.exists() {
+                    eprintln!("Error: Directory '{}' does not exist.", p.display());
+                    return Ok(());
+                }
+                if !p.is_dir() {
+                    eprintln!("Error: '{}' is not a directory.", p.display());
+                    return Ok(());
+                }
+                p
+            }
+            None => match find_default_tf2_dir() {
+                Some(dir) => dir,
+                None => {
+                    eprintln!("Error: Could not locate default Team Fortress 2 demo directory ('tf').");
+                    eprintln!("Please specify the demo directory explicitly: --bulk <DIR> --decompress-only");
+                    return Ok(());
+                }
+            },
+        };
+
+        return run_cli_decompress_only(&target_dir, max_threads, silent, pretty);
+    }
 
     if bulk_flag_present || input_is_dir {
         // Resolve directory to scan
@@ -1663,6 +2228,7 @@ fn main() -> Result<(), Error> {
             matches.opt_present("valve-only"),
             custom_scratch_dir,
             matches.opt_present("cleanup-jsons"),
+            max_threads,
         );
     }
 
@@ -1705,6 +2271,7 @@ fn main() -> Result<(), Error> {
         strip,
         strip_only,
         custom_scratch_dir: &custom_scratch_dir,
+        max_threads,
     };
 
     if is_archive_path(Path::new(&demo_path)) {
@@ -1788,6 +2355,7 @@ struct SingleDemoArgs<'a> {
     strip: bool,
     strip_only: bool,
     custom_scratch_dir: &'a Option<PathBuf>,
+    max_threads: Option<usize>,
 }
 
 fn run_single_demo(
@@ -1906,7 +2474,7 @@ fn run_single_demo(
     }
 
     let general_settings = GeneralSettings::from_config_opt(&config);
-    let mut analyser = analyse_bytes_with_settings(&file_bytes, algorithms, &general_settings)?;
+    let mut analyser = analyse_bytes_with_settings_and_threads(&file_bytes, algorithms, &general_settings, args.max_threads)?;
 
     // If ignoring marked cheaters, filter detections
     if ignore_marked {
@@ -2220,6 +2788,7 @@ mod tests {
             false, // valve_only
             None,
             false, // cleanup_jsons
+            None,
         );
         assert!(res.is_ok());
 
@@ -2290,6 +2859,7 @@ mod tests {
             false, // valve_only
             None,
             false, // cleanup_jsons
+            None,
         );
         assert!(res.is_ok());
 
@@ -2302,5 +2872,50 @@ mod tests {
         assert_eq!(fs::read(&demo_path).unwrap(), mock_data, "Original demo content must remain intact and unstripped");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_threads_arg() {
+        let logical = ThreadLimitSettings::logical_threads();
+        assert_eq!(parse_threads_arg("1").unwrap(), 1);
+        assert_eq!(parse_threads_arg(" 2 ").unwrap(), 2.min(logical));
+        assert_eq!(parse_threads_arg("99999").unwrap(), logical);
+        assert!(parse_threads_arg("0").is_err());
+        assert!(parse_threads_arg("-2").is_err());
+        assert!(parse_threads_arg("abc").is_err());
+        assert!(parse_threads_arg("").is_err());
+    }
+
+    #[test]
+    fn test_resolve_cli_max_threads() {
+        let logical = ThreadLimitSettings::logical_threads();
+        let mut disabled_cfg = HashMap::new();
+        disabled_cfg.insert(
+            "general_settings".to_string(),
+            ThreadLimitSettings {
+                enabled: false,
+                max_threads: 2,
+            }
+            .to_parameters(),
+        );
+        let disabled_cfg = Some(disabled_cfg);
+
+        let mut enabled_cfg = HashMap::new();
+        enabled_cfg.insert(
+            "general_settings".to_string(),
+            ThreadLimitSettings {
+                enabled: true,
+                max_threads: 2,
+            }
+            .to_parameters(),
+        );
+        let enabled_cfg = Some(enabled_cfg);
+
+        assert_eq!(resolve_cli_max_threads(None, &None), None);
+        assert_eq!(resolve_cli_max_threads(None, &disabled_cfg), None);
+        assert_eq!(resolve_cli_max_threads(None, &enabled_cfg), Some(2.min(logical)));
+        assert_eq!(resolve_cli_max_threads(Some(1), &None), Some(1));
+        assert_eq!(resolve_cli_max_threads(Some(1), &disabled_cfg), Some(1));
+        assert_eq!(resolve_cli_max_threads(Some(1), &enabled_cfg), Some(1));
     }
 }

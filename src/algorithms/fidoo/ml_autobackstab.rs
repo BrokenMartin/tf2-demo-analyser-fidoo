@@ -563,9 +563,9 @@ impl MlAutoBackstab {
         Self {
             params: Parameters::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
-                ("min_score".to_string(), Parameter::Float(0.41)),
+                ("min_score".to_string(), Parameter::Float(0.32)),
                 ("min_stabs".to_string(), Parameter::Int(3)),
-                ("max_detections".to_string(), Parameter::Int(3)),
+                ("max_detections".to_string(), Parameter::Int(20)),
             ]),
             jg: JankGuard::default(),
             history: FxHashMap::default(),

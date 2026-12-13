@@ -396,6 +396,138 @@ impl UiScaleSettings {
     }
 }
 
+/// Thread limiter settings stored under "general_settings" in params.json.
+/// Affects single-demo and bulk scanning in both the GUI and CLI (when a params.json is passed).
+/// Live scanning is unaffected because it always runs on a single worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadLimitSettings {
+    /// When true, limits/sets maximum concurrent worker threads to `max_threads`.
+    /// When false, defaults to the physical CPU core count.
+    pub enabled: bool,
+    /// Maximum concurrent threads when `enabled` is true (clamped to `1..=logical_threads()`).
+    pub max_threads: usize,
+}
+
+impl Default for ThreadLimitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_threads: Self::default_threads(),
+        }
+    }
+}
+
+impl ThreadLimitSettings {
+    pub const ENABLED_KEY: &'static str = "thread_limiter_enabled";
+    pub const MAX_THREADS_KEY: &'static str = "max_concurrent_threads";
+
+    /// Logical CPU thread count available on this host (at least 1).
+    pub fn logical_threads() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Default concurrent thread count: physical CPU cores, bounded by available parallelism (at least 1).
+    pub fn default_threads() -> usize {
+        num_cpus::get_physical()
+            .min(Self::logical_threads())
+            .max(1)
+    }
+
+    /// Clamps a thread count into the supported range `1..=logical_threads()`.
+    pub fn clamp_threads(threads: usize) -> usize {
+        threads.clamp(1, Self::logical_threads())
+    }
+
+    /// Returns `Some(clamped_max_threads)` when enabled, or `None` when disabled.
+    pub fn effective_limit(&self) -> Option<usize> {
+        self.enabled.then(|| Self::clamp_threads(self.max_threads))
+    }
+
+    /// Resolves an optional explicit limit into a concrete thread count, defaulting to physical cores.
+    pub fn resolve_max_threads(override_limit: Option<usize>) -> usize {
+        match override_limit {
+            Some(n) => Self::clamp_threads(n),
+            None => Self::default_threads(),
+        }
+    }
+
+    /// Effective concurrent thread count for this setting (clamped `max_threads` if enabled, else physical cores).
+    pub fn effective_threads(&self) -> usize {
+        Self::resolve_max_threads(self.effective_limit())
+    }
+
+    /// Converts these settings into `Parameters` entries for `params.json`.
+    pub fn to_parameters(&self) -> Parameters {
+        let mut map = HashMap::new();
+        map.insert(Self::ENABLED_KEY.to_string(), Parameter::Bool(self.enabled));
+        map.insert(
+            Self::MAX_THREADS_KEY.to_string(),
+            Parameter::Int(Self::clamp_threads(self.max_threads).min(i32::MAX as usize) as i32),
+        );
+        map
+    }
+
+    /// Parses thread limiter settings from a `general_settings` map.
+    /// Missing or invalid values fall back to defaults; out-of-range thread counts are clamped.
+    pub fn from_parameters(params: &Parameters) -> Self {
+        let mut settings = Self::default();
+
+        for (k, v) in params {
+            let key = k.to_lowercase().replace([' ', '-'], "_");
+            match key.as_str() {
+                Self::ENABLED_KEY => {
+                    if let Ok(b) = bool::try_from(v) {
+                        settings.enabled = b;
+                    }
+                }
+                Self::MAX_THREADS_KEY => {
+                    let parsed = match v {
+                        Parameter::Int(i) => Some((*i).max(1) as usize),
+                        Parameter::UInt(u) => Some(usize::try_from(*u).unwrap_or(usize::MAX).max(1)),
+                        Parameter::Float(f) if f.is_finite() => {
+                            if *f <= 1.0 {
+                                Some(1)
+                            } else if *f >= usize::MAX as f32 {
+                                Some(usize::MAX)
+                            } else {
+                                Some(f.round() as usize)
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = parsed {
+                        settings.max_threads = Self::clamp_threads(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        settings
+    }
+
+    /// Extracts `ThreadLimitSettings` from a full config map (e.g., loaded from `params.json`).
+    pub fn from_config(config: &HashMap<String, Parameters>) -> Self {
+        for (key, params) in config {
+            let normalized = key.to_lowercase().replace([' ', '-'], "_");
+            if normalized == "general_settings" {
+                return Self::from_parameters(params);
+            }
+        }
+        Self::default()
+    }
+
+    /// Extracts `ThreadLimitSettings` from an optional config map without touching disk.
+    pub fn from_config_opt(config: &Option<HashMap<String, Parameters>>) -> Self {
+        config
+            .as_ref()
+            .map_or_else(Self::default, Self::from_config)
+    }
+}
+
 /// Parses a `#RRGGBB` (or `RRGGBB`) hex color code.
 pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
     let hex = s.trim();
@@ -641,6 +773,60 @@ mod tests {
         // The scale key does not disturb the sliding window settings
         let mut gen = GeneralSettings::default().to_parameters();
         gen.extend(scale.to_parameters());
+        assert_eq!(GeneralSettings::from_parameters(&gen), GeneralSettings::default());
+    }
+
+    #[test]
+    fn test_thread_limit_settings() {
+        let logical = ThreadLimitSettings::logical_threads();
+        let default_threads = ThreadLimitSettings::default_threads();
+        assert!(logical >= 1);
+        assert!(default_threads >= 1 && default_threads <= logical);
+
+        let def = ThreadLimitSettings::default();
+        assert!(!def.enabled);
+        assert_eq!(def.max_threads, default_threads);
+        assert_eq!(def.effective_limit(), None);
+        assert_eq!(def.effective_threads(), default_threads);
+
+        let enabled = ThreadLimitSettings {
+            enabled: true,
+            max_threads: 1,
+        };
+        assert_eq!(enabled.effective_limit(), Some(1));
+        assert_eq!(enabled.effective_threads(), 1);
+        assert_eq!(ThreadLimitSettings::from_parameters(&enabled.to_parameters()), enabled);
+
+        let mut cfg = HashMap::new();
+        cfg.insert("general_settings".to_string(), enabled.to_parameters());
+        assert_eq!(ThreadLimitSettings::from_config(&cfg), enabled);
+        assert_eq!(ThreadLimitSettings::from_config_opt(&Some(cfg)), enabled);
+        assert_eq!(ThreadLimitSettings::from_config_opt(&None), def);
+
+        // Out-of-range and wrongly typed values are clamped / ignored
+        let mut params = HashMap::new();
+        params.insert(ThreadLimitSettings::ENABLED_KEY.to_string(), Parameter::Bool(true));
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::Int(0));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, 1);
+
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::Int(-5));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, 1);
+
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::Int(99999));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, logical);
+
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::UInt(u64::MAX));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, logical);
+
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::Float(1.4));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, 1);
+
+        params.insert(ThreadLimitSettings::MAX_THREADS_KEY.to_string(), Parameter::Bool(false));
+        assert_eq!(ThreadLimitSettings::from_parameters(&params).max_threads, default_threads);
+
+        // Thread limiter keys do not disturb GeneralSettings
+        let mut gen = GeneralSettings::default().to_parameters();
+        gen.extend(enabled.to_parameters());
         assert_eq!(GeneralSettings::from_parameters(&gen), GeneralSettings::default());
     }
 

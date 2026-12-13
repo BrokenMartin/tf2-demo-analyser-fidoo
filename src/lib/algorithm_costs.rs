@@ -115,9 +115,14 @@ const WORKER_COUNT_TOLERANCE: f64 = 1.05;
 /// than the costs can keep busy. The most expensive algorithm always occupies one worker on its
 /// own, so beyond some point extra workers only sit idle.
 pub fn worker_count(costs: &[f64]) -> usize {
-    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let max_workers = num_cpus::get_physical()
-        .min(logical)
+    worker_count_with_limit(costs, None)
+}
+
+/// Number of workers for the given algorithm costs, using `max_threads` when provided
+/// (clamped to `1..=logical_threads()`) or physical CPU cores otherwise, and further bounded by
+/// `costs.len()` and `crate::MAX_WORKERS`.
+pub fn worker_count_with_limit(costs: &[f64], max_threads: Option<usize>) -> usize {
+    let max_workers = crate::lib::general_settings::ThreadLimitSettings::resolve_max_threads(max_threads)
         .min(costs.len())
         .min(crate::MAX_WORKERS)
         .max(1);
@@ -246,5 +251,23 @@ mod tests {
         assert_eq!(worker_count(&[10.0, 0.1, 0.1]), 1);
         // Many equal algorithms: use every core.
         assert_eq!(worker_count(&[1.0; 64]), cores);
+    }
+
+    #[test]
+    fn worker_count_respects_thread_limit() {
+        use crate::lib::general_settings::ThreadLimitSettings;
+        let logical = ThreadLimitSettings::logical_threads();
+        let default_cores = ThreadLimitSettings::default_threads();
+        let two = 2.min(logical).min(crate::MAX_WORKERS);
+        let max_cap = logical.min(crate::MAX_WORKERS);
+        let default_cap = default_cores.min(crate::MAX_WORKERS);
+
+        assert_eq!(worker_count_with_limit(&[1.0; 64], Some(1)), 1);
+        assert_eq!(worker_count_with_limit(&vec![1.0; two], Some(2)), two);
+        assert_eq!(worker_count_with_limit(&vec![1.0; max_cap], Some(logical)), max_cap);
+        assert_eq!(worker_count_with_limit(&vec![1.0; max_cap], Some(9999)), max_cap);
+        assert_eq!(worker_count_with_limit(&vec![1.0; default_cap], None), default_cap);
+        assert!(worker_count_with_limit(&[1.0; 64], Some(2)) <= 2);
+        assert!(worker_count_with_limit(&[1.0; 64], Some(logical)) <= max_cap);
     }
 }

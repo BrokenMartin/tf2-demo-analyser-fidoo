@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::base::cheat_analyser_base::CheatAnalyser;
-use crate::lib::algorithm::{analyse_bytes_from_tick, is_skipped_in_live_scan, CheatAlgorithm, Detection};
+use crate::lib::algorithm::{analyse_bytes_from_tick_with_threads, is_skipped_in_live_scan, CheatAlgorithm, Detection};
 use crate::lib::general_settings::GeneralSettings;
 
 /// Seconds between periodic live scans unless the user sets another interval.
@@ -25,6 +25,25 @@ pub const DEFAULT_LIVE_WARMUP_TICKS: u32 = 130;
 /// (thousands), while the demo ticks start at 0 after it, so the next scan would skip them.
 pub fn analysed_until(analyser: &CheatAnalyser) -> Option<u32> {
     analyser.past_signon().then(|| u32::from(analyser.tick))
+}
+
+/// The recorder's SteamID64 from the demo: the only player named like the header nick.
+pub fn demo_recorder_id(analyser: &CheatAnalyser) -> Option<u64> {
+    let header = analyser.state.header.as_ref().or(analyser.header.as_ref())?;
+    let nick = header.nick.trim_matches('\0').trim();
+    if nick.is_empty() {
+        return None;
+    }
+    let mut ids = analyser
+        .state
+        .player_names
+        .iter()
+        .filter(|(_, name)| name.trim() == nick)
+        .map(|(&id, _)| id);
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Some(id),
+        _ => None,
+    }
 }
 
 /// Results of the previous live scans of the demo being recorded. Each scan only runs the
@@ -109,6 +128,10 @@ pub struct RescanResult {
     pub analysed_bytes: usize,
     /// Sorted names of the algorithms that ran.
     pub algorithm_names: Vec<String>,
+    /// Player names known from the demo state, used for party chat alerts after adoption.
+    pub player_names: HashMap<u64, String>,
+    /// Recorder SteamID64 resolved from the demo header/player names.
+    pub recorder_id: Option<u64>,
 }
 
 /// Makes the live scanner and a manual rescan of the demo being recorded take turns: a rescan
@@ -217,6 +240,7 @@ impl LiveRescan {
         file: &Path,
         algorithms: Vec<Box<dyn CheatAlgorithm<'static> + Send>>,
         settings: &GeneralSettings,
+        max_threads: Option<usize>,
     ) -> anyhow::Result<CheatAnalyser<'static>> {
         self.guard.wait_for_live_scan()?;
         let bytes = std::fs::read(file)
@@ -229,7 +253,7 @@ impl LiveRescan {
             .collect();
         algorithm_names.sort();
 
-        let mut analyser = analyse_bytes_from_tick(&bytes, algorithms, 0)?;
+        let mut analyser = analyse_bytes_from_tick_with_threads(&bytes, algorithms, 0, max_threads)?;
         let result = RescanResult {
             demo_path: file.to_path_buf(),
             detections: analyser
@@ -242,6 +266,8 @@ impl LiveRescan {
             analysed_until: analysed_until(&analyser).unwrap_or(0),
             analysed_bytes: bytes.len(),
             algorithm_names,
+            player_names: analyser.state.player_names.clone(),
+            recorder_id: demo_recorder_id(&analyser),
         };
         analyser.apply_sliding_window(settings);
         if let Some(hidden) = &self.hidden_algorithm {
@@ -370,6 +396,8 @@ mod tests {
             analysed_until,
             analysed_bytes: 5000,
             algorithm_names: vec!["a".to_string()],
+            player_names: HashMap::new(),
+            recorder_id: None,
         }
     }
 

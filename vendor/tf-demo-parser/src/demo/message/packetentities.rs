@@ -308,7 +308,7 @@ fn test_bit_var_roundtrip() {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, PartialEq, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PacketEntitiesMessage {
     pub entities: Vec<PacketEntity>,
     pub removed_entities: Vec<EntityId>,
@@ -316,6 +316,20 @@ pub struct PacketEntitiesMessage {
     pub delta: Option<ServerTick>,
     pub base_line: BaselineIndex,
     pub updated_base_line: bool,
+    /// Bit offset of the entity data stream inside the message payload.
+    #[serde(skip)]
+    pub data_bit_pos: u32,
+}
+
+impl PartialEq for PacketEntitiesMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.entities == other.entities
+            && self.removed_entities == other.removed_entities
+            && self.max_entries == other.max_entries
+            && self.delta == other.delta
+            && self.base_line == other.base_line
+            && self.updated_base_line == other.updated_base_line
+    }
 }
 
 fn get_send_table(state: &ParserState, class: ClassId) -> Result<&SendTable> {
@@ -359,6 +373,7 @@ impl Parse<'_> for PacketEntitiesMessage {
         let length: u32 = stream.read_sized(20)?;
         let updated_base_line = stream.read()?;
 
+        let data_bit_pos = stream.pos() as u32;
         let mut data = stream.read_bits(length as usize)?;
 
         let mut entities = Vec::with_capacity(min(updated_entries, 128) as usize);
@@ -424,6 +439,7 @@ impl Parse<'_> for PacketEntitiesMessage {
             delta,
             base_line,
             updated_base_line,
+            data_bit_pos,
         })
     }
 }
@@ -537,7 +553,9 @@ impl PacketEntitiesMessage {
 
             match send_table.flattened_props.get(index as usize) {
                 Some(definition) => {
+                    let bit_pos = stream.pos() as u32;
                     let value = SendPropValue::parse(stream, &definition.parse_definition)?;
+                    let bit_len = stream.pos() as u32 - bit_pos;
 
                     #[cfg(feature = "trace")]
                     trace!(
@@ -551,6 +569,8 @@ impl PacketEntitiesMessage {
                         index: index as u32,
                         identifier: definition.identifier,
                         value,
+                        bit_pos,
+                        bit_len,
                     });
                 }
                 None => {
@@ -676,6 +696,7 @@ fn test_packet_entitier_message_roundtrip() {
             delta: None,
             base_line: BaselineIndex::First,
             updated_base_line: false,
+            data_bit_pos: 0,
         },
         &state,
     );
@@ -697,6 +718,7 @@ fn test_packet_entitier_message_roundtrip() {
             delta: None,
             base_line: BaselineIndex::First,
             updated_base_line: false,
+            data_bit_pos: 0,
         },
         &state,
     );
@@ -722,11 +744,15 @@ fn test_packet_entitier_message_roundtrip() {
                             index: 0,
                             identifier: SendPropIdentifier::new("table2", "prop1"),
                             value: SendPropValue::Integer(4),
+                            bit_pos: 0,
+                            bit_len: 0,
                         },
                         SendProp {
                             index: 2,
                             identifier: SendPropIdentifier::new("table2", "prop3"),
                             value: SendPropValue::Float(1.0),
+                            bit_pos: 0,
+                            bit_len: 0,
                         },
                     ],
                     in_pvs: true,
@@ -746,11 +772,15 @@ fn test_packet_entitier_message_roundtrip() {
                             index: 0,
                             identifier: SendPropIdentifier::new("table2", "prop1"),
                             value: SendPropValue::Integer(4),
+                            bit_pos: 0,
+                            bit_len: 0,
                         },
                         SendProp {
                             index: 2,
                             identifier: SendPropIdentifier::new("table2", "prop3"),
                             value: SendPropValue::Float(1.0),
+                            bit_pos: 0,
+                            bit_len: 0,
                         },
                     ],
                     in_pvs: true,
@@ -764,6 +794,7 @@ fn test_packet_entitier_message_roundtrip() {
             delta: None,
             base_line: BaselineIndex::First,
             updated_base_line: false,
+            data_bit_pos: 0,
         },
         &state,
     );

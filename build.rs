@@ -460,6 +460,7 @@ pub const EXPERIMENTAL_SOURCE_HASHES: &[u64] = {};
 
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/app_icon.ico");
         let mut res = winres::WindowsResource::new();
         res.set("FileDescription", "TF2 Demo Analysis Tool");
         res.set("ProductName", "TF2 Demo Analyser");
@@ -469,13 +470,10 @@ pub const EXPERIMENTAL_SOURCE_HASHES: &[u64] = {};
         if Path::new("assets/app_icon.ico").exists() {
             res.set_icon("assets/app_icon.ico");
         }
-        if let Err(e) = res.compile() {
-            eprintln!("cargo:warning=Failed to compile Windows resource: {}", e);
-        } else {
-            let resource_o = Path::new(&out_dir).join("resource.o");
-            if resource_o.exists() {
-                println!("cargo:rustc-link-arg-bins={}", resource_o.display());
-            }
+        res.compile().unwrap_or_else(|e| panic!("Failed to compile Windows resource: {}", e));
+        let resource_o = Path::new(&out_dir).join("resource.o");
+        if resource_o.exists() {
+            println!("cargo:rustc-link-arg-bins={}", resource_o.display());
         }
     }
 }

@@ -98,7 +98,16 @@ pub fn analyse_bytes_with_settings<'a>(
     algorithms: Vec<Box<dyn CheatAlgorithm<'a> + Send>>,
     settings: &GeneralSettings,
 ) -> anyhow::Result<CheatAnalyser<'a>> {
-    let mut analyser = analyse_bytes_from_tick(bytes, algorithms, 0)?;
+    analyse_bytes_with_settings_and_threads(bytes, algorithms, settings, None)
+}
+
+pub fn analyse_bytes_with_settings_and_threads<'a>(
+    bytes: &[u8],
+    algorithms: Vec<Box<dyn CheatAlgorithm<'a> + Send>>,
+    settings: &GeneralSettings,
+    max_threads: Option<usize>,
+) -> anyhow::Result<CheatAnalyser<'a>> {
+    let mut analyser = analyse_bytes_from_tick_with_threads(bytes, algorithms, 0, max_threads)?;
     analyser.apply_sliding_window(settings);
     Ok(analyser)
 }
@@ -109,6 +118,17 @@ pub fn analyse_bytes_from_tick<'a>(
     bytes: &[u8],
     algorithms: Vec<Box<dyn CheatAlgorithm<'a> + Send>>,
     from_tick: u32,
+) -> anyhow::Result<CheatAnalyser<'a>> {
+    analyse_bytes_from_tick_with_threads(bytes, algorithms, from_tick, None)
+}
+
+/// Analyses a demo without applying the sliding window filter, optionally bounding concurrent
+/// worker threads to `max_threads` (when `None`, defaults to physical CPU cores).
+pub fn analyse_bytes_from_tick_with_threads<'a>(
+    bytes: &[u8],
+    algorithms: Vec<Box<dyn CheatAlgorithm<'a> + Send>>,
+    from_tick: u32,
+    max_threads: Option<usize>,
 ) -> anyhow::Result<CheatAnalyser<'a>> {
     #[cfg(feature = "parallel")]
     {
@@ -121,7 +141,7 @@ pub fn analyse_bytes_from_tick<'a>(
 
         let names: Vec<&str> = algorithms.iter().map(|a| a.algorithm_name()).collect();
         let costs = algorithm_costs::estimate_costs(&names);
-        let num_threads = algorithm_costs::worker_count(&costs);
+        let num_threads = algorithm_costs::worker_count_with_limit(&costs, max_threads);
         if num_threads <= 1 {
             let demo = Demo::new(bytes);
             let mut analyser = analyse_sequential_from_tick(&demo, algorithms, from_tick)?;
@@ -188,6 +208,7 @@ pub fn analyse_bytes_from_tick<'a>(
     }
     #[cfg(not(feature = "parallel"))]
     {
+        let _ = max_threads;
         let demo = Demo::new(bytes);
         let mut analyser = analyse_sequential_from_tick(&demo, algorithms, from_tick)?;
         analyser.algorithms.clear();

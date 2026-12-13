@@ -1,6 +1,6 @@
 [package]
 name = "analysis-template"
-version = "1.8.0"
+version = "1.9.1"
 edition = "2021"
 default-run = "cli"
 
@@ -49,6 +49,9 @@ tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "optimization"] }
+zstd = "0.14"
+dem_compress = { path = "dem_compress", default-features = false }
+dkca = { git = "https://github.com/notreal-diplodocus/tf2-demo-compression-tool" }
 
 eframe = { version = "0.31.1", optional = true }
 egui = { version = "0.31.1", optional = true }
@@ -60,7 +63,7 @@ gui = [ "eframe", "egui", "dep:rfd" ]
 experimental = [
     "dep:unsafe-libopus",
 ]
-parallel = [ "dep:rayon" ]
+parallel = [ "dep:rayon", "dem_compress/parallel" ]
 rcon = [ "gui" ]
 tf2bd = []
 

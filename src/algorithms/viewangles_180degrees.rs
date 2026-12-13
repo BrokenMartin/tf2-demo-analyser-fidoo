@@ -2,145 +2,269 @@ use std::collections::HashMap;
 use anyhow::Error;
 use serde_json::json;
 use steamid_ng::SteamID;
-use tf_demo_parser::ParserState;
-use crate::{base::cheat_analyser_base::{CheatAnalyserState, PlayerState}, util::helpers::viewangle_delta};
+use tf_demo_parser::demo::data::DemoTick;
+use tf_demo_parser::demo::gamevent::GameEvent;
+use tf_demo_parser::demo::message::{GameEventMessage, Message};
+use tf_demo_parser::demo::parser::analyser::Class;
+use tf_demo_parser::demo::vector::Vector;
+use tf_demo_parser::{MessageType, ParserState};
 
+use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{Parameter, Parameters};
+use crate::util::helpers::{viewangle_delta, FxHashMap};
 
-// This example file looks for any examples of players rotating 180 degrees within a single server tick.
+/// Remote players' `m_angEyeAngles[1]` (yaw) is quantized to 10 bits (0..1023, step = 360/1023 ≈ 0.3519°).
+/// Because 1023 is odd, an exact 180° flip quantizes to 511 steps (+179.82405°) or 512 steps (-179.82405°).
+/// 179.8° sits strictly between 510 steps (179.4721°) and 511 steps (179.82405°), matching exact 180° flips
+/// for both quantized remote players and unquantized local players.
+const YAW_180_THRESHOLD: f32 = 179.8;
 
-// To start, define a struct containing any information you want to store/share between events.
-// Here we want to track the view angle and pitch angle of each player on the previous tick.
-// Later we will compare the previous and current view angles to see if they are 180 degrees apart.
+/// Pitch (`m_angEyeAngles[0]`) uses 8-bit quantization over [-90, 90] (255 steps, step = 180/255),
+/// so a full -90° <-> +90° flip is an exact 180.0°.
+const PITCH_180_THRESHOLD: f32 = 180.0;
+
+/// Ticks to ignore a player after a spawn, resupply, class change, teleport, or round restart.
+/// When the server calls `FixAngle` on spawn/teleport, in-flight client usercmds still carry the
+/// old angle for one RTT (~2–20 ticks), producing two ~180° snaps when it flips out and back.
+const RESET_COOLDOWN_TICKS: u32 = 66;
+
+/// Maximum per-tick displacement (HU/tick) before treating a jump as a teleport / spawn-room move.
+const TELEPORT_DIST_PER_TICK: f32 = 50.0;
+
+/// Maximum simulation-tick advance allowed for a single-snapshot comparison.
+/// Filters out large client lag spikes / packet-loss stalls while still catching fakelag (typically <= 14 ticks).
+const MAX_SIM_DELTA: i64 = 15;
+
+const ALGO_NAME: &str = "viewangles_180degrees";
+
 pub struct ViewAngles180Degrees {
-    /// Tick of the previous on_tick call and what it needs of that tick's players. Only these
-    /// fields are kept (cloning the whole state every tick was most of the algorithm's cost).
-    previous: Option<PreviousTick>,
+    prev_tick: Option<u32>,
+    players: FxHashMap<u64, PlayerTrack>,
+    event_resets: FxHashMap<u64, u32>,
+    last_round_reset_tick: u32,
     params: Parameters,
 }
 
-/// The previous tick's players that were in PVS and alive, in player order, with their eye angles.
-struct PreviousTick {
-    tick: u32,
-    players: Vec<(String, f32, f32)>,
+struct PlayerTrack {
+    last_seen_tick: u32,
+    yaw: f32,
+    pitch: f32,
+    sim_tick: i64,
+    pos: Vector,
+    class: Class,
+    alive: bool,
+    in_pvs: bool,
+    last_reset_tick: u32,
 }
-
-// Then implement a pub fn new for your struct.
-// Use the new() function to initalize any variables specified in the struct.
-// IMPORTANT: new() gets called even if the algorithm is not selected! Don't do any non-ephemeral operations here; use CheatAlgorithm::init() instead.
-// Additional helper functions and consts also go here.
 
 impl ViewAngles180Degrees {
     pub fn new() -> Self {
-        let analyser: ViewAngles180Degrees = ViewAngles180Degrees { 
-            previous: None,
+        Self {
+            prev_tick: None,
+            players: FxHashMap::default(),
+            event_resets: FxHashMap::default(),
+            last_round_reset_tick: 0,
             params: HashMap::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
             ]),
-        };
-        analyser
+        }
     }
 }
 
-// Implement the CheatAlgorithm trait. This is where the bulk of your algorithm resides.
-// Any interesting detections should be documented in a Detection object and returned within a vector.
-// You can attach whatever json data you want to each detection via the "data" field.
-// You don't have to implement every function in CheatAlgorithm; see its definition for a complete list of functions.
-
 impl<'a> CheatAlgorithm<'a> for ViewAngles180Degrees {
-    // REQUIRED: Should this algorithm run by default if -a isn't specified?
-    // Generally should be true, unless you're doing dev-only stuff (writing to files, printing debug output, etc).
-    // REQUIRED: Set your algorithm's name here. Best practice is to match the filename.
     fn algorithm_name(&self) -> &str {
-        "viewangles_180degrees"
+        ALGO_NAME
     }
 
     fn tooltip(&self) -> &'static str {
         "Detects 1-tick viewangle turns of 180 degrees (typically caused by anti-aim)."
     }
 
+    fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
+        Ok(vec![MessageType::GameEvent])
+    }
+
+    fn on_message(
+        &mut self,
+        message: &Message,
+        state: &CheatAnalyserState,
+        _: &ParserState,
+        tick: DemoTick,
+    ) -> Result<Vec<Detection>, Error> {
+        if let Message::GameEvent(GameEventMessage { event, .. }) = message {
+            let t = u32::from(tick);
+            match event {
+                GameEvent::PlayerSpawn(e) => {
+                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
+                        self.event_resets.insert(id, t);
+                    }
+                }
+                GameEvent::PostInventoryApplication(e) => {
+                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
+                        self.event_resets.insert(id, t);
+                    }
+                }
+                GameEvent::PlayerTeleported(e) => {
+                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
+                        self.event_resets.insert(id, t);
+                    }
+                }
+                GameEvent::TeamPlayRoundStart(_) | GameEvent::TeamPlayRestartRound(_) => {
+                    self.last_round_reset_tick = t;
+                }
+                _ => {}
+            }
+        }
+        Ok(Vec::new())
+    }
+
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
         let ticknum = u32::from(state.tick);
-        let players = &state.players;
+        let prev_tick = self.prev_tick;
+        let tick_delta = match prev_tick {
+            Some(pt) if ticknum > 0 => ticknum.saturating_sub(pt),
+            _ => 0,
+        };
 
         let mut detections = Vec::new();
 
-        // In the vast majority of cases you will only want to iterate over players that are:
-        // - In PVS (data is being sent to the client)
-        // - Alive (you can't cheat if you're dead)
-        // - Not a tf_bot (you can't convict a tf_bot)
-        for player in players.iter().filter(|p| {
-            p.in_pvs && p.state == PlayerState::Alive && p.info.as_ref().is_some_and(|info| info.steam_id != "BOT")
-        }) {
-            let info = match &player.info {
-                Some(info) => info,
-                None => {continue}
-            };
+        for player in &state.players {
+            let Some(info) = &player.info else { continue };
+            if info.steam_id == "BOT" {
+                continue;
+            }
+            let Ok(steam_id) = SteamID::from_steam3(&info.steam_id) else { continue };
+            let steam_id64 = u64::from(steam_id);
 
-            let steam_id = &info.steam_id;
-            let tick_delta = {
-                if ticknum == 0 {
-                    0
-                } else {
-                    ticknum - self.previous.as_ref().map_or(0, |prev| prev.tick)
+            let is_alive = player.state == PlayerState::Alive;
+            let sim_tick = state.sim_tick(player);
+            let ev_reset = self
+                .event_resets
+                .get(&steam_id64)
+                .copied()
+                .unwrap_or(0)
+                .max(self.last_round_reset_tick);
+
+            if let Some(prev) = self.players.get_mut(&steam_id64) {
+                let contiguous = prev_tick.is_some_and(|pt| prev.last_seen_tick == pt);
+                let dt_scale = tick_delta.max(1) as f32;
+                let dx = player.position.x - prev.pos.x;
+                let dy = player.position.y - prev.pos.y;
+                let dz = (player.position.z - prev.pos.z).abs();
+                let max_move = TELEPORT_DIST_PER_TICK * dt_scale;
+                let teleported =
+                    contiguous && prev.in_pvs && player.in_pvs && (dx * dx + dy * dy > max_move * max_move || dz > max_move);
+                let spawned = !prev.alive && is_alive;
+                let class_changed = prev.class != player.class;
+
+                if spawned || teleported || class_changed {
+                    prev.last_reset_tick = ticknum;
                 }
-            };
+                if ev_reset > prev.last_reset_tick {
+                    prev.last_reset_tick = ev_reset;
+                }
 
-            let (va_delta, pa_delta) = self.previous.as_ref()
-                .map_or((f32::NAN, f32::NAN), |prev| {
-                    match prev.players.iter().find(|(prev_steam_id, _, _)| prev_steam_id == steam_id) {
-                        Some(&(_, prev_viewangle, prev_pitchangle)) => {
-                            viewangle_delta(player.view_angle, player.pitch_angle, prev_viewangle, prev_pitchangle, tick_delta)
-                        },
-                        None => (f32::NAN, f32::NAN)
+                if contiguous
+                    && is_alive
+                    && player.in_pvs
+                    && prev.alive
+                    && prev.in_pvs
+                    && ticknum.saturating_sub(prev.last_reset_tick) >= RESET_COOLDOWN_TICKS
+                {
+                    let sim_delta = sim_tick - prev.sim_tick;
+                    // Only evaluate single-step updates: either a 1-server-tick simulation step
+                    // (even across a 2-demo-tick snapshot gap) or consecutive demo ticks without
+                    // a large client lag spike.
+                    let effective_dt = if sim_delta == 1 {
+                        Some(1)
+                    } else if tick_delta <= 1 && sim_delta <= MAX_SIM_DELTA {
+                        Some(1)
+                    } else {
+                        None
+                    };
+
+                    if let Some(dt) = effective_dt {
+                        let (va_delta, pa_delta) = viewangle_delta(
+                            player.view_angle,
+                            player.pitch_angle,
+                            prev.yaw,
+                            prev.pitch,
+                            dt,
+                        );
+
+                        if va_delta.abs() >= YAW_180_THRESHOLD || pa_delta.abs() >= PITCH_180_THRESHOLD {
+                            let class_name = player.class_name();
+                            let weapon_name = state.get_player_weapon(player);
+                            detections.push(Detection {
+                                tick: ticknum,
+                                algorithm: ALGO_NAME.to_string(),
+                                player: steam_id64,
+                                data: json!({
+                                    "class": class_name,
+                                    "weapon": weapon_name,
+                                    "va_delta": va_delta,
+                                    "pa_delta": pa_delta
+                                }),
+                            });
+                        }
                     }
-                });
-            // Creating the detection object
-            // Avoid creating multiple detection objects for the same player and tick.
-            // Nothing will break if you do, but it will overrepresent the data point.
-            if va_delta.abs() >= 180.0 || pa_delta.abs() >= 180.0 {
-                let class_name = player.class_name();
-                let weapon_name = state.get_player_weapon(player);
-                detections.push(Detection { 
-                    tick: ticknum,
-                    algorithm: self.algorithm_name().to_string(),
-                    player: u64::from(SteamID::from_steam3(&steam_id).unwrap()),
-                    data: json!({
-                        "class": class_name,
-                        "weapon": weapon_name,
-                        "va_delta": va_delta,
-                        "pa_delta": pa_delta
-                    })
-                });
-            }
-        }
-        // Same players the lookup above accepts: in PVS, alive, with user info (kept in order so
-        // the first match wins as before). The buffer and its strings are reused between ticks.
-        let previous = self.previous.get_or_insert_with(|| PreviousTick { tick: 0, players: Vec::new() });
-        previous.tick = state.tick.into();
-        let mut kept = 0;
-        for p in players.iter().filter(|p| p.in_pvs && p.state == PlayerState::Alive) {
-            let Some(info) = &p.info else { continue };
-            if kept < previous.players.len() {
-                let entry = &mut previous.players[kept];
-                entry.0.clone_from(&info.steam_id);
-                entry.1 = p.view_angle;
-                entry.2 = p.pitch_angle;
+                }
+
+                prev.last_seen_tick = ticknum;
+                prev.yaw = player.view_angle;
+                prev.pitch = player.pitch_angle;
+                prev.sim_tick = sim_tick;
+                prev.pos = player.position;
+                prev.class = player.class;
+                prev.alive = is_alive;
+                prev.in_pvs = player.in_pvs;
             } else {
-                previous.players.push((info.steam_id.clone(), p.view_angle, p.pitch_angle));
+                self.players.insert(
+                    steam_id64,
+                    PlayerTrack {
+                        last_seen_tick: ticknum,
+                        yaw: player.view_angle,
+                        pitch: player.pitch_angle,
+                        sim_tick,
+                        pos: player.position,
+                        class: player.class,
+                        alive: is_alive,
+                        in_pvs: player.in_pvs,
+                        last_reset_tick: ev_reset,
+                    },
+                );
             }
-            kept += 1;
         }
-        previous.players.truncate(kept);
-        // Any detections returned are official and final!
-        // If you don't want to return any detections, just return an empty vector.
-        // If your algorithm needs future ticks, you can store the detections within your algorithm's struct.
-        // You can then return them in a later CheatAlgorithm::on_tick() or in CheatAlgorithm::finish().
+
+        self.prev_tick = Some(ticknum);
         Ok(detections)
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
         Some(&mut self.params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantized_10bit_180_flip_meets_threshold() {
+        // 10-bit quantization: 360.0 / 1023.0 per step
+        let step = 360.0_f32 / 1023.0;
+        let yaw_a = 442.0 * step; // ~155.5425°
+        let yaw_b_511 = (442.0 + 511.0) * step; // +179.82405°
+        let yaw_b_512 = (442.0 + 512.0) * step; // -179.82405°
+        let yaw_b_510 = (442.0 + 510.0) * step; // +179.47214°
+
+        let (d511, _) = viewangle_delta(yaw_b_511, 0.0, yaw_a, 0.0, 1);
+        let (d512, _) = viewangle_delta(yaw_b_512, 0.0, yaw_a, 0.0, 1);
+        let (d510, _) = viewangle_delta(yaw_b_510, 0.0, yaw_a, 0.0, 1);
+
+        assert!(d511.abs() >= YAW_180_THRESHOLD, "511 steps ({d511}) should trigger");
+        assert!(d512.abs() >= YAW_180_THRESHOLD, "512 steps ({d512}) should trigger");
+        assert!(d510.abs() < YAW_180_THRESHOLD, "510 steps ({d510}) should not trigger");
     }
 }

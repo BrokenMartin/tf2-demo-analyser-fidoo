@@ -8,8 +8,8 @@ use analysis_template::{
     header_view::HeaderWindow,
     playerlist_view::{PlayerHighlights, PlayerlistWindow, TagHighlight},
     lib::{
-        algorithm::{analyse_bytes_with_settings, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm, Detection},
-        general_settings::{format_hex_rgb, parse_hex_rgb, ColorSettings, GeneralSettings, UiScaleSettings},
+        algorithm::{analyse_bytes_with_settings_and_threads, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm, Detection},
+        general_settings::{format_hex_rgb, parse_hex_rgb, ColorSettings, GeneralSettings, ThreadLimitSettings, UiScaleSettings},
         live_scan::LiveRescan,
         parameters::{strip_session_only_parameters, Parameter, Parameters},
     },
@@ -24,8 +24,13 @@ use analysis_template::rcon::{
 use analysis_template::{tf2bd::Tf2bdSettings, tf2bd_view::Tf2bdUi};
 use analysis_template::{debug_log, util::debug_log};
 use analysis_template::util::archive::{
-    extract_demo_to_temp, format_byte_size, is_archive_path, list_demos_in_archive,
-    ArchiveDemoEntry, ExtractedTempDemo, ARCHIVE_EXTENSIONS,
+    detect_archive_format, extract_all_demos_st, extract_demo_to_temp, format_byte_size,
+    is_archive_path, is_bulk_scannable_file, list_demos_in_archive, ArchiveDemoEntry,
+    ArchiveFormat, ExtractedTempDemo, ARCHIVE_EXTENSIONS,
+};
+use analysis_template::util::bulk_compress::{
+    run_bulk_compress, run_bulk_decompress, BulkCompressProgress, BulkDecompressProgress,
+    CompressMode,
 };
 use eframe::egui;
 use itertools::Itertools;
@@ -495,6 +500,8 @@ struct BulkScanUi {
     /// The user typed or browsed a folder; it is no longer refilled from the TF2 folder.
     dir_edited: bool,
     progress: Option<std::sync::Arc<BulkScanProgress>>,
+    compress_progress: Option<std::sync::Arc<BulkCompressProgress>>,
+    decompress_progress: Option<std::sync::Arc<BulkDecompressProgress>>,
 }
 
 impl BulkScanUi {
@@ -508,13 +515,31 @@ impl BulkScanUi {
             dir: String::new(),
             dir_edited: false,
             progress: None,
+            compress_progress: None,
+            decompress_progress: None,
         }
     }
 
     fn is_running(&self) -> bool {
-        self.progress
+        let scan_running = self
+            .progress
+            .as_ref()
+            .is_some_and(|p| !p.finished.load(std::sync::atomic::Ordering::Relaxed));
+        if self
+            .compress_progress
             .as_ref()
             .is_some_and(|p| !p.finished.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return true;
+        }
+        if self
+            .decompress_progress
+            .as_ref()
+            .is_some_and(|p| !p.finished.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return true;
+        }
+        scan_running
     }
 }
 
@@ -541,46 +566,79 @@ fn move_demo_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Resu
     Ok(())
 }
 
-/// Analyses one demo of a bulk scan with the GUI's algorithms and parameters on the calling
-/// thread. A demo that makes the parser or an algorithm panic is reported as failed. With
-/// `valve_only`, a demo from a non-Valve server is not analysed and returns `None`.
+enum BulkScanDemoOutcome {
+    Analysed(Vec<Detection>),
+    NonValve,
+    EmptyArchive,
+}
+
+/// Analyses one demo (or archive) of a bulk scan with the GUI's algorithms and parameters on the calling
+/// thread. A demo that makes the parser or an algorithm panic is reported as failed.
 fn analyse_bulk_scan_demo(
     path: &std::path::Path,
     algos: &HashMap<String, bool>,
     params: &HashMap<String, Parameters>,
     general_settings: &GeneralSettings,
     valve_only: bool,
-) -> Result<Option<Vec<Detection>>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("failed to read file: {e}"))?;
-    if valve_only {
-        let header = analysis_template::header_view::HeaderData::parse_bytes(&bytes, String::new())
-            .map_err(|e| format!("failed to read demo header: {e}"))?;
-        if !header.is_valve_server() {
-            return Ok(None);
-        }
-    }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut algorithms = get_algorithms();
-        algorithms.retain(|a| algos.get(a.algorithm_name()).copied().unwrap_or(false));
-        for a in algorithms.iter_mut() {
-            if let Some(p) = params.get(a.algorithm_name()) {
-                if let Some(algo_params) = a.params() {
-                    algo_params.clone_from(p);
-                }
+) -> Result<BulkScanDemoOutcome, String> {
+    let run_one = |bytes: &[u8]| -> Result<Option<Vec<Detection>>, String> {
+        if valve_only {
+            let header = analysis_template::header_view::HeaderData::parse_bytes(bytes, String::new())
+                .map_err(|e| format!("failed to read demo header: {e}"))?;
+            if !header.is_valve_server() {
+                return Ok(None);
             }
         }
-        analyse_with_settings(&tf_demo_parser::Demo::new(&bytes), algorithms, general_settings)
-            .map(|analyser| Some(analyser.detections))
-            .map_err(|e| e.to_string())
-    }))
-    .unwrap_or_else(|panic| {
-        let msg = panic
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown panic".to_string());
-        Err(format!("analysis panicked (corrupted demo?): {msg}"))
-    })
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut algorithms = get_algorithms();
+            algorithms.retain(|a| algos.get(a.algorithm_name()).copied().unwrap_or(false));
+            for a in algorithms.iter_mut() {
+                if let Some(p) = params.get(a.algorithm_name()) {
+                    if let Some(algo_params) = a.params() {
+                        algo_params.clone_from(p);
+                    }
+                }
+            }
+            analyse_with_settings(&tf_demo_parser::Demo::new(bytes), algorithms, general_settings)
+                .map(|analyser| Some(analyser.detections))
+                .map_err(|e| e.to_string())
+        }))
+        .unwrap_or_else(|panic| {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(format!("analysis panicked (corrupted demo?): {msg}"))
+        })
+    };
+
+    if is_archive_path(path) {
+        let entries = extract_all_demos_st(path)
+            .map_err(|e| format!("failed to extract archive: {e}"))?;
+        if entries.is_empty() {
+            return Ok(BulkScanDemoOutcome::EmptyArchive);
+        }
+        let mut all_detections = Vec::new();
+        let mut any_valve = false;
+        for (_, bytes) in entries {
+            if let Some(dets) = run_one(&bytes)? {
+                any_valve = true;
+                all_detections.extend(dets);
+            }
+        }
+        return if any_valve {
+            Ok(BulkScanDemoOutcome::Analysed(all_detections))
+        } else {
+            Ok(BulkScanDemoOutcome::NonValve)
+        };
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read file: {e}"))?;
+    match run_one(&bytes)? {
+        Some(dets) => Ok(BulkScanDemoOutcome::Analysed(dets)),
+        None => Ok(BulkScanDemoOutcome::NonValve),
+    }
 }
 
 /// Writes the flagged demos of a bulk scan without moving to `bulk_scan_flagged_<date>.txt` next to
@@ -639,18 +697,16 @@ fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, c
     };
     let mut demo_files: Vec<std::path::PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("dem"))
-        })
+        .filter(|p| p.is_file() && is_bulk_scannable_file(p))
         .collect();
     demo_files.sort();
     let total = demo_files.len();
     progress.total.store(total, Ordering::Relaxed);
     if total == 0 {
-        return finish(Some(format!("No .dem files found directly in '{}'", job.dir.display())));
+        return finish(Some(format!(
+            "No .dem or archive files found directly in '{}'",
+            job.dir.display()
+        )));
     }
 
     let sus_dir = job.dir.join("sus");
@@ -664,9 +720,8 @@ fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, c
     }
 
     let general_settings = GeneralSettings::from_config(&job.params);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    let threads = ThreadLimitSettings::from_config(&job.params)
+        .effective_threads()
         .min(total)
         .max(1);
     // The per-demo analyser output would interleave between the demos analysed at the same time
@@ -725,11 +780,18 @@ fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, c
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_else(|| "unknown.dem".to_string());
             match result {
-                Ok(detections) => {
-                    let detections = detections.unwrap_or_else(|| {
-                        progress.non_valve.fetch_add(1, Ordering::Relaxed);
-                        Vec::new()
-                    });
+                Ok(BulkScanDemoOutcome::EmptyArchive) => {
+                    // Empty archive: leave untouched and advance progress.
+                }
+                Ok(outcome) => {
+                    let detections = match outcome {
+                        BulkScanDemoOutcome::Analysed(dets) => dets,
+                        BulkScanDemoOutcome::NonValve => {
+                            progress.non_valve.fetch_add(1, Ordering::Relaxed);
+                            Vec::new()
+                        }
+                        BulkScanDemoOutcome::EmptyArchive => unreachable!(),
+                    };
                     let mut qualifying = 0;
                     if job.ignore_deleted && !progress.cancel.load(Ordering::Relaxed) {
                         let players: HashSet<u64> = detections
@@ -890,6 +952,94 @@ fn write_detections_file(demo_stem: &str, extension: &str, contents: &str) -> Re
     let path = dir.join(format!("{safe_stem}_detections.{extension}"));
     std::fs::write(&path, contents).map_err(|e| format!("Failed to write detections file: {e}"))?;
     Ok(path)
+}
+
+fn copied_demo_temp_dir() -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("demo_analysis_copied");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp directory: {e}"))?;
+    Ok(dir)
+}
+
+fn sanitize_copied_demo_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "demo".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_atomic_replace(
+    dir: &std::path::Path,
+    final_path: &std::path::Path,
+    write_fn: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<std::path::PathBuf, String> {
+    static COPY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COPY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{seq}.tmp",
+        final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("demo"),
+        std::process::id(),
+    );
+    let tmp_path = dir.join(tmp_name);
+    if let Err(e) = write_fn(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(err) = std::fs::remove_file(final_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to replace existing file: {err}"));
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize copied demo file: {err}"));
+    }
+    Ok(final_path.to_path_buf())
+}
+
+fn prepare_copied_dem_file(src_dem: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = copied_demo_temp_dir()?;
+    let raw_name = src_dem
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("demo.dem");
+    let safe_name = sanitize_copied_demo_component(raw_name);
+    let final_name = if safe_name.to_ascii_lowercase().ends_with(".dem") {
+        safe_name
+    } else {
+        format!("{safe_name}.dem")
+    };
+    let final_path = dir.join(final_name);
+    write_atomic_replace(&dir, &final_path, |tmp| {
+        std::fs::copy(src_dem, tmp)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to copy demo file: {e}"))
+    })
+}
+
+fn prepare_copied_tfd_file(src_dem: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = copied_demo_temp_dir()?;
+    let raw_stem = src_dem
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("demo");
+    let safe_stem = sanitize_copied_demo_component(raw_stem);
+    let final_path = dir.join(format!("{safe_stem}.dem.tfd"));
+    let raw = std::fs::read(src_dem).map_err(|e| format!("Failed to read demo file: {e}"))?;
+    let compressed = dem_compress::compress(&raw)
+        .map_err(|e| format!("Failed to compress demo to .tfd: {e}"))?;
+    write_atomic_replace(&dir, &final_path, |tmp| {
+        std::fs::write(tmp, &compressed).map_err(|e| format!("Failed to write .tfd file: {e}"))
+    })
 }
 
 /// Whether an algorithm is shown for the parameter search: by its name or the name of one of its parameters.
@@ -1072,6 +1222,7 @@ struct Gui {
     reported_ids: HashSet<u64>,
 
     copied_demo_feedback: Option<std::time::Instant>,
+    copy_demo_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     copied_detections_feedback: Option<std::time::Instant>,
     replay_feedback: Option<(std::time::Instant, Result<usize, String>)>,
     strip_feedback: Option<(std::time::Instant, Result<usize, String>)>,
@@ -1135,6 +1286,12 @@ struct Gui {
     rt_status_message: Option<String>,
     #[cfg(feature = "rcon")]
     rcon_connected: bool,
+    #[cfg(feature = "rcon")]
+    show_rcon_steam_running_prompt: bool,
+    #[cfg(feature = "rcon")]
+    rcon_steam_retry_still_running: bool,
+    #[cfg(feature = "rcon")]
+    rcon_setup_feedback: Option<RconSetupFeedback>,
     #[cfg(feature = "tf2bd")]
     tf2bd: Tf2bdUi,
 
@@ -1160,10 +1317,18 @@ struct Gui {
     available_update: std::sync::Arc<std::sync::OnceLock<AvailableUpdate>>,
 }
 
+#[cfg(feature = "rcon")]
+enum RconSetupFeedback {
+    Ok(String),
+    Warn(String),
+    Err(String),
+}
+
 struct AnalysisJob {
     file: std::path::PathBuf,
     algorithms: Vec<Box<dyn CheatAlgorithm<'static> + Send>>,
     general_settings: GeneralSettings,
+    max_threads: Option<usize>,
     send: std::sync::mpsc::Sender<anyhow::Result<CheatAnalyser<'static>>>,
     repaint_ctx: egui::Context,
     /// Set when the demo is also being scanned live: the analysis then waits for the running live
@@ -1440,6 +1605,62 @@ impl Gui {
         }
     }
 
+    #[cfg(feature = "rcon")]
+    fn trigger_rcon_auto_setup(&mut self, allow_while_steam_running: bool) {
+        if let Some(Parameter::String(dir)) = self
+            .params
+            .get("general_settings")
+            .and_then(|g| g.get(Self::TF2_DIR_KEY))
+        {
+            analysis_template::util::helpers::set_tf2_dir_override(Some(
+                std::path::PathBuf::from(dir.as_str()),
+            ));
+        }
+
+        let rcon_map = self.params.get("rcon");
+        let port = match rcon_map.and_then(|p| p.get("port")) {
+            Some(Parameter::Int(p)) => *p,
+            _ => 27015,
+        };
+        let password = match rcon_map.and_then(|p| p.get("password")) {
+            Some(Parameter::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+
+        let steam_running = analysis_template::rcon::setup::is_steam_running();
+        if !allow_while_steam_running
+            && steam_running
+            && analysis_template::rcon::setup::needs_steam_launch_options_edit()
+        {
+            self.show_rcon_steam_running_prompt = true;
+            self.rcon_steam_retry_still_running = false;
+            return;
+        }
+
+        match analysis_template::rcon::setup::run_auto_setup(&password, port, steam_running) {
+            Ok(report) => {
+                let rcon_params = self.params.entry("rcon".to_string()).or_default();
+                rcon_params.insert("port".to_string(), Parameter::Int(port));
+                rcon_params.insert(
+                    "password".to_string(),
+                    Parameter::String(report.password.clone()),
+                );
+                self.save_params();
+                let summary = report.summary();
+                debug_log!("[RCON Setup] {summary}");
+                self.rcon_setup_feedback = Some(if report.has_warning() {
+                    RconSetupFeedback::Warn(summary)
+                } else {
+                    RconSetupFeedback::Ok(summary)
+                });
+            }
+            Err(err) => {
+                debug_log!("[RCON Setup] Failed: {err}");
+                self.rcon_setup_feedback = Some(RconSetupFeedback::Err(err));
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let mut params: HashMap<String, Parameters> = HashMap::new();
         let mut algo_tooltips: HashMap<String, &'static str> = HashMap::new();
@@ -1537,17 +1758,31 @@ impl Gui {
             .into_iter()
             .chain(ColorSettings::default().to_parameters())
             .chain(UiScaleSettings::default().to_parameters())
+            .chain(ThreadLimitSettings::default().to_parameters())
         {
             gen_params.entry(key).or_insert(value);
         }
         // Normalize the stored scale (hand-edited or wrongly typed values) to an in-range percentage
         let ui_scale = UiScaleSettings::from_parameters(gen_params).percent;
         gen_params.insert(UiScaleSettings::KEY.to_string(), Parameter::Int(ui_scale));
+        // Normalize stored thread limiter settings (disabled by default, pre-filled with physical cores)
+        let thread_limit = ThreadLimitSettings::from_parameters(gen_params);
+        gen_params.insert(
+            ThreadLimitSettings::ENABLED_KEY.to_string(),
+            Parameter::Bool(thread_limit.enabled),
+        );
+        gen_params.insert(
+            ThreadLimitSettings::MAX_THREADS_KEY.to_string(),
+            Parameter::Int(thread_limit.max_threads as i32),
+        );
         gen_params
             .entry(Self::STRIP_DEMOS_KEY.to_string())
             .or_insert(Parameter::Bool(true));
         gen_params
             .entry(Self::COPY_DETAILED_KEY.to_string())
+            .or_insert(Parameter::Bool(false));
+        gen_params
+            .entry(Self::COPY_COMPRESSED_KEY.to_string())
             .or_insert(Parameter::Bool(false));
         gen_params
             .entry(Self::OLD_REPLAY_KEY.to_string())
@@ -1762,17 +1997,18 @@ impl Gui {
                         file,
                         algorithms,
                         general_settings,
+                        max_threads,
                         send,
                         repaint_ctx,
                         live_rescan,
                     } = job;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if let Some(rescan) = live_rescan {
-                            return rescan.run(&file, algorithms, &general_settings);
+                            return rescan.run(&file, algorithms, &general_settings, max_threads);
                         }
                         let file_bytes = std::fs::read(&file)
                             .map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", file.display()))?;
-                        analyse_bytes_with_settings(&file_bytes, algorithms, &general_settings)
+                        analyse_bytes_with_settings_and_threads(&file_bytes, algorithms, &general_settings, max_threads)
                     }))
                     .unwrap_or_else(|panic| {
                         let msg = panic
@@ -1862,6 +2098,7 @@ impl Gui {
             hovered_player: None,
             reported_ids: initial_reported_ids,
             copied_demo_feedback: None,
+            copy_demo_rx: None,
             copied_detections_feedback: None,
             replay_feedback: None,
             strip_feedback: None,
@@ -1914,6 +2151,12 @@ impl Gui {
             rt_status_message: None,
             #[cfg(feature = "rcon")]
             rcon_connected: false,
+            #[cfg(feature = "rcon")]
+            show_rcon_steam_running_prompt: false,
+            #[cfg(feature = "rcon")]
+            rcon_steam_retry_still_running: false,
+            #[cfg(feature = "rcon")]
+            rcon_setup_feedback: None,
             #[cfg(feature = "tf2bd")]
             tf2bd,
             recv,
@@ -2207,6 +2450,7 @@ impl Gui {
     const STRIP_DEMOS_KEY: &'static str = "strip_demos_automatically";
     const TF2_DIR_KEY: &'static str = "tf2_dir_override";
     const COPY_DETAILED_KEY: &'static str = "copy_detailed_detections";
+    const COPY_COMPRESSED_KEY: &'static str = "copy_compressed_demos";
     const OLD_REPLAY_KEY: &'static str = "use_old_replay_conversion";
     const SHOW_STRIP_KEY: &'static str = "show_strip_demo_button";
     const VOICE_GAP_KEY: &'static str = "voice_export_max_gap_seconds";
@@ -2235,6 +2479,13 @@ impl Gui {
     fn copy_detailed_detections(&self) -> bool {
         matches!(
             self.params.get("general_settings").and_then(|g| g.get(Self::COPY_DETAILED_KEY)),
+            Some(Parameter::Bool(true))
+        )
+    }
+
+    fn copy_compressed_demos(&self) -> bool {
+        matches!(
+            self.params.get("general_settings").and_then(|g| g.get(Self::COPY_COMPRESSED_KEY)),
             Some(Parameter::Bool(true))
         )
     }
@@ -2610,6 +2861,8 @@ impl Gui {
             steam_api_key: self.steam_api_key(),
         };
         let progress = std::sync::Arc::new(BulkScanProgress::default());
+        self.bulk_scan.compress_progress = None;
+        self.bulk_scan.decompress_progress = None;
         self.bulk_scan.progress = Some(progress.clone());
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -2624,6 +2877,62 @@ impl Gui {
         }
     }
 
+    fn start_bulk_compress(&mut self, ctx: &egui::Context) {
+        let dir = std::path::PathBuf::from(self.bulk_scan.dir.trim());
+        let threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
+        let progress = std::sync::Arc::new(BulkCompressProgress::default());
+        self.bulk_scan.progress = None;
+        self.bulk_scan.decompress_progress = None;
+        self.bulk_scan.compress_progress = Some(progress.clone());
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bulk-compress".to_string())
+            .spawn({
+                let progress = progress.clone();
+                move || {
+                    run_bulk_compress(&dir, CompressMode::Max, threads, &progress, |_| {
+                        ctx.request_repaint();
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = spawned {
+            *progress.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("Failed to start compression: {e}"));
+            progress
+                .finished
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn start_bulk_decompress(&mut self, ctx: &egui::Context) {
+        let dir = std::path::PathBuf::from(self.bulk_scan.dir.trim());
+        let threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
+        let progress = std::sync::Arc::new(BulkDecompressProgress::default());
+        self.bulk_scan.progress = None;
+        self.bulk_scan.compress_progress = None;
+        self.bulk_scan.decompress_progress = Some(progress.clone());
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bulk-decompress".to_string())
+            .spawn({
+                let progress = progress.clone();
+                move || {
+                    run_bulk_decompress(&dir, threads, &progress, |_| {
+                        ctx.request_repaint();
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = spawned {
+            *progress.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("Failed to start decompression: {e}"));
+            progress
+                .finished
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn show_bulk_scan_modal(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         if !self.bulk_scan.open {
@@ -2631,13 +2940,16 @@ impl Gui {
         }
         let running = self.bulk_scan.is_running();
         let mut start = false;
+        let mut start_compress = false;
+        let mut start_decompress = false;
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("bulk_scan_modal")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Bulk scan");
-            ui.label("Analyses every demo directly in the folder with the current settings.");
+            ui.label("Analyses every demo or archive directly in the folder with the current settings.");
             ui.add_space(6.0);
             let bulk = &mut self.bulk_scan;
+            let dir_ok = std::path::Path::new(bulk.dir.trim()).is_dir();
             ui.add_enabled_ui(!running, |ui| {
                 ui.checkbox(&mut bulk.ignore_deleted, "Ignore deleted accounts")
                     .on_hover_text("Detections on players whose Steam account no longer exists do not flag a demo");
@@ -2652,7 +2964,7 @@ impl Gui {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut bulk.dir)
                             .desired_width(230.0)
-                            .hint_text("Folder with .dem files"),
+                            .hint_text("Folder with .dem or archive files"),
                     );
                     if edit.changed() {
                         bulk.dir_edited = true;
@@ -2667,6 +2979,25 @@ impl Gui {
                             bulk.dir = path.to_string_lossy().into_owned();
                             bulk.dir_edited = true;
                         }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(dir_ok && !self.processing, egui::Button::new("Compress demos"))
+                        .on_hover_text("Compress all .dem files and recompress all other archive formats in the folder to .dem.tfd (max mode, no analysis). Originals are replaced after roundtrip verification.")
+                        .on_disabled_hover_text("Select an existing demo folder")
+                        .clicked()
+                    {
+                        start_compress = true;
+                    }
+                    if ui
+                        .add_enabled(dir_ok && !self.processing, egui::Button::new("Decompress demos"))
+                        .on_hover_text("Decompress all .tfd files and extract all supported archive formats in the folder to raw .dem files (no analysis). Originals are replaced after writing succeeds.")
+                        .on_disabled_hover_text("Select an existing demo folder")
+                        .clicked()
+                    {
+                        start_decompress = true;
                     }
                 });
             });
@@ -2706,9 +3037,122 @@ impl Gui {
                 ui.add_space(6.0);
             }
 
+            if let Some(cp) = &bulk.compress_progress {
+                let total = cp.total_files.load(Ordering::Relaxed);
+                let done = cp.done_files.load(Ordering::Relaxed);
+                let demos = cp.demos_written.load(Ordering::Relaxed);
+                let skipped_tfd = cp.skipped_already_tfd.load(Ordering::Relaxed);
+                let skipped_empty = cp.skipped_empty_archives.load(Ordering::Relaxed);
+                let failed = cp.failed_files.load(Ordering::Relaxed);
+                let in_bytes = cp.input_bytes.load(Ordering::Relaxed);
+                let raw_bytes = cp.raw_bytes.load(Ordering::Relaxed);
+                let out_bytes = cp.output_bytes.load(Ordering::Relaxed);
+                let error = cp.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else {
+                    let fraction = if total == 0 {
+                        if cp.finished.load(Ordering::Relaxed) { 1.0 } else { 0.0 }
+                    } else {
+                        done as f32 / total as f32
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total} files")));
+                    let state = if running {
+                        ""
+                    } else if cp.cancel.load(Ordering::Relaxed) {
+                        " (cancelled)"
+                    } else {
+                        " (finished)"
+                    };
+                    let pct_raw = if raw_bytes > 0 {
+                        out_bytes as f64 / raw_bytes as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                    let saved_str = if in_bytes >= out_bytes {
+                        format_byte_size(in_bytes - out_bytes)
+                    } else {
+                        format!("-{}", format_byte_size(out_bytes - in_bytes))
+                    };
+                    ui.label(format!(
+                        "Compressed: {demos} demo(s) | {} -> {} (saved {saved_str}, {pct_raw:.1}% of raw){state}",
+                        format_byte_size(in_bytes),
+                        format_byte_size(out_bytes),
+                    ));
+                    if skipped_tfd > 0 || skipped_empty > 0 {
+                        ui.label(format!(
+                            "Skipped: {skipped_tfd} already .tfd, {skipped_empty} empty archive(s)"
+                        ));
+                    }
+                    if failed > 0 {
+                        let failures = cp.failures.lock().unwrap_or_else(|e| e.into_inner());
+                        let shown = failures.iter().take(20).join("\n");
+                        let more = failures.len().saturating_sub(20);
+                        let tip = if more > 0 { format!("{shown}\n... and {more} more") } else { shown };
+                        ui.label(format!("Failed: {failed} (originals untouched)")).on_hover_text(tip);
+                    }
+                }
+                ui.add_space(6.0);
+            }
+
+            if let Some(dp) = &bulk.decompress_progress {
+                let total = dp.total_files.load(Ordering::Relaxed);
+                let done = dp.done_files.load(Ordering::Relaxed);
+                let demos = dp.demos_written.load(Ordering::Relaxed);
+                let skipped_dem = dp.skipped_already_dem.load(Ordering::Relaxed);
+                let skipped_empty = dp.skipped_empty_archives.load(Ordering::Relaxed);
+                let failed = dp.failed_files.load(Ordering::Relaxed);
+                let in_bytes = dp.input_bytes.load(Ordering::Relaxed);
+                let out_bytes = dp.output_bytes.load(Ordering::Relaxed);
+                let error = dp.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else {
+                    let fraction = if total == 0 {
+                        if dp.finished.load(Ordering::Relaxed) { 1.0 } else { 0.0 }
+                    } else {
+                        done as f32 / total as f32
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{done} / {total} files")));
+                    let state = if running {
+                        ""
+                    } else if dp.cancel.load(Ordering::Relaxed) {
+                        " (cancelled)"
+                    } else {
+                        " (finished)"
+                    };
+                    ui.label(format!(
+                        "Decompressed: {demos} demo(s) | {} -> {}{state}",
+                        format_byte_size(in_bytes),
+                        format_byte_size(out_bytes),
+                    ));
+                    if skipped_dem > 0 || skipped_empty > 0 {
+                        ui.label(format!(
+                            "Skipped: {skipped_dem} already .dem, {skipped_empty} empty archive(s)"
+                        ));
+                    }
+                    if failed > 0 {
+                        let failures = dp.failures.lock().unwrap_or_else(|e| e.into_inner());
+                        let shown = failures.iter().take(20).join("\n");
+                        let more = failures.len().saturating_sub(20);
+                        let tip = if more > 0 { format!("{shown}\n... and {more} more") } else { shown };
+                        ui.label(format!("Failed: {failed} (originals untouched)")).on_hover_text(tip);
+                    }
+                }
+                ui.add_space(6.0);
+            }
+
             ui.horizontal(|ui| {
                 if running {
-                    let cancelling = bulk.progress.as_ref().is_some_and(|p| p.cancel.load(Ordering::Relaxed));
+                    let cancelling = bulk.progress.as_ref().is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                        || bulk
+                            .compress_progress
+                            .as_ref()
+                            .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                        || bulk
+                            .decompress_progress
+                            .as_ref()
+                            .is_some_and(|p| p.cancel.load(Ordering::Relaxed));
                     let text = if cancelling { "Cancelling..." } else { "Cancel" };
                     if ui.add_enabled(!cancelling, egui::Button::new(text)).clicked() {
                         if let Some(p) = &bulk.progress {
@@ -2716,9 +3160,14 @@ impl Gui {
                             // Aborts the demos being analysed right now
                             analysis_template::CANCEL_ANALYSIS.store(true, Ordering::Relaxed);
                         }
+                        if let Some(cp) = &bulk.compress_progress {
+                            cp.cancel.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(dp) = &bulk.decompress_progress {
+                            dp.cancel.store(true, Ordering::Relaxed);
+                        }
                     }
                 } else {
-                    let dir_ok = std::path::Path::new(bulk.dir.trim()).is_dir();
                     if ui
                         .add_enabled(dir_ok && !self.processing, egui::Button::new("Start"))
                         .on_disabled_hover_text("Select an existing demo folder")
@@ -2738,6 +3187,12 @@ impl Gui {
         }
         if start {
             self.start_bulk_scan(ctx);
+        }
+        if start_compress {
+            self.start_bulk_compress(ctx);
+        }
+        if start_decompress {
+            self.start_bulk_decompress(ctx);
         }
     }
 
@@ -2841,6 +3296,7 @@ impl Gui {
         }
 
         let general_settings = GeneralSettings::from_config(&self.params);
+        let max_threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
         let file = self.file.clone().unwrap();
         // recording date
         self.recording_date.request(&file, &self.steam_api_key(), ctx);
@@ -2861,6 +3317,7 @@ impl Gui {
             file,
             algorithms,
             general_settings,
+            max_threads,
             send,
             repaint_ctx,
             live_rescan,
@@ -2918,6 +3375,29 @@ impl Gui {
             }
             self.account_status.insert(id, status);
             ctx.request_repaint();
+        }
+
+        if let Some(rx) = &self.copy_demo_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.copy_demo_rx = None;
+                    if let Err(e) = copy_file_to_clipboard(&path) {
+                        eprintln!("Failed to copy demo to clipboard: {e}");
+                    } else {
+                        self.copied_demo_feedback = Some(std::time::Instant::now());
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.copy_demo_rx = None;
+                    eprintln!("Failed to prepare demo for clipboard: {e}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.copy_demo_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
         }
 
         #[cfg(feature = "tf2bd")]
@@ -3065,6 +3545,10 @@ impl Gui {
                     RealTimeScanEvent::RconConnected(conn) => {
                         self.rcon_connected = conn;
                     }
+                    RealTimeScanEvent::PartyAlertsSent(count) => {
+                        let now = chrono::Local::now().format("%H:%M:%S");
+                        self.rt_status_message = Some(format!("Scanned {now}: {count} queued alert(s) sent"));
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -3094,6 +3578,10 @@ impl Gui {
         #[cfg(feature = "tf2bd")]
         {
             has_open_subwindow |= self.tf2bd.any_modal_open();
+        }
+        #[cfg(feature = "rcon")]
+        {
+            has_open_subwindow |= self.show_rcon_steam_running_prompt;
         }
 
         if !has_open_subwindow && !self.processing && !ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -3268,6 +3756,11 @@ impl Gui {
                                 "sliding window ticks",
                                 "sliding window detections",
                                 "per algorithm",
+                                "thread limiter",
+                                "max concurrent threads",
+                                "threads",
+                                "cpu",
+                                "cores",
                                 "strip demos automatically",
                                 "copy detailed detections",
                                 "use old replay conversion",
@@ -3310,6 +3803,44 @@ impl Gui {
                                     ui.checkbox(per_algo, setting_label(gs, "per_algorithm", "per algorithm"));
                                 }
                             }
+                            if search_matches(&["thread limiter", "max concurrent threads", "threads", "cpu", "cores"]) {
+                                let mut limiter_enabled = false;
+                                if let Some(Parameter::Bool(enabled)) = gen_params.get_mut(ThreadLimitSettings::ENABLED_KEY) {
+                                    ui.checkbox(
+                                        enabled,
+                                        setting_label(
+                                            gs,
+                                            ThreadLimitSettings::ENABLED_KEY,
+                                            "Limit maximum concurrent threads",
+                                        ),
+                                    )
+                                    .on_hover_text(
+                                        "Limits concurrent worker threads for single-demo and bulk scanning (live scanning always uses 1 thread). When disabled, defaults to physical CPU cores.",
+                                    );
+                                    limiter_enabled = *enabled;
+                                }
+                                if let Some(Parameter::Int(threads)) = gen_params.get_mut(ThreadLimitSettings::MAX_THREADS_KEY) {
+                                    let max_logical = ThreadLimitSettings::logical_threads() as i32;
+                                    let default_physical = ThreadLimitSettings::default_threads();
+                                    ui.add_enabled_ui(limiter_enabled, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(threads)
+                                                    .speed(0.2)
+                                                    .range(1..=max_logical),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Maximum concurrent worker threads (1-{max_logical}; default: {default_physical} physical cores)."
+                                            ));
+                                            ui.label(setting_label(
+                                                gs,
+                                                ThreadLimitSettings::MAX_THREADS_KEY,
+                                                "Max concurrent threads",
+                                            ));
+                                        });
+                                    });
+                                }
+                            }
                             if let Some(Parameter::Bool(strip)) = gen_params.get_mut(Self::STRIP_DEMOS_KEY) {
                                 if search_matches(&["strip demos automatically"]) {
                                     ui.checkbox(strip, setting_label(gs, Self::STRIP_DEMOS_KEY, "Strip demos automatically"))
@@ -3320,6 +3851,12 @@ impl Gui {
                                 if search_matches(&["copy detailed detections"]) {
                                     ui.checkbox(detailed, setting_label(gs, Self::COPY_DETAILED_KEY, "Copy detailed detections"))
                                         .on_hover_text("When enabled, Copy detections copies a .json file with every detection and its details instead of the short markdown summary.");
+                                }
+                            }
+                            if let Some(Parameter::Bool(copy_compressed)) = gen_params.get_mut(Self::COPY_COMPRESSED_KEY) {
+                                if search_matches(&["copy compressed demos", "tfd", "copy demo"]) {
+                                    ui.checkbox(copy_compressed, setting_label(gs, Self::COPY_COMPRESSED_KEY, "Copy compressed demos"))
+                                        .on_hover_text("When enabled, Copy demo always copies the demo in compressed .tfd format. When disabled, it always copies the demo in normal .dem format regardless of the original format.");
                                 }
                             }
                             if let Some(Parameter::Bool(old_replay)) = gen_params.get_mut(Self::OLD_REPLAY_KEY) {
@@ -3462,8 +3999,10 @@ impl Gui {
                         #[cfg(feature = "rcon")]
                         {
                             let mut rcon_changed = false;
+                            let mut auto_setup_clicked = false;
                             let rcon_visible = search_matches(&[
-                                "rcon settings", "rcon port", "rcon password", "scan on death", "also scan periodically",
+                                "rcon settings", "rcon port", "rcon password", "automatic setup", "auto setup",
+                                "usercon", "autoexec", "scan on death", "also scan periodically",
                                 "scan interval", "party chat alerts", "warn about marked cheaters on server",
                                 "vote notifications", "ignore recorder",
                             ]);
@@ -3495,6 +4034,24 @@ impl Gui {
                                         rcon_changed = true;
                                     }
                                 });
+
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Automatic Setup")
+                                        .on_hover_text("Generates an 8-character alphanumeric RCON password (if empty), saves it, updates TF2's autoexec.cfg, and adds -usercon to TF2's Steam launch options.")
+                                        .clicked()
+                                    {
+                                        auto_setup_clicked = true;
+                                    }
+                                });
+                                if let Some(feedback) = &self.rcon_setup_feedback {
+                                    let (color, text) = match feedback {
+                                        RconSetupFeedback::Ok(msg) => (egui::Color32::from_rgb(90, 200, 110), msg.as_str()),
+                                        RconSetupFeedback::Warn(msg) => (egui::Color32::from_rgb(255, 205, 80), msg.as_str()),
+                                        RconSetupFeedback::Err(msg) => (egui::Color32::from_rgb(235, 70, 70), msg.as_str()),
+                                    };
+                                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+                                }
 
                                 let mut scan_on_death = match rcon_params.get("scan_on_death") {
                                     Some(Parameter::Bool(b)) => *b,
@@ -3602,6 +4159,9 @@ impl Gui {
 
                             if rcon_changed {
                                 self.save_params();
+                            }
+                            if auto_setup_clicked {
+                                self.trigger_rcon_auto_setup(false);
                             }
                         }
                         #[cfg(feature = "tf2bd")]
@@ -3933,17 +4493,73 @@ impl Gui {
                             }
                         }
                     }
-                    let copy_btn_text = if self.copied_demo_feedback.as_ref().map_or(false, |t| t.elapsed().as_secs_f32() < 1.5) {
+                    let copy_busy = self.copy_demo_rx.is_some();
+                    let copy_btn_text = if copy_busy {
+                        "Compressing..."
+                    } else if self.copied_demo_feedback.as_ref().map_or(false, |t| t.elapsed().as_secs_f32() < 1.5) {
                         "Copied demo ✓"
                     } else {
                         "Copy demo"
                     };
-                    if ui.button(copy_btn_text).clicked() {
-                        if let Some(path) = &self.file {
-                            if let Err(e) = copy_file_to_clipboard(path) {
-                                eprintln!("Failed to copy demo to clipboard: {e}");
+                    if ui
+                        .add_enabled(!copy_busy, egui::Button::new(copy_btn_text))
+                        .clicked()
+                    {
+                        if let Some(path) = self.file.clone() {
+                            let wants_compressed = self.copy_compressed_demos();
+                            if wants_compressed {
+                                if let Some((arc_path, _, _)) = &self.archive_context {
+                                    if detect_archive_format(arc_path) == Some(ArchiveFormat::Tfd) {
+                                        if let Err(e) = copy_file_to_clipboard(arc_path) {
+                                            eprintln!("Failed to copy demo to clipboard: {e}");
+                                        } else {
+                                            self.copied_demo_feedback = Some(std::time::Instant::now());
+                                        }
+                                    } else {
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        let ctx_clone = ui.ctx().clone();
+                                        self.copy_demo_rx = Some(rx);
+                                        std::thread::Builder::new()
+                                            .name("copy-demo-tfd".to_string())
+                                            .spawn(move || {
+                                                let res = prepare_copied_tfd_file(&path);
+                                                let _ = tx.send(res);
+                                                ctx_clone.request_repaint();
+                                            })
+                                            .ok();
+                                    }
+                                } else {
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    let ctx_clone = ui.ctx().clone();
+                                    self.copy_demo_rx = Some(rx);
+                                    std::thread::Builder::new()
+                                        .name("copy-demo-tfd".to_string())
+                                        .spawn(move || {
+                                            let res = prepare_copied_tfd_file(&path);
+                                            let _ = tx.send(res);
+                                            ctx_clone.request_repaint();
+                                        })
+                                        .ok();
+                                }
+                            } else if self.archive_context.is_none() {
+                                if let Err(e) = copy_file_to_clipboard(&path) {
+                                    eprintln!("Failed to copy demo to clipboard: {e}");
+                                } else {
+                                    self.copied_demo_feedback = Some(std::time::Instant::now());
+                                }
                             } else {
-                                self.copied_demo_feedback = Some(std::time::Instant::now());
+                                match prepare_copied_dem_file(&path) {
+                                    Ok(dem_path) => {
+                                        if let Err(e) = copy_file_to_clipboard(&dem_path) {
+                                            eprintln!("Failed to copy demo to clipboard: {e}");
+                                        } else {
+                                            self.copied_demo_feedback = Some(std::time::Instant::now());
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Failed to prepare demo for clipboard: {e}");
+                                    }
+                                }
                             }
                         }
                     }
@@ -4111,7 +4727,7 @@ impl Gui {
                             Some(m) if m.starts_with("Scanned") => ("✅", egui::Color32::from_rgb(90, 200, 110), m.to_string(), hover),
                             Some(m) if m.starts_with("Recording") => ("🔴", egui::Color32::from_rgb(235, 85, 85), format!("{m} ({mode})"), hover),
                             Some(m) => ("ℹ", egui::Color32::from_rgb(160, 200, 240), m.to_string(), hover),
-                            None => ("📡", egui::Color32::from_rgb(160, 200, 240), format!("Watching for demo ({mode})"), hover),
+                            None => ("📡", egui::Color32::from_rgb(160, 200, 240), format!("Connected, watching for demo ({mode})"), hover),
                         }
                     };
                     ui.add(egui::Label::new(egui::RichText::new(format!("{icon} {text}")).color(color)).truncate())
@@ -4167,7 +4783,12 @@ impl Gui {
                 let width = (right_edge - ui.cursor().min.x).max(50.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.heading(name);
-                    if let Some((arc_path, entries, idx)) = self.archive_context.clone() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.recording_date.show(ui);
+                    });
+                });
+                if let Some((arc_path, entries, idx)) = self.archive_context.clone() {
+                    ui.horizontal(|ui| {
                         let arc_name = arc_path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
@@ -4190,11 +4811,8 @@ impl Gui {
                                 auto_analyse: false,
                             });
                         }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.recording_date.show(ui);
                     });
-                });
+                }
                 ui.label("Doubleclick steamid to open profile");
             }
             ui.separator();
@@ -4391,6 +5009,12 @@ impl Gui {
 
         // Render sub-windows
         self.header_window.ui(ctx);
+        if let Some(steam_id) = self.header_window.playerlist_request.take() {
+            if let Some(path) = &self.file {
+                self.header_window.is_open = false;
+                self.playerlist_window.open_for_player(path, steam_id);
+            }
+        }
         #[cfg(feature = "tf2bd")]
         let (tags, can_mark) = (self.tf2bd.tags(), self.tf2bd.enabled());
         #[cfg(not(feature = "tf2bd"))]
@@ -4477,6 +5101,49 @@ including the takes generated for the replays?");
                         }
                         if ui.button("Cancel").clicked() {
                             self.show_exit_prompt = false;
+                        }
+                    });
+                });
+        }
+
+        #[cfg(feature = "rcon")]
+        if self.show_rcon_steam_running_prompt {
+            egui::Window::new("Steam is running")
+                .collapsible(false)
+                .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
+                .show(ctx, |ui| {
+                    ui.label("Steam is currently running. Steam keeps TF2's launch options in memory and will overwrite changes to localconfig.vdf when it exits.");
+                    ui.label("Close Steam completely (including the system tray icon), then click Retry to add -usercon.");
+                    if self.rcon_steam_retry_still_running {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Steam is still running. Exit Steam completely and click Retry.")
+                                .color(egui::Color32::from_rgb(255, 205, 80)),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Retry").clicked() {
+                            if analysis_template::rcon::setup::is_steam_running()
+                                && analysis_template::rcon::setup::needs_steam_launch_options_edit()
+                            {
+                                self.rcon_steam_retry_still_running = true;
+                            } else {
+                                self.show_rcon_steam_running_prompt = false;
+                                self.rcon_steam_retry_still_running = false;
+                                self.trigger_rcon_auto_setup(false);
+                            }
+                        }
+                        if ui.button("Proceed anyway").clicked() {
+                            self.show_rcon_steam_running_prompt = false;
+                            self.rcon_steam_retry_still_running = false;
+                            self.trigger_rcon_auto_setup(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_rcon_steam_running_prompt = false;
+                            self.rcon_steam_retry_still_running = false;
                         }
                     });
                 });

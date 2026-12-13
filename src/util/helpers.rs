@@ -923,7 +923,23 @@ pub fn find_default_tf2_dir_traced(trace: &mut dyn FnMut(String)) -> Option<std:
 /// If the filename already ends with a flags count tag (e.g. `(5 flags)` or `(1 flag)`),
 /// it is replaced cleanly without chaining tags.
 pub fn format_sus_demo_filename(original_filename: &str, flags_count: usize) -> String {
-    let (stem, ext) = if let Some(idx) = original_filename.rfind('.') {
+    const COMPOUND_SUFFIXES: &[&str] = &[
+        ".dem.tfd",
+        ".dem.dkca",
+        ".dem.zst",
+        ".dem.gz",
+        ".dem.bz2",
+        ".dem.xz",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+    ];
+    let lower = original_filename.to_ascii_lowercase();
+    let (stem, ext) = if let Some(sfx) = COMPOUND_SUFFIXES.iter().find(|s| lower.ends_with(*s)) {
+        let split = original_filename.len() - sfx.len();
+        (&original_filename[..split], &original_filename[split..])
+    } else if let Some(idx) = original_filename.rfind('.') {
         (&original_filename[..idx], &original_filename[idx..])
     } else {
         (original_filename, ".dem")
@@ -2019,6 +2035,8 @@ mod tests {
         assert_eq!(format_sus_demo_filename("match.cp_badlands.dem", 3), "match.cp_badlands(3 flags).dem");
         assert_eq!(format_sus_demo_filename("standalone", 1), "standalone(1 flags).dem");
         assert_eq!(format_sus_demo_filename("demo(scout).dem", 2), "demo(scout)(2 flags).dem");
+        assert_eq!(format_sus_demo_filename("demo.dem.dkca", 5), "demo(5 flags).dem.dkca");
+        assert_eq!(format_sus_demo_filename("demo.dkca", 5), "demo(5 flags).dkca");
     }
 
     #[test]

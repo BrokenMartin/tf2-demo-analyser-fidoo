@@ -109,6 +109,19 @@ impl<'a> Parse<'a> for MessagePacket<'a> {
     }
 }
 
+impl<'a> MessagePacket<'a> {
+    /// Bits the messages occupy when encoded, without the payload padding.
+    pub fn message_bits(&self, state: &ParserState) -> Result<usize> {
+        let mut data = Vec::new();
+        let mut stream = BitWriteStream::new(&mut data, LittleEndian);
+        for message in self.messages.iter() {
+            message.get_message_type().write(&mut stream)?;
+            message.encode(&mut stream, state)?;
+        }
+        Ok(stream.bit_len())
+    }
+}
+
 impl Encode for MessagePacket<'_> {
     fn encode(&self, stream: &mut BitWriteStream<LittleEndian>, state: &ParserState) -> Result<()> {
         self.tick.write(stream)?;
@@ -117,6 +130,11 @@ impl Encode for MessagePacket<'_> {
             for message in self.messages.iter() {
                 message.get_message_type().write(stream)?;
                 message.encode(stream, state)?;
+            }
+            // Reproduce the bits the recorder left after the last message, so the packet keeps the
+            // engine's tail garbage instead of a re-encoder's zeros.
+            if self.tail_bits > 0 {
+                stream.write_int(self.tail_value as u32, self.tail_bits as usize)?;
             }
 
             Ok(())

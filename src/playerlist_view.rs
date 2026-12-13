@@ -611,6 +611,7 @@ impl PlayerlistWindow {
     pub fn open_for_player<P: AsRef<Path>>(&mut self, path: P, steam_id: u64) {
         self.is_open = true;
         self.expanded_player = Some(steam_id);
+        self.filter_query.clear();
 
         if self.current_file.as_deref() == Some(path.as_ref()) && !self.players.is_empty() {
             return;

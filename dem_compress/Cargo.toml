@@ -1,0 +1,17 @@
+[package]
+name = "dem_compress"
+version = "0.1.0"
+edition = "2021"
+description = "Lossless, byte-identical domain-specific compressor for TF2 (.dem) files"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+anyhow = "1.0.98"
+bitbuffer = "0.11.1"
+rayon = { version = "1.10", optional = true }
+tf-demo-parser = { path = "../vendor/tf-demo-parser" }
+zstd = "0.14"
+

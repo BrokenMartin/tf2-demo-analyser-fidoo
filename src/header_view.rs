@@ -30,6 +30,22 @@ pub struct HeaderData {
     pub avg_tickrate: f32,
     pub avg_framerate: f32,
     pub cl_updaterate: Option<u32>,
+    /// Lowercase hex SHA-256 of the demo file bytes. Only filled by the GUI header window
+    /// (`HeaderWindow::open_for_file`), so bulk/CLI header reads don't pay for hashing.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest.iter() {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
 }
 
 impl HeaderData {
@@ -63,6 +79,7 @@ impl HeaderData {
             avg_tickrate,
             avg_framerate,
             cl_updaterate: None,
+            sha256: None,
         }
     }
 
@@ -225,7 +242,14 @@ impl HeaderWindow {
                 return;
             }
         }
-        match HeaderData::parse_file(path_ref) {
+        let parsed = std::fs::read(path_ref)
+            .with_context(|| format!("Failed to read demo file: {:?}", path_ref))
+            .and_then(|bytes| {
+                let mut data = HeaderData::parse_bytes(&bytes, fname)?;
+                data.sha256 = Some(sha256_hex(&bytes));
+                Ok(data)
+            });
+        match parsed {
             Ok(data) => {
                 self.data = Some(data);
                 self.error = None;
@@ -254,9 +278,9 @@ impl HeaderWindow {
             .open(&mut is_open)
             .collapsible(false)
             .resizable(false)
-            .default_size([540.0, 510.0])
-            .min_size([540.0, 510.0])
-            .max_size([540.0, 510.0])
+            .default_size([540.0, 540.0])
+            .min_size([540.0, 540.0])
+            .max_size([540.0, 540.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
 
@@ -439,6 +463,27 @@ impl HeaderWindow {
                         ui.strong("Signon Data:");
                         ui.label(format!("{} bytes", data.signon));
                         ui.end_row();
+
+                        ui.strong("Demo Hash (SHA-256):");
+                        ui.horizontal(|ui| {
+                            if let Some(hash) = &data.sha256 {
+                                // Full hash doesn't fit the fixed-width window: show both ends,
+                                // full value on hover and via Copy.
+                                let short = if hash.len() > 32 {
+                                    format!("{}…{}", &hash[..16], &hash[hash.len() - 16..])
+                                } else {
+                                    hash.clone()
+                                };
+                                ui.label(egui::RichText::new(short).monospace())
+                                    .on_hover_text(hash.as_str());
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(hash.clone());
+                                }
+                            } else {
+                                ui.label("Unknown");
+                            }
+                        });
+                        ui.end_row();
                     });
             });
 
@@ -485,6 +530,14 @@ mod tests {
         }
         let rate = HeaderData::estimate_updaterate_from_ticks(&ticks, 1.0 / 0.015);
         assert_eq!(rate, Some(20));
+    }
+
+    #[test]
+    fn sha256_hex_known_vector() {
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

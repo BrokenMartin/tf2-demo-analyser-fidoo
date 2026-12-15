@@ -357,11 +357,26 @@ pub fn angles_to_unit_vec(yaw: f32, pitch: f32) -> (f32, f32, f32) {
     )
 }
 
-/// Resolves the POV recorder's SteamID64 by matching the demo header nick against the player list
-/// (or the user info history when no current player matches). Exact name matches take priority over
-/// case-insensitive / duplicate-prefix-stripped matches; an ambiguous match resolves to `None`.
-/// Same logic as experimental/recorder_aim_assist, kept here for the stable algorithms.
+/// Resolves the POV recorder's SteamID64.
+/// Prefers the server-authoritative `ServerInfo.player_slot` (`state.local_entity`) when present,
+/// so recorder algorithms always track the actual recording client even if `Header.nick` is stale,
+/// ambiguous, or mismatched in a swapped demo. Falls back to matching `Header.nick` when
+/// `ServerInfo` was not seen (e.g., synthetic unit tests). Returns `None` on SourceTV/Replay demos.
 pub fn resolve_recorder_sid(state: &crate::base::cheat_analyser_base::CheatAnalyserState) -> Option<u64> {
+    if state.is_stv {
+        return None;
+    }
+    if let Some(local_ent) = state.local_entity {
+        return state
+            .players
+            .iter()
+            .find(|player| player.entity == local_ent)
+            .and_then(|player| player.info.as_ref())
+            .and_then(|info| steamid_ng::SteamID::from_steam3(&info.steam_id).ok())
+            .map(u64::from)
+            .filter(|&sid| sid >= 76561197960265728);
+    }
+
     let header = state.header.as_ref()?;
     let nick = header.nick.trim_matches('\0').trim();
     if nick.is_empty() || nick == "0" || nick.to_lowercase().contains("sourcetv") {

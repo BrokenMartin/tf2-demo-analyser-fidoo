@@ -18,21 +18,22 @@ use std::sync::OnceLock;
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
-use tf_demo_parser::demo::message::packetentities::{EntityId, UpdateType};
+use tf_demo_parser::demo::message::packetentities::UpdateType;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
 use tf_demo_parser::demo::parser::analyser::Class;
-use tf_demo_parser::demo::sendprop::SendPropIdentifier;
 use tf_demo_parser::{MessageType, ParserState};
 
-use crate::util::helpers::resolve_recorder_sid;
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::entities::MAX_ENTITIES;
+use crate::fast::{
+    wrap_360, BoosterJson, ClassMap, Compare, Forest, Frame, PerPlayer, PropCodes, PropInterest, PropPattern, TempFrame,
+    NO_PID,
+};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::{handle_to_entid, FxHashMap};
-use crate::util::nocrex::jankguard::JankGuard;
+use crate::util::helpers::{handle_to_entid, resolve_recorder_sid};
 
 /// Stabs are evaluated this many ticks after the hurt event (samples after the attack)
 const EVAL_DELAY: u32 = 10;
@@ -68,6 +69,22 @@ const KNIFE_HULL: f32 = 18.0 + 4.0;
 const DOT_TOLERANCE: f32 = 0.05;
 
 static MODEL: OnceLock<Option<Model>> = OnceLock::new();
+
+const KNIFE_PROPS: &[PropPattern] = &[PropPattern::Name("m_bReadyToBackstab")];
+const ANIM_PROPS: &[PropPattern] = &[
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_hPlayer"),
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_iEvent"),
+];
+const ANIM_PLAYER: u8 = 1;
+const ANIM_EVENT: u8 = 2;
+
+fn is_knife_class(class_name: &str) -> bool {
+    class_name.contains("Knife")
+}
+
+fn is_anim_event(class_name: &str) -> bool {
+    class_name == "CTEPlayerAnimEvent"
+}
 
 /// Per-stab features, in the order of `STAB_FEATURES`
 pub const STAB_FEATURES: [&str; 35] = [
@@ -112,7 +129,7 @@ const UNIT_EXTRA: [&str; 10] = [
     "log_stabs", "level_share", "best_aim_share",
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Sample {
     tick: u32,
     pos: [f32; 3],
@@ -127,16 +144,183 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(align(32))]
+struct Entry {
+    sample: Sample,
+    /// Number of the same player's entry before this one, 0 = none
+    previous: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Latest {
+    /// Number of the player's newest entry, 0 = none
+    entry: u32,
+    sim_tick: Option<i64>,
+}
+
+/// The samples of all players in one ring, in the order they were taken. They are numbered from 1; each one
+/// knows the previous one of its player.
+///
+/// Demo ticks jump back once: the signon packets carry a high tick, then the demo starts at 0. A player's
+/// history is only shortened from its oldest end, so a sample from before the jump keeps all later ones of that
+/// player until the ticks have passed it.
+struct History {
+    /// Entry n is at n % len, the length is a power of two
+    ring: Vec<Entry>,
+    /// Number of the newest entry
+    newest: u32,
+    /// Entries up to this number don't overwrite one that is still needed
+    room_until: u32,
+    players: PerPlayer<Latest>,
+    tick: u32,
+    /// By pid: samples from before the ticks jumped back, oldest first. Empty without a jump.
+    before_jump: PerPlayer<Vec<Sample>>,
+    /// Number of the last entry before the jump
+    jump: u32,
+}
+
+/// Entries for which room is made at once, so most ticks needn't look at the old ones
+const ROOM: usize = 256;
+
+/// Samples this long before a hurt event are needed to evaluate the stab (see `flush`): the attack is at most
+/// 6 ticks earlier
+const NEEDED_TICKS: u32 = 6 + MAX_STAB_LAG + LOOKBACK + 4;
+
+impl Default for History {
+    fn default() -> Self {
+        History {
+            ring: vec![Entry::default(); 2048],
+            newest: 0,
+            room_until: 0,
+            players: PerPlayer::default(),
+            tick: 0,
+            before_jump: PerPlayer::default(),
+            jump: 0,
+        }
+    }
+}
+
+impl History {
+    /// Call before the samples of a tick are pushed, `count` at most. No sample since `keep_from` gets lost.
+    #[inline(always)]
+    fn begin_tick(&mut self, tick: u32, count: usize, keep_from: impl Fn() -> u32) {
+        if tick < self.tick {
+            self.ticks_jumped_back();
+        }
+        self.tick = tick;
+        if self.newest as usize + count > self.room_until as usize {
+            self.make_room(ROOM.max(count), keep_from());
+        }
+    }
+
+    #[cold]
+    fn ticks_jumped_back(&mut self) {
+        let samples: Vec<(u16, Vec<Sample>)> =
+            self.players.iter().map(|(pid, _)| (pid, self.between(pid, 0, u32::MAX))).collect();
+        for (pid, samples) in samples {
+            *self.before_jump.entry(pid) = samples;
+            self.players.entry(pid).entry = 0;
+        }
+        self.jump = self.newest;
+        self.room_until = 0;
+    }
+
+    #[inline(never)]
+    fn make_room(&mut self, count: usize, keep_from: u32) {
+        let until = self.newest as usize + count;
+        // The newest entry that can be overwritten
+        while until
+            .checked_sub(self.ring.len())
+            .is_some_and(|number| number > self.jump as usize && self.at(number as u32).sample.tick >= keep_from)
+        {
+            self.grow();
+        }
+        self.room_until = until as u32;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let mut ring = vec![Entry::default(); self.ring.len() * 2];
+        let mask = ring.len() - 1;
+        for number in self.newest.saturating_sub(self.ring.len() as u32 - 1)..=self.newest {
+            ring[number as usize & mask] = *self.at(number);
+        }
+        self.ring = ring;
+    }
+
+    #[inline(always)]
+    fn at(&self, number: u32) -> &Entry {
+        &self.ring[number as usize & (self.ring.len() - 1)]
+    }
+
+    /// Adds a sample unless the player's simulation tick is still the same.
+    #[inline(always)]
+    fn push(&mut self, pid: u16, sim_tick: i64, player: &Player) {
+        let latest = self.players.entry(pid);
+        if latest.sim_tick == Some(sim_tick) {
+            return;
+        }
+        self.newest += 1;
+        let previous = latest.entry;
+        *latest = Latest { entry: self.newest, sim_tick: Some(sim_tick) };
+        let mask = self.ring.len() - 1;
+        self.ring[self.newest as usize & mask] = Entry {
+            sample: Sample {
+                tick: self.tick,
+                pos: [player.position.x, player.position.y, player.position.z],
+                yaw: player.view_angle,
+                pitch: player.pitch_angle,
+                ducking: player.flags & FL_DUCKING != 0,
+            },
+            previous,
+        };
+    }
+
+    /// The player's samples from tick `from` to `to`, oldest first. Those more than `HISTORY_TICKS` before the
+    /// player's newest sample don't count.
+    fn between(&self, pid: u16, from: u32, to: u32) -> Vec<Sample> {
+        let newest = self.players.get(pid).map_or(0, |latest| latest.entry);
+        let present = |number: u32| number != 0 && ((self.newest - number) as usize) < self.ring.len();
+        let window_start =
+            if present(newest) { self.at(newest).sample.tick.saturating_sub(HISTORY_TICKS) } else { 0 };
+        let before_jump = self.before_jump.get(pid).map_or(&[][..], |samples| &samples[..]);
+        let passed = before_jump.iter().take_while(|sample| sample.tick < window_start).count();
+        let before_jump = &before_jump[passed..];
+        let first = if before_jump.is_empty() { from.max(window_start) } else { from };
+
+        let mut samples = Vec::with_capacity(HISTORY_TICKS as usize + 1);
+        let mut number = newest;
+        while present(number) {
+            let entry = self.at(number);
+            if entry.sample.tick < first {
+                break;
+            }
+            if entry.sample.tick <= to {
+                samples.push(entry.sample);
+            }
+            number = entry.previous;
+        }
+        samples.extend(before_jump.iter().rev().filter(|sample| sample.tick >= from && sample.tick <= to));
+        samples.reverse();
+        samples
+    }
+}
+
 struct PendingStab {
     tick: u32,
-    spy: u64,
-    victim: u64,
+    spy: u16,    // pid
+    victim: u16, // pid
+    spy_sid: u64,
+    victim_sid: u64,
     ping_ticks: f32,
 }
 
 /// Per spy knife state of the demo
 #[derive(Default)]
 struct SpyLog {
+    /// SteamID, set at the first knife hit
+    sid: u64,
     /// Primary attack animation events
     attacks: VecDeque<u32>,
     /// Knife swings (merged attack events while the knife is out)
@@ -169,86 +353,31 @@ pub struct UnitRecord {
     pub score: f32,
 }
 
-/// One LightGBM tree, flattened. Child index >= 0 is a node, < 0 is leaf `!index`.
 #[derive(Deserialize)]
-struct Tree {
-    feature: Vec<u16>,
-    threshold: Vec<f64>,
-    left: Vec<i32>,
-    right: Vec<i32>,
-    default_left: Vec<bool>,
-    /// 0 none (NaN -> 0), 1 zero, 2 NaN
-    missing: Vec<u8>,
-    leaf: Vec<f64>,
+struct ModelJson {
+    unit: BoosterJson,
+    stab: BoosterJson,
 }
 
-impl Tree {
-    fn predict(&self, x: &[f32]) -> f64 {
-        if self.feature.is_empty() {
-            return self.leaf.first().copied().unwrap_or(0.0);
-        }
-        let mut node = 0i32;
-        while node >= 0 {
-            let n = node as usize;
-            let mut v = f64::from(x[usize::from(self.feature[n])]);
-            let missing = self.missing[n];
-            let go_default = match missing {
-                2 => v.is_nan(),
-                1 => v.is_nan() || v.abs() <= 1e-35,
-                _ => false,
-            };
-            if missing != 2 && v.is_nan() {
-                v = 0.0;
-            }
-            let left = if go_default { self.default_left[n] } else { v <= self.threshold[n] };
-            node = if left { self.left[n] } else { self.right[n] };
-        }
-        self.leaf[!node as usize]
-    }
-}
-
-#[derive(Deserialize)]
-struct Booster {
-    features: Vec<String>,
-    trees: Vec<Tree>,
-}
-
-impl Booster {
-    fn probability(&self, x: &[f32]) -> f32 {
-        let raw: f64 = self.trees.iter().map(|t| t.predict(x)).sum();
-        (1.0 / (1.0 + (-raw).exp())) as f32
-    }
-}
-
-#[derive(Deserialize)]
 struct Model {
-    unit: Booster,
-    stab: Booster,
+    unit: Forest,
+    stab: Forest,
 }
 
 fn model() -> Option<&'static Model> {
     MODEL
         .get_or_init(|| {
-            let model: Model = serde_json::from_str(include_str!("../../../assets/ml_autobackstab_model.json")).ok()?;
+            let model: ModelJson = serde_json::from_str(include_str!("../../../assets/ml_autobackstab_model.json")).ok()?;
             let stab_names: Vec<String> = STAB_FEATURES.iter().map(|s| s.to_string()).collect();
-            (model.unit.features == unit_feature_names() && model.stab.features == stab_names).then_some(model)
+            if model.unit.features != unit_feature_names() || model.stab.features != stab_names {
+                return None;
+            }
+            Some(Model {
+                unit: Forest::new(&model.unit.trees, model.unit.features.len(), Compare::F64)?,
+                stab: Forest::new(&model.stab.trees, model.stab.features.len(), Compare::F64)?,
+            })
         })
         .as_ref()
-}
-
-fn player_sid(player: &Player) -> Option<u64> {
-    let info = player.info.as_ref()?;
-    if info.steam_id == "BOT" {
-        return None;
-    }
-    SteamID::from_steam3(&info.steam_id).ok().map(u64::from)
-}
-
-fn is_knife(state: &CheatAnalyserState, player: &Player) -> bool {
-    player
-        .active_weapon
-        .and_then(|w| state.weapons.get(&w))
-        .is_some_and(|w| w.class_name.contains("Knife"))
 }
 
 type V3 = [f64; 3];
@@ -264,30 +393,76 @@ fn angle_between(a: V3, b: V3) -> f64 {
     norm(c).atan2(d).to_degrees()
 }
 
-fn view_dir(yaw: f32, pitch: f32) -> V3 {
-    let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
-    [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
+/// Remembers (cos, sin) of the last angle asked for: an angle often stays the same from sample to sample.
+#[derive(Default)]
+struct LastAngle<T> {
+    bits: Option<u32>,
+    cos_sin: (T, T),
+}
+
+impl<T: Copy> LastAngle<T> {
+    fn get(&mut self, angle: f32, cos_sin: impl Fn(f32) -> (T, T)) -> (T, T) {
+        if self.bits != Some(angle.to_bits()) {
+            *self = LastAngle { bits: Some(angle.to_bits()), cos_sin: cos_sin(angle) };
+        }
+        self.cos_sin
+    }
+}
+
+/// View directions of the spy's samples, computed from the last one backwards as far as they are needed
+struct Directions<'a> {
+    samples: &'a [Sample],
+    /// Directions of the last samples, in reverse order
+    known: Vec<V3>,
+    yaw: LastAngle<f64>,
+    pitch: LastAngle<f64>,
+}
+
+impl<'a> Directions<'a> {
+    fn new(samples: &'a [Sample]) -> Self {
+        Directions {
+            samples,
+            known: Vec::with_capacity(samples.len()),
+            yaw: LastAngle::default(),
+            pitch: LastAngle::default(),
+        }
+    }
+
+    fn get(&mut self, index: usize) -> V3 {
+        let cos_sin = |angle: f32| {
+            let radians = f64::from(angle).to_radians();
+            (radians.cos(), radians.sin())
+        };
+        let last = self.samples.len() - 1;
+        while self.known.len() <= last - index {
+            let sample = &self.samples[last - self.known.len()];
+            let (yaw_cos, yaw_sin) = self.yaw.get(sample.yaw, cos_sin);
+            let (pitch_cos, pitch_sin) = self.pitch.get(sample.pitch, cos_sin);
+            self.known.push([pitch_cos * yaw_cos, pitch_cos * yaw_sin, -pitch_sin]);
+        }
+        self.known[last - index]
+    }
 }
 
 fn wrap180(a: f32) -> f32 {
-    (a + 180.0).rem_euclid(360.0) - 180.0
+    wrap_360(a + 180.0) - 180.0
 }
 
-/// Linear interpolation quantile of the non-NaN values (pandas' default), NaN when there are none
-fn quantile(values: &mut Vec<f64>, q: f64) -> f64 {
-    values.retain(|v| !v.is_nan());
+/// Linear interpolation quantile of sorted values without NaN (pandas' default), NaN when there are none
+fn sorted_quantile(values: &[f64], q: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pos = q * (values.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     values[lo] + (values[hi] - values[lo]) * (pos - lo as f64)
 }
 
-fn median(values: &[f64]) -> f64 {
-    quantile(&mut values.to_vec(), 0.5)
+/// Removes the NaN values and sorts the others.
+fn sort_numbers(values: &mut Vec<f64>) {
+    values.retain(|v| !v.is_nan());
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 }
 
 /// Slab test of the segment `p0 + t * d` (t in [0, 1]) against an AABB
@@ -313,11 +488,10 @@ fn segment_hits_box(p0: [f32; 3], d: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -
     true
 }
 
-/// Whether the knife swing trace of `spy` reaches the victim record `v` (hull sweep = ray against the
-/// grown box)
-fn knife_reaches(spy: &Sample, v: &Sample) -> bool {
+/// Whether the knife swing trace of `spy` (looking in direction `f`) reaches the victim record `v` (hull sweep =
+/// ray against the grown box)
+fn knife_reaches(spy: &Sample, f: V3, v: &Sample) -> bool {
     let eye = spy.eye();
-    let f = view_dir(spy.yaw, spy.pitch);
     let d = [f[0] as f32 * KNIFE_RANGE, f[1] as f32 * KNIFE_RANGE, f[2] as f32 * KNIFE_RANGE];
     let top = if v.ducking { 62.0 } else { 82.0 };
     let bmin = [v.pos[0] - 24.0 - KNIFE_HULL, v.pos[1] - 24.0 - KNIFE_HULL, v.pos[2] - KNIFE_HULL];
@@ -325,14 +499,18 @@ fn knife_reaches(spy: &Sample, v: &Sample) -> bool {
     segment_hits_box(eye, d, bmin, bmax)
 }
 
-/// CTFKnife::IsBehindAndFacingTarget dot products (behind, facing, view); the game requires
-/// behind > 0, facing > 0.5 and view > -0.3
-fn backstab_dots(spy: &Sample, v: &Sample, victim_yaw: f32) -> (f32, f32, f32) {
+/// (cos, sin) of a yaw
+fn facing(yaw: f32) -> (f32, f32) {
+    let yaw = yaw.to_radians();
+    (yaw.cos(), yaw.sin())
+}
+
+/// CTFKnife::IsBehindAndFacingTarget dot products (behind, facing, view) with the `facing` of both; the game
+/// requires behind > 0, facing > 0.5 and view > -0.3
+fn backstab_dots(spy: &Sample, (sfx, sfy): (f32, f32), v: &Sample, (vfx, vfy): (f32, f32)) -> (f32, f32, f32) {
     let (tx, ty) = (v.pos[0] - spy.pos[0], v.pos[1] - spy.pos[1]);
     let n = (tx * tx + ty * ty).sqrt().max(1e-6);
     let (tx, ty) = (tx / n, ty / n);
-    let (vy, sy) = (victim_yaw.to_radians(), spy.yaw.to_radians());
-    let (vfx, vfy, sfx, sfy) = (vy.cos(), vy.sin(), sy.cos(), sy.sin());
     (tx * vfx + ty * vfy, tx * sfx + ty * sfy, vfx * sfx + vfy * sfy)
 }
 
@@ -340,22 +518,34 @@ fn dots_ok((behind, facing, view): (f32, f32, f32)) -> bool {
     behind > -DOT_TOLERANCE && facing > 0.5 - DOT_TOLERANCE && view > -0.3 - DOT_TOLERANCE
 }
 
-/// Latest sample at or before `tick`, if it is at most `MAX_RECORD_GAP` older
-fn record_at(samples: &[Sample], tick: i64) -> Option<&Sample> {
+/// Index of the latest sample at or before `tick`, if it is at most `MAX_RECORD_GAP` older
+fn record_at(samples: &[Sample], tick: i64) -> Option<usize> {
     let i = samples.partition_point(|s| i64::from(s.tick) <= tick).checked_sub(1)?;
-    (tick - i64::from(samples[i].tick) <= i64::from(MAX_RECORD_GAP)).then(|| &samples[i])
+    (tick - i64::from(samples[i].tick) <= i64::from(MAX_RECORD_GAP)).then_some(i)
 }
 
-/// Yaw / pitch error of the spy's view to the melee aimbot aim point of a victim record: the victim's origin
+/// Yaw error of the spy's view to the melee aimbot aim point of a victim record: the victim's origin
 /// with the height clamped to the spy's eye into the victim's hull
-fn aim_error(spy: &Sample, v: &Sample) -> (f32, f32) {
+fn yaw_error(spy: &Sample, v: &Sample) -> f32 {
+    let (dx, dy) = (v.pos[0] - spy.pos[0], v.pos[1] - spy.pos[1]);
+    let yaw = dy.atan2(dx).to_degrees();
+    wrap180(spy.yaw - yaw).abs()
+}
+
+/// Pitch error to the same point
+fn pitch_error(spy: &Sample, v: &Sample) -> f32 {
     let eye = spy.eye();
     let top = if v.ducking { 62.0 } else { 82.0 };
-    let tz = eye[2].clamp(v.pos[2], v.pos[2] + top);
+    let tz = if eye[2] < v.pos[2] {
+        v.pos[2]
+    } else if eye[2] > v.pos[2] + top {
+        v.pos[2] + top
+    } else {
+        eye[2]
+    };
     let (dx, dy, dz) = (v.pos[0] - eye[0], v.pos[1] - eye[1], tz - eye[2]);
-    let yaw = dy.atan2(dx).to_degrees();
     let pitch = -dz.atan2((dx * dx + dy * dy).sqrt()).to_degrees();
-    (wrap180(spy.yaw - yaw).abs(), (spy.pitch - pitch).abs())
+    (spy.pitch - pitch).abs()
 }
 
 /// Context of one stab handed to `stab_features`
@@ -368,6 +558,52 @@ struct StabContext<'a> {
     /// Knife readiness transitions of the spy
     ready: &'a VecDeque<(u32, bool)>,
     swings: &'a VecDeque<u32>,
+}
+
+/// Whether a stab was possible at the spy's samples, against the victim record `lag` ticks older
+struct Possible<'a> {
+    spy: &'a [Sample],
+    victim: &'a [Sample],
+    lag: u32,
+    /// By spy sample, what is known so far: the flags below
+    known: Vec<u8>,
+    spy_yaw: LastAngle<f32>,
+    victim_yaw: LastAngle<f32>,
+}
+
+const REACH_CHECKED: u8 = 1;
+const REACHES: u8 = 2;
+const DOTS_CHECKED: u8 = 4;
+const POSSIBLE: u8 = 8;
+
+impl Possible<'_> {
+    /// Without `dots` only the range counts, not the backstab angles.
+    fn at(&mut self, i: usize, dots: bool, directions: &mut Directions) -> bool {
+        let (checked, result) = if dots { (DOTS_CHECKED, POSSIBLE) } else { (REACH_CHECKED, REACHES) };
+        if self.known[i] & checked == 0 {
+            self.known[i] = self.check(i, dots, directions);
+        }
+        self.known[i] & result != 0
+    }
+
+    fn check(&mut self, i: usize, dots: bool, directions: &mut Directions) -> u8 {
+        let spy = &self.spy[i];
+        let Some(v) = record_at(self.victim, i64::from(spy.tick) - i64::from(self.lag)) else {
+            return REACH_CHECKED | DOTS_CHECKED;
+        };
+        let v = &self.victim[v];
+        if self.known[i] & REACHES == 0 && !knife_reaches(spy, directions.get(i), v) {
+            return REACH_CHECKED | DOTS_CHECKED;
+        }
+        if !dots {
+            return REACH_CHECKED | REACHES;
+        }
+        let possible = record_at(self.victim, i64::from(spy.tick)).is_some_and(|now| {
+            let victim_facing = self.victim_yaw.get(self.victim[now].yaw, facing);
+            dots_ok(backstab_dots(spy, self.spy_yaw.get(spy.yaw, facing), v, victim_facing))
+        });
+        REACH_CHECKED | REACHES | DOTS_CHECKED | if possible { POSSIBLE } else { 0 }
+    }
 }
 
 fn horizontal_velocity(s: &[Sample], i: usize) -> Option<[f32; 2]> {
@@ -384,41 +620,38 @@ fn stab_features(c: &StabContext) -> Option<[f32; STAB_FEATURES.len()]> {
     if ta - s[h].tick > MAX_ATTACK_SAMPLE_GAP || h < 4 {
         return None;
     }
-    let victim_yaw_at = |t: u32| record_at(c.victim, i64::from(t)).map(|v| v.yaw);
+    let victim_yaw_at = |t: u32| record_at(c.victim, i64::from(t)).map(|v| c.victim[v].yaw);
     let vyaw = victim_yaw_at(ta)?;
+    let mut directions = Directions::new(s);
 
     // lag compensation: smallest victim record lag at which the stab is possible (with / without the angle
     // conditions), from the spy's samples around the attack tick
-    let spy_att: Vec<&Sample> = [h, h.saturating_sub(1), (h + 1).min(s.len() - 1)]
-        .iter()
-        .map(|&i| &s[i])
-        .filter(|x| x.tick + 1 >= ta && x.tick <= ta + 1)
-        .collect();
-    let victim_yaws: Vec<f32> =
-        [ta, ta.saturating_sub(1), ta + 1, c.hurt_tick].iter().filter_map(|&t| victim_yaw_at(t)).collect();
+    let spy_att = [h, h - 1, (h + 1).min(s.len() - 1)]
+        .map(|i| (s[i].tick + 1 >= ta && s[i].tick <= ta + 1).then(|| (&s[i], directions.get(i), facing(s[i].yaw))));
+    let victim_facings = [ta, ta.saturating_sub(1), ta + 1, c.hurt_tick].map(|t| victim_yaw_at(t).map(facing));
     let mut valid_lag = None;
     let mut range_lag = None;
-    for v in c.victim.iter().rev().filter(|v| v.tick <= ta && ta - v.tick <= MAX_STAB_LAG) {
+    'records: for v in c.victim.iter().rev().filter(|v| v.tick <= ta && ta - v.tick <= MAX_STAB_LAG) {
         let lag = ta - v.tick;
-        for sp in &spy_att {
-            if !knife_reaches(sp, v) {
+        for &(sp, direction, spy_facing) in spy_att.iter().flatten() {
+            if !knife_reaches(sp, direction, v) {
                 continue;
             }
             range_lag.get_or_insert(lag);
-            if victim_yaws.iter().any(|&y| dots_ok(backstab_dots(sp, v, y))) {
-                valid_lag.get_or_insert(lag);
+            if victim_facings.iter().flatten().any(|&facing| dots_ok(backstab_dots(sp, spy_facing, v, facing))) {
+                valid_lag = Some(lag);
+                break 'records;
             }
-        }
-        if valid_lag.is_some() {
-            break;
         }
     }
     let lag = valid_lag.or(range_lag).unwrap_or(c.ping_ticks.round().max(0.0) as u32);
     let rec = |t: u32| record_at(c.victim, i64::from(t) - i64::from(lag));
-    let v0 = rec(s[h].tick)?;
+    let vi = rec(s[h].tick)?;
+    let v0 = &c.victim[vi];
 
-    let (yaw_err, pitch_err) = aim_error(&s[h], v0);
-    let err_at = |i: usize| rec(s[i].tick).map_or(f32::NAN, |v| aim_error(&s[i], v).0);
+    let yaw_err = yaw_error(&s[h], v0);
+    let pitch_err = pitch_error(&s[h], v0);
+    let err_at = |i: usize| rec(s[i].tick).map_or(f32::NAN, |v| yaw_error(&s[i], &c.victim[v]));
     let back = |ticks: u32| (0..h).rev().find(|&i| s[i].tick + ticks <= s[h].tick);
     let yaw_err_m1 = err_at(h - 1);
     let yaw_err_m4 = back(4).map_or(f32::NAN, err_at);
@@ -426,50 +659,60 @@ fn stab_features(c: &StabContext) -> Option<[f32; STAB_FEATURES.len()]> {
 
     // aim point the view matches best over the victim's recent records (the record a backtracking aimbot
     // aimed at is unknown)
-    let (mut yaw_err_best, mut pitch_err_best, mut best_lag) = (f32::NAN, f32::NAN, f32::NAN);
+    let mut yaw_err_best = f32::NAN;
+    let mut best = None;
     for v in c.victim.iter().filter(|v| v.tick <= s[h].tick && s[h].tick - v.tick <= MAX_AIM_LAG) {
-        let (ye, pe) = aim_error(&s[h], v);
+        let ye = yaw_error(&s[h], v);
         if !(ye >= yaw_err_best) {
-            (yaw_err_best, pitch_err_best, best_lag) = (ye, pe, (s[h].tick - v.tick) as f32);
+            yaw_err_best = ye;
+            best = Some(v);
         }
     }
+    let pitch_err_best = best.map_or(f32::NAN, |v| pitch_error(&s[h], v));
+    let best_lag = best.map_or(f32::NAN, |v| (s[h].tick - v.tick) as f32);
 
     // view motion
-    let dirs: Vec<V3> = s.iter().map(|x| view_dir(x.yaw, x.pitch)).collect();
-    let rate = |i: usize| (angle_between(dirs[i + 1], dirs[i]) / f64::from((s[i + 1].tick - s[i].tick).max(1))) as f32;
+    let mut rate = |i: usize| {
+        let angle = angle_between(directions.get(i + 1), directions.get(i));
+        (angle / f64::from((s[i + 1].tick - s[i].tick).max(1))) as f32
+    };
     let step_atk = rate(h - 1);
-    let pre: Vec<f64> = (0..h - 1).filter(|&i| s[i].tick + 12 >= s[h].tick).map(|i| f64::from(rate(i))).collect();
-    let pre_med = if pre.is_empty() { f32::NAN } else { median(&pre) as f32 };
-    let post: Vec<f32> = (h..(h + 3).min(s.len() - 1)).map(rate).collect();
-    let post_step = post.iter().copied().fold(f32::NAN, f32::max);
+    let mut pre: Vec<f64> = (0..h - 1).filter(|&i| s[i].tick + 12 >= s[h].tick).map(|i| f64::from(rate(i))).collect();
+    sort_numbers(&mut pre);
+    let pre_med = sorted_quantile(&pre, 0.5) as f32;
+    let post_step = (h..(h + 3).min(s.len() - 1)).map(&mut rate).fold(f32::NAN, f32::max);
     let stillness = step_atk / pre_med.max(MIN_STEP);
     let step_m1 = rate(h - 2);
-    let turn_8 = back(8).map_or(f32::NAN, |i| angle_between(dirs[h], dirs[i]) as f32);
+    let turn_8 = back(8).map_or(f32::NAN, |i| angle_between(directions.get(h), directions.get(i)) as f32);
     let post_ratio = post_step / step_atk.max(MIN_STEP);
 
     // how long the stab had been possible (at the same victim lag) and in range before the attack
-    let valid_at = |i: usize, dots: bool| {
-        let Some(v) = rec(s[i].tick) else { return false };
-        knife_reaches(&s[i], v) && (!dots || victim_yaw_at(s[i].tick).is_some_and(|y| dots_ok(backstab_dots(&s[i], v, y))))
+    let mut possible = Possible {
+        spy: s,
+        victim: c.victim,
+        lag,
+        known: vec![0; h + 1],
+        spy_yaw: LastAngle::default(),
+        victim_yaw: LastAngle::default(),
     };
-    let run = |dots: bool| {
-        if !valid_at(h, dots) {
+    let mut run = |dots: bool| {
+        if !possible.at(h, dots, &mut directions) {
             return f32::NAN;
         }
         let mut j = h;
-        while j > 0 && s[j - 1].tick + LOOKBACK >= ta && valid_at(j - 1, dots) {
+        while j > 0 && s[j - 1].tick + LOOKBACK >= ta && possible.at(j - 1, dots, &mut directions) {
             j -= 1;
         }
         (ta - s[j].tick) as f32
     };
     let valid_run = run(true);
     let range_run = run(false);
-    let window: Vec<usize> = (0..h).filter(|&i| s[i].tick + 30 >= ta).collect();
-    let valid_frac = if window.is_empty() {
-        f32::NAN
-    } else {
-        window.iter().filter(|&&i| valid_at(i, true)).count() as f32 / window.len() as f32
-    };
+    let (mut window, mut valid) = (0, 0);
+    for i in (0..h).rev().filter(|&i| s[i].tick + 30 >= ta) {
+        window += 1;
+        valid += usize::from(possible.at(i, true, &mut directions));
+    }
+    let valid_frac = if window == 0 { f32::NAN } else { valid as f32 / window as f32 };
 
     // knife readiness: ticks since m_bReadyToBackstab rose (when raised at the attack)
     let ready_at = |t: u32| c.ready.iter().rev().find(|&&(rt, _)| rt <= t).is_some_and(|&(_, r)| r);
@@ -482,10 +725,9 @@ fn stab_features(c: &StabContext) -> Option<[f32; STAB_FEATURES.len()]> {
     });
 
     let excess = |l: Option<u32>| l.map_or(f32::NAN, |l| l as f32 - c.ping_ticks);
-    let (behind, facing, view) = backstab_dots(&s[h], v0, vyaw);
+    let (behind_dot, facing_dot, view_dot) = backstab_dots(&s[h], facing(s[h].yaw), v0, facing(vyaw));
 
     // movement
-    let vi = c.victim.iter().position(|x| std::ptr::eq(x, v0))?;
     let spy_v = horizontal_velocity(s, h);
     let vic_v = horizontal_velocity(c.victim, vi);
     let speed = |v: Option<[f32; 2]>| v.map_or(f32::NAN, |v| v[0].hypot(v[1]));
@@ -505,7 +747,7 @@ fn stab_features(c: &StabContext) -> Option<[f32; STAB_FEATURES.len()]> {
     Some([
         yaw_err, pitch_err, s[h].pitch.abs(), yaw_err_m1, yaw_err_m4, yaw_err_p2, step_atk, pre_med, stillness,
         post_step, post_ratio, valid_run, valid_frac, range_run, react_ready, had_ready as u8 as f32,
-        excess(valid_lag), excess(range_lag), impossible, behind, facing, view, speed(spy_v), speed(vic_v),
+        excess(valid_lag), excess(range_lag), impossible, behind_dot, facing_dot, view_dot, speed(spy_v), speed(vic_v),
         move_cos, rel_lat, dist2d, swings_before, since_prev_swing, yaw_err_best, pitch_err_best, best_lag, step_m1,
         turn_8, c.ping_ticks,
     ])
@@ -513,11 +755,14 @@ fn stab_features(c: &StabContext) -> Option<[f32; STAB_FEATURES.len()]> {
 
 /// Spy features from the spy's stab features (see `unit_feature_names`)
 fn unit_features(stabs: &[&StabRecord], log: &SpyLog) -> Vec<f32> {
-    let mut out = Vec::with_capacity(AGGREGATED * 3 + UNIT_EXTRA.len());
-    for q in [0.5, 0.1, 0.9] {
-        for f in 0..AGGREGATED {
-            let mut col: Vec<f64> = stabs.iter().map(|s| f64::from(s.features[f])).collect();
-            out.push(quantile(&mut col, q) as f32);
+    let mut out = vec![0.0; AGGREGATED * 3];
+    let mut column: Vec<f64> = Vec::with_capacity(stabs.len());
+    for f in 0..AGGREGATED {
+        column.clear();
+        column.extend(stabs.iter().map(|s| f64::from(s.features[f])));
+        sort_numbers(&mut column);
+        for (i, q) in [0.5, 0.1, 0.9].into_iter().enumerate() {
+            out[i * AGGREGATED + f] = sorted_quantile(&column, q) as f32;
         }
     }
     let n = stabs.len() as f32;
@@ -537,15 +782,28 @@ fn unit_features(stabs: &[&StabRecord], log: &SpyLog) -> Vec<f32> {
     out
 }
 
+/// `m_bReadyToBackstab` of a knife entity
+#[derive(Clone, Copy, Default, PartialEq)]
+enum KnifeReady {
+    /// No knife, or not received yet
+    #[default]
+    Unknown,
+    Lowered,
+    Raised,
+}
+
 pub struct MlAutoBackstab {
     params: Parameters,
-    jg: JankGuard,
-    history: FxHashMap<u64, VecDeque<Sample>>,
-    last_sim: FxHashMap<u64, i64>,
-    knife_ready: FxHashMap<EntityId, bool>,
-    logs: FxHashMap<u64, SpyLog>,
+    history: History,
+    /// By entity index
+    knife_ready: Box<[KnifeReady]>,
+    logs: PerPlayer<SpyLog>,
     pending: Vec<PendingStab>,
     recorder: Option<u64>,
+    knife_codes: PropCodes,
+    anim_codes: PropCodes,
+    knife_classes: ClassMap<bool>,
+    anim_classes: ClassMap<bool>,
     /// Usable backstabs of the demo, in evaluation order
     pub stabs: Vec<StabRecord>,
     /// Spies with enough stabs, filled by `finish`
@@ -567,13 +825,15 @@ impl MlAutoBackstab {
                 ("min_stabs".to_string(), Parameter::Int(3)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),
-            jg: JankGuard::default(),
-            history: FxHashMap::default(),
-            last_sim: FxHashMap::default(),
-            knife_ready: FxHashMap::default(),
-            logs: FxHashMap::default(),
+            history: History::default(),
+            knife_ready: vec![KnifeReady::Unknown; MAX_ENTITIES].into_boxed_slice(),
+            logs: PerPlayer::default(),
             pending: Vec::new(),
             recorder: None,
+            knife_codes: PropCodes::default(),
+            anim_codes: PropCodes::default(),
+            knife_classes: ClassMap::default(),
+            anim_classes: ClassMap::default(),
             stabs: Vec::new(),
             units: Vec::new(),
         }
@@ -588,21 +848,14 @@ impl MlAutoBackstab {
                 continue;
             }
             let p = self.pending.swap_remove(i);
-            let (Some(a), Some(v), Some(log)) = (self.history.get(&p.spy), self.history.get(&p.victim), self.logs.get(&p.spy))
-            else {
-                continue;
-            };
+            let log = self.logs.entry(p.spy);
             let attack_tick = attack_tick(&log.attacks, p.tick);
-            let lo = attack_tick.saturating_sub(LOOKBACK + 4);
-            let spy: Vec<Sample> = a.iter().filter(|s| s.tick >= lo && s.tick <= p.tick + EVAL_DELAY).copied().collect();
-            let vic: Vec<Sample> = v
-                .iter()
-                .filter(|s| s.tick + MAX_STAB_LAG + LOOKBACK + 4 >= attack_tick && s.tick <= p.tick + EVAL_DELAY)
-                .copied()
-                .collect();
+            let until = p.tick + EVAL_DELAY;
+            let spy = self.history.between(p.spy, attack_tick.saturating_sub(LOOKBACK + 4), until);
+            let victim = self.history.between(p.victim, attack_tick.saturating_sub(MAX_STAB_LAG + LOOKBACK + 4), until);
             let ctx = StabContext {
                 spy: &spy,
-                victim: &vic,
+                victim: &victim,
                 attack_tick,
                 hurt_tick: p.tick,
                 ping_ticks: p.ping_ticks,
@@ -610,59 +863,14 @@ impl MlAutoBackstab {
                 swings: &log.swings,
             };
             if let Some(features) = stab_features(&ctx) {
-                self.stabs.push(StabRecord { tick: p.tick, attack_tick, spy: p.spy, victim: p.victim, features, score: f32::NAN });
-            }
-        }
-    }
-
-    fn on_anim_events(&mut self, message: &Message, state: &CheatAnalyserState, parser_state: &ParserState, tick: u32) {
-        const ANIM_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_hPlayer");
-        const ANIM_EVENT: SendPropIdentifier = SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_iEvent");
-        let Message::TempEntities(msg) = message else { return };
-        // events are delta encoded against the previous event of the same class
-        let mut prev_class = None;
-        let (mut handle, mut event_id) = (0u32, 0i64);
-        for event in &msg.events {
-            if prev_class != Some(event.class_id) {
-                (handle, event_id) = (0, 0);
-                prev_class = Some(event.class_id);
-            }
-            if parser_state.server_classes.get(usize::from(event.class_id)).map(|c| c.name.as_str()) != Some("CTEPlayerAnimEvent") {
-                continue;
-            }
-            for prop in &event.props {
-                if prop.identifier == ANIM_PLAYER {
-                    if let Some(h) = i64::try_from(&prop.value).ok().and_then(|h| u32::try_from(h).ok()) {
-                        handle = h;
-                    }
-                } else if prop.identifier == ANIM_EVENT {
-                    if let Ok(e) = i64::try_from(&prop.value) {
-                        event_id = e;
-                    }
-                }
-            }
-            // PLAYERANIMEVENT_ATTACK_PRIMARY; a backstab sends PLAYERANIMEVENT_CUSTOM_GESTURE instead
-            // (CTFKnife::SendPlayerAnimEvent)
-            if event_id != ANIM_ATTACK_PRIMARY && event_id != ANIM_CUSTOM_GESTURE {
-                continue;
-            }
-            let entity = handle_to_entid(handle);
-            let Some(player) = state.players.iter().find(|p| p.entity == entity) else { continue };
-            if player.class != Class::Spy {
-                continue;
-            }
-            let Some(sid) = player_sid(player) else { continue };
-            let knife = is_knife(state, player);
-            if event_id == ANIM_CUSTOM_GESTURE && !knife {
-                continue;
-            }
-            let log = self.logs.entry(sid).or_default();
-            if log.attacks.back() != Some(&tick) {
-                log.attacks.push_back(tick);
-            }
-            if knife && log.swings.back().is_none_or(|&t| t + SWING_MERGE <= tick) {
-                log.swings.push_back(tick);
-                log.n_swings += 1;
+                self.stabs.push(StabRecord {
+                    tick: p.tick,
+                    attack_tick,
+                    spy: p.spy_sid,
+                    victim: p.victim_sid,
+                    features,
+                    score: f32::NAN,
+                });
             }
         }
     }
@@ -710,13 +918,14 @@ impl<'a> CheatAlgorithm<'a> for MlAutoBackstab {
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        let mut m = self.jg.handled_messages()?;
-        for t in [MessageType::GameEvent, MessageType::TempEntities, MessageType::PacketEntities] {
-            if !m.contains(&t) {
-                m.push(t);
-            }
-        }
-        Ok(m)
+        Ok(vec![MessageType::GameEvent, MessageType::TempEntities, MessageType::PacketEntities])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![
+            PropInterest { class: is_knife_class, props: KNIFE_PROPS },
+            PropInterest { class: is_anim_event, props: ANIM_PROPS },
+        ])
     }
 
     fn init(&mut self) -> Result<(), Error> {
@@ -726,103 +935,161 @@ impl<'a> CheatAlgorithm<'a> for MlAutoBackstab {
         Ok(())
     }
 
-    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, parser_state: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        let tick = u32::from(tick);
-        match message {
-            Message::PacketEntities(msg) => {
-                for entity in &msg.entities {
-                    if entity.update_type == UpdateType::Delete {
-                        self.knife_ready.remove(&entity.entity_index);
-                        continue;
-                    }
-                    let is_knife_class = parser_state
-                        .server_classes
-                        .get(usize::from(entity.server_class))
-                        .is_some_and(|c| c.name.as_str().contains("Knife"));
-                    if !is_knife_class {
-                        continue;
-                    }
-                    for prop in entity.props(parser_state) {
-                        if prop.identifier.names().is_some_and(|(_, n)| n.as_str() == "m_bReadyToBackstab") {
-                            if let Ok(v) = i64::try_from(&prop.value) {
-                                self.knife_ready.insert(entity.entity_index, v != 0);
-                            }
-                        }
+    fn on_entities(&mut self, frame: &Frame, _: &CheatAnalyserState, _: DemoTick) -> Result<Vec<Detection>, Error> {
+        self.knife_codes.sync(frame.tables, KNIFE_PROPS);
+        self.knife_classes.sync(frame.tables, is_knife_class);
+        for entity in frame.entities {
+            let deleted = entity.update == UpdateType::Delete;
+            if !deleted && !self.knife_classes.get(entity.class) {
+                continue;
+            }
+            let Some(ready) = self.knife_ready.get_mut(entity.index as usize) else { continue };
+            if deleted {
+                *ready = KnifeReady::Unknown;
+                continue;
+            }
+            for prop in frame.props(entity) {
+                if self.knife_codes.get(prop) != 0 {
+                    if let Some(value) = prop.value.int() {
+                        *ready = if value != 0 { KnifeReady::Raised } else { KnifeReady::Lowered };
                     }
                 }
             }
-            Message::TempEntities(_) => self.on_anim_events(message, state, parser_state, tick),
-            Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(h), .. }) => {
-                let knife_hit = h.weapon_id == 7 || h.custom == 2;
-                if !knife_hit || h.damage_amount == 0 {
-                    return Ok(vec![]);
-                }
-                let (Some(a), Some(v)) = (state.get_id64_from_userid(h.attacker.into()), state.get_id64_from_userid(h.user_id.into())) else {
-                    return Ok(vec![]);
-                };
-                if a == v || a == 0 || Some(a) == self.recorder {
-                    return Ok(vec![]);
-                }
-                let Some(ap) = state.players.iter().find(|p| player_sid(p) == Some(a) && p.state == PlayerState::Alive) else {
-                    return Ok(vec![]);
-                };
-                let Some(vp) = state.players.iter().find(|p| player_sid(p) == Some(v)) else { return Ok(vec![]) };
-                if ap.class != Class::Spy || ap.team == vp.team || !ap.in_pvs || ap.is_taunting() {
-                    return Ok(vec![]);
-                }
-                let log = self.logs.entry(a).or_default();
-                log.n_knife_hits += 1;
-                if h.custom != 2 {
-                    return Ok(vec![]);
-                }
-                log.n_backstabs += 1;
-                if self.jg.spawned(&a, tick) < MIN_SINCE_SPAWN
-                    || self.jg.teleported(&a, tick) < MIN_SINCE_TELEPORT
-                    || self.jg.teleported(&v, tick) < MIN_SINCE_TELEPORT
-                {
-                    return Ok(vec![]);
-                }
-                self.pending.push(PendingStab { tick, spy: a, victim: v, ping_ticks: f32::from(ap.ping) / 15.0 });
-            }
-            _ => {}
         }
         Ok(vec![])
     }
 
-    fn on_tick(&mut self, state: &CheatAnalyserState, _parser_state: &ParserState) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
+    fn on_temp_entities(&mut self, frame: &TempFrame, state: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        self.anim_codes.sync(frame.tables, ANIM_PROPS);
+        self.anim_classes.sync(frame.tables, is_anim_event);
+        let tick = u32::from(tick);
+        // events are delta encoded against the previous event of the same class
+        let mut prev_class = None;
+        let (mut handle, mut event_id) = (0u32, 0i64);
+        for event in frame.events {
+            if prev_class != Some(event.class) {
+                (handle, event_id) = (0, 0);
+                prev_class = Some(event.class);
+            }
+            if !self.anim_classes.get(event.class) {
+                continue;
+            }
+            for prop in frame.props(event) {
+                match (self.anim_codes.get(prop), prop.value.int()) {
+                    (ANIM_PLAYER, Some(value)) => handle = u32::try_from(value).unwrap_or(handle),
+                    (ANIM_EVENT, Some(value)) => event_id = value,
+                    _ => {}
+                }
+            }
+            // PLAYERANIMEVENT_ATTACK_PRIMARY; a backstab sends PLAYERANIMEVENT_CUSTOM_GESTURE instead
+            // (CTFKnife::SendPlayerAnimEvent)
+            if event_id != ANIM_ATTACK_PRIMARY && event_id != ANIM_CUSTOM_GESTURE {
+                continue;
+            }
+            let Some(index) = state.fast.player_index(handle_to_entid(handle)) else { continue };
+            let (Some(player), Some(fast)) = (state.players.get(index), state.fast.players.get(index)) else { continue };
+            if player.class != Class::Spy || fast.pid == NO_PID {
+                continue;
+            }
+            self.knife_classes.sync(frame.tables, is_knife_class);
+            let knife = player
+                .active_weapon
+                .and_then(|weapon| state.fast.weapon(weapon))
+                .is_some_and(|weapon| self.knife_classes.get(weapon.class));
+            if event_id == ANIM_CUSTOM_GESTURE && !knife {
+                continue;
+            }
+            let log = self.logs.entry(fast.pid);
+            if log.attacks.back() != Some(&tick) {
+                log.attacks.push_back(tick);
+            }
+            if knife && log.swings.back().is_none_or(|&t| t + SWING_MERGE <= tick) {
+                log.swings.push_back(tick);
+                log.n_swings += 1;
+            }
+        }
+        Ok(vec![])
+    }
+
+    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, _: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        crate::fast::expect_frames(message);
+        let Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(h), .. }) = message else {
+            return Ok(vec![]);
+        };
+        let knife_hit = h.weapon_id == 7 || h.custom == 2;
+        if !knife_hit || h.damage_amount == 0 {
+            return Ok(vec![]);
+        }
+        let (Some(a), Some(v)) = (state.fast.pid_of_userid(h.attacker), state.fast.pid_of_userid(h.user_id)) else {
+            return Ok(vec![]);
+        };
+        let spy_sid = state.fast.sid(a);
+        if a == v || spy_sid == 0 || Some(spy_sid) == self.recorder {
+            return Ok(vec![]);
+        }
+        let spy = state.fast_players().find(|(p, fast)| fast.pid == a && p.state == PlayerState::Alive);
+        let victim = state.fast_players().find(|(_, fast)| fast.pid == v);
+        let (Some((ap, _)), Some((vp, _))) = (spy, victim) else {
+            return Ok(vec![]);
+        };
+        if ap.class != Class::Spy || ap.team == vp.team || !ap.in_pvs || ap.is_taunting() {
+            return Ok(vec![]);
+        }
+        let log = self.logs.entry(a);
+        log.sid = spy_sid;
+        log.n_knife_hits += 1;
+        if h.custom != 2 {
+            return Ok(vec![]);
+        }
+        log.n_backstabs += 1;
+        let tick = u32::from(tick);
+        let guard = &state.fast.guard;
+        if guard.spawned(a, tick) < MIN_SINCE_SPAWN
+            || guard.teleported(a, tick) < MIN_SINCE_TELEPORT
+            || guard.teleported(v, tick) < MIN_SINCE_TELEPORT
+        {
+            return Ok(vec![]);
+        }
+        self.pending.push(PendingStab {
+            tick,
+            spy: a,
+            victim: v,
+            spy_sid,
+            victim_sid: state.fast.sid(v),
+            ping_ticks: f32::from(ap.ping) / 15.0,
+        });
+        Ok(vec![])
+    }
+
+    fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
         if self.recorder.is_none() {
             self.recorder = resolve_recorder_sid(state);
         }
         let tick = u32::from(state.tick);
-        for p in &state.players {
-            if !p.in_pvs || p.state != PlayerState::Alive {
+        let pending = &self.pending;
+        self.history.begin_tick(tick, state.players.len(), || {
+            let oldest_stab = pending.iter().map(|p| p.tick).fold(tick, u32::min);
+            oldest_stab.saturating_sub(NEEDED_TICKS)
+        });
+        for (player, fast) in state.fast_players() {
+            if !player.in_pvs || player.state != PlayerState::Alive || fast.pid == NO_PID {
                 continue;
             }
-            let Some(sid) = player_sid(p) else { continue };
-            if p.class == Class::Spy {
-                if let Some(&ready) = p.active_weapon.and_then(|w| self.knife_ready.get(&w)) {
-                    let log = self.logs.entry(sid).or_default();
+            if player.class == Class::Spy {
+                let ready = player.active_weapon.and_then(|weapon| self.knife_ready.get(usize::from(weapon)));
+                if let Some(&ready @ (KnifeReady::Lowered | KnifeReady::Raised)) = ready {
+                    let ready = ready == KnifeReady::Raised;
+                    let log = self.logs.entry(fast.pid);
                     if ready != log.ready_now {
                         log.ready_now = ready;
                         log.ready.push_back((tick, ready));
                     }
                 }
             }
-            let sim = state.sim_tick(p);
-            if self.last_sim.insert(sid, sim) == Some(sim) {
-                continue;
-            }
-            let ducking = p.flags & FL_DUCKING != 0;
-            let h = self.history.entry(sid).or_default();
-            h.push_back(Sample { tick, pos: [p.position.x, p.position.y, p.position.z], yaw: p.view_angle, pitch: p.pitch_angle, ducking });
-            while h.front().is_some_and(|s| s.tick + HISTORY_TICKS < tick) {
-                h.pop_front();
-            }
+            self.history.push(fast.pid, state.fast_sim_tick(player, fast), player);
         }
         if tick % 64 == 0 {
-            for log in self.logs.values_mut() {
+            for (_, log) in self.logs.iter_mut() {
                 while log.attacks.front().is_some_and(|&t| t + LOG_TICKS < tick) {
                     log.attacks.pop_front();
                 }
@@ -846,6 +1113,9 @@ impl<'a> CheatAlgorithm<'a> for MlAutoBackstab {
         let min_score = get_parameter_value::<f32>(&self.params, "min_score");
         let min_stabs = get_parameter_value::<i32>(&self.params, "min_stabs").max(1) as usize;
         let max_detections = get_parameter_value::<i32>(&self.params, "max_detections").max(1) as usize;
+        if self.stabs.is_empty() {
+            return Ok(vec![]);
+        }
         let model = model();
         if let Some(m) = model {
             for s in &mut self.stabs {
@@ -862,7 +1132,7 @@ impl<'a> CheatAlgorithm<'a> for MlAutoBackstab {
             if stabs.len() < min_stabs {
                 continue;
             }
-            let log = self.logs.get(&spy).unwrap_or(&empty);
+            let log = self.logs.iter().map(|(_, log)| log).find(|log| log.sid == spy).unwrap_or(&empty);
             let features = unit_features(&stabs, log);
             let score = model.map_or(f32::NAN, |m| m.unit.probability(&features));
             self.units.push(UnitRecord {
@@ -922,11 +1192,10 @@ mod tests {
     fn aim_error_zero_at_origin_level() {
         let spy = sample(0, -50.0, 0.0, 0.0);
         let v = sample(0, 0.0, 0.0, 0.0);
-        let (y, p) = aim_error(&spy, &v);
-        assert!(y < 1e-4 && p < 1e-4);
-        assert!(knife_reaches(&spy, &v));
-        assert!(dots_ok(backstab_dots(&spy, &v, 0.0)));
-        assert!(!dots_ok(backstab_dots(&spy, &v, 180.0)));
+        assert!(yaw_error(&spy, &v) < 1e-4 && pitch_error(&spy, &v) < 1e-4);
+        assert!(knife_reaches(&spy, Directions::new(&[spy]).get(0), &v));
+        assert!(dots_ok(backstab_dots(&spy, facing(spy.yaw), &v, facing(0.0))));
+        assert!(!dots_ok(backstab_dots(&spy, facing(spy.yaw), &v, facing(180.0))));
     }
 
     #[test]
@@ -949,5 +1218,47 @@ mod tests {
     fn unit_features_match_names() {
         let s = StabRecord { tick: 0, attack_tick: 0, spy: 1, victim: 2, features: [0.0; STAB_FEATURES.len()], score: 0.0 };
         assert_eq!(unit_features(&[&s], &SpyLog::default()).len(), unit_feature_names().len());
+    }
+
+    #[test]
+    fn model_is_usable() {
+        assert!(model().is_some());
+    }
+
+    /// The ring keeps what a pending stab needs, also when it has to grow.
+    #[test]
+    fn history_keeps_needed_samples() {
+        let player = Player::default();
+        let mut history = History::default();
+        for tick in 1..=920u32 {
+            // A stab at tick 800 stays pending for the rest
+            history.begin_tick(tick, 40, || tick.min(800).saturating_sub(NEEDED_TICKS));
+            for pid in 0..40u16 {
+                history.push(pid, i64::from(tick / 2), &player);
+            }
+        }
+        let ticks: Vec<u32> = history.between(7, 800 - NEEDED_TICKS, 810).iter().map(|s| s.tick).collect();
+        // Samples more than HISTORY_TICKS before the newest one (tick 920) don't count
+        let expected: Vec<u32> = (800 - NEEDED_TICKS..=810).filter(|t| t % 2 == 0 && t + HISTORY_TICKS >= 920).collect();
+        assert_eq!(ticks, expected);
+        assert!(history.ring.len() > 2048);
+    }
+
+    /// A sample from the signon packets keeps the player's later ones until the ticks have passed it.
+    #[test]
+    fn history_after_signon() {
+        let player = Player::default();
+        let mut history = History::default();
+        for tick in std::iter::once(500).chain(0..=700) {
+            history.begin_tick(tick, 1, || 0);
+            history.push(0, if tick == 500 { -1 } else { i64::from(tick) }, &player);
+            let ticks: Vec<u32> = history.between(0, 100, 10_000).iter().map(|s| s.tick).collect();
+            if history.newest > 1 {
+                let from = if tick <= 500 + HISTORY_TICKS { 100 } else { tick - HISTORY_TICKS };
+                let signon = (tick <= 500 + HISTORY_TICKS).then_some(500);
+                let expected: Vec<u32> = signon.into_iter().chain(from..=tick).collect();
+                assert_eq!(ticks, expected, "{tick}");
+            }
+        }
     }
 }

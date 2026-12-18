@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "analysis-template"
-version = "1.9.1"
+version = "1.10.1"
 dependencies = [
  "anyhow",
  "bitbuffer",
@@ -176,6 +176,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha2",
  "snap",
  "steamid-ng 3.0.0",
  "tar",

@@ -462,6 +462,18 @@ pub struct CheatAnalyserState {
     #[serde(skip)]
     pub simtime_received: Vec<EntityId>,
     pub header: Option<Header>,
+    /// Authoritative local POV player entity (`ServerInfo.player_slot + 1`) when `!stv && !replay`.
+    #[serde(default)]
+    pub local_entity: Option<EntityId>,
+    /// True when `ServerInfo` reports SourceTV or Replay.
+    #[serde(default)]
+    pub is_stv: bool,
+    /// Server-authoritative `CTFPlayerResource.m_iUserID[entity_id]` mapping.
+    #[serde(skip)]
+    pub resource_user_ids: HashMap<EntityId, u16>,
+    /// Server-authoritative `CTFPlayerResource.m_iAccountID[entity_id]` mapping.
+    #[serde(skip)]
+    pub resource_account_ids: HashMap<EntityId, u32>,
     pub user_cmds: Vec<tf_demo_parser::demo::packet::usercmd::UserCmdPacket>,
     pub console_cmds: Vec<tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket>,
 }
@@ -630,7 +642,8 @@ thread_local! {
 }
 
 // Message types the analyser itself needs to build CheatAnalyserState.
-const BASE_MESSAGE_TYPES: [MessageType; 3] = [
+const BASE_MESSAGE_TYPES: [MessageType; 4] = [
+    MessageType::ServerInfo,
     MessageType::PacketEntities,
     MessageType::GameEvent,
     MessageType::NetTick,
@@ -765,6 +778,8 @@ enum ResourceField {
     Class,
     Charge,
     Ping,
+    UserId,
+    AccountId,
     Other,
 }
 
@@ -801,6 +816,8 @@ impl PropInfo {
                 "m_iPlayerClass" => ResourceField::Class,
                 "m_iChargeLevel" => ResourceField::Charge,
                 "m_iPing" => ResourceField::Ping,
+                "m_iUserID" => ResourceField::UserId,
+                "m_iAccountID" => ResourceField::AccountId,
                 _ => ResourceField::Other,
             };
             (player_id, field)
@@ -909,6 +926,14 @@ impl MessageHandler for CheatAnalyser<'_> {
 
     fn handle_message(&mut self, message: &Message, _tick: DemoTick, parser_state: &ParserState) {
         match message {
+            Message::ServerInfo(info) => {
+                self.state.is_stv = info.stv || info.replay;
+                self.state.local_entity = if self.state.is_stv {
+                    None
+                } else {
+                    Some(EntityId::from(u32::from(info.player_slot) + 1))
+                };
+            }
             Message::PacketEntities(message) => {
                 for removed in &message.removed_entities {
                     if let Some(player) = self.state.players.iter_mut().find(|p| p.entity == *removed) {
@@ -1501,6 +1526,27 @@ impl<'a> CheatAnalyser<'a> {
                 continue;
             };
             let entity_id = EntityId::from(player_id);
+            match field {
+                ResourceField::UserId => {
+                    let uid = i64::try_from(&prop.value).unwrap_or_default() as u16;
+                    if uid > 0 {
+                        self.state.resource_user_ids.insert(entity_id, uid);
+                    } else {
+                        self.state.resource_user_ids.remove(&entity_id);
+                    }
+                    continue;
+                }
+                ResourceField::AccountId => {
+                    let acc = i64::try_from(&prop.value).unwrap_or_default() as u32;
+                    if acc > 0 {
+                        self.state.resource_account_ids.insert(entity_id, acc);
+                    } else {
+                        self.state.resource_account_ids.remove(&entity_id);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let Some(player) = self
                 .state
                 .players
@@ -1526,7 +1572,7 @@ impl<'a> CheatAnalyser<'a> {
                 ResourceField::Ping => {
                     player.ping = i64::try_from(&prop.value).unwrap_or_default() as u16
                 }
-                ResourceField::Other => {}
+                ResourceField::UserId | ResourceField::AccountId | ResourceField::Other => {}
             }
             if let Some(user_id) = user_id {
                 if self.state.entid_to_userid.get(&entity_id) != Some(&user_id) {

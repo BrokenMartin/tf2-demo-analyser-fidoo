@@ -22,17 +22,17 @@ use serde_json::json;
 use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
-use tf_demo_parser::demo::message::packetentities::UpdateType;
+use tf_demo_parser::demo::message::packetentities::{EntityId, UpdateType};
 use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::parser::analyser::Class;
 use tf_demo_parser::demo::sendprop::SendPropIdentifier;
-use tf_demo_parser::demo::vector::Vector;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::entities::MAX_ENTITIES;
+use crate::fast::{ClassMap, Frame, PropCodes, PropInterest, PropPattern, TempFrame};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::FxHashMap;
 
 /// Ticks of aim history kept before a shot.
 const PRE_TICKS: i32 = 24;
@@ -97,8 +97,11 @@ fn has_cond(p: &Player, cond: u32) -> bool {
     bits & (1 << (cond % 32)) != 0
 }
 
-const DOT_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_vecOrigin");
-const DOT_OWNER: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_hOwnerEntity");
+const DOT_PROPS: &[PropPattern] = &[PropPattern::id("DT_BaseEntity", "m_vecOrigin"), PropPattern::id("DT_BaseEntity", "m_hOwnerEntity")];
+const BULLETS_PROPS: &[PropPattern] =
+    &[PropPattern::Id(BULLETS_PLAYER), PropPattern::Id(BULLETS_WEAPON), PropPattern::Id(BULLETS_ORIGIN)];
+const BLOOD_PROPS: &[PropPattern] =
+    &[PropPattern::Id(BLOOD_X), PropPattern::Id(BLOOD_Y), PropPattern::Id(BLOOD_Z), PropPattern::Id(BLOOD_ENT)];
 const BULLETS_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iPlayer");
 const BULLETS_WEAPON: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iWeaponID");
 const BULLETS_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_vecOrigin");
@@ -170,7 +173,6 @@ struct Shot {
 #[derive(Clone, Copy, Debug)]
 struct HeadRecord {
     sim: i64,
-    tick: u32,
     pos: [f32; 3],
     yaw: f32,
     pitch: f32,
@@ -278,6 +280,18 @@ struct PostSpike {
     /// Ticks from the shot to the spike.
     delay: i32,
     distance: f32,
+}
+
+fn is_dot(class_name: &str) -> bool {
+    class_name == "CSniperDot"
+}
+
+fn is_bullets(class_name: &str) -> bool {
+    class_name == "CTEFireBullets"
+}
+
+fn is_blood(class_name: &str) -> bool {
+    class_name == "CTETFBlood"
 }
 
 fn wrap180(a: f32) -> f32 {
@@ -443,16 +457,396 @@ fn group_updates(samples: &[AimSample], reference: &AimSample) -> Vec<Update> {
     updates
 }
 
+struct Config {
+    enabled: bool,
+    min_snap_head_radii: f32,
+    min_snap_degrees: f32,
+    max_snap_degrees: f32,
+    held_min_ratio: f32,
+    held_min_stay: f32,
+    held_max_direction_cos: f32,
+    check_silent: bool,
+    silent_min_ratio: f32,
+    silent_max_return: f32,
+    max_snap_gap_ticks: i32,
+    min_dot_distance: f32,
+    check_eye_silent: bool,
+    eye_silent_min_degrees: f32,
+    check_silent_outlier: bool,
+    outlier_max_path_ratio: f32,
+    check_post_spike: bool,
+    post_spike_degrees: f32,
+    post_spike_tolerance: f32,
+    post_spike_max_return: f32,
+    check_flick: bool,
+    silent_flick_min_impulse: f32,
+    silent_flick_max_turn: f32,
+    flick_along_motion_cos: f32,
+    flick_along_motion_ratio: f32,
+    miss_flick_min_impulse: f32,
+    miss_flick_max_head_error: f32,
+    plain_flick_min_jump: f32,
+    plain_flick_min_ratio: f32,
+    plain_flick_large_jump: f32,
+    plain_flick_large_ratio: f32,
+    plain_flick_max_direction_cos: f32,
+    body_flick_min_jump: f32,
+    body_flick_min_ratio: f32,
+    body_flick_min_rest_ticks: i32,
+    gated_min_detections: i32,
+    flag_min_detections: i32,
+    flag_window_ticks: i32,
+    silent_flick_weak_impulse: f32,
+}
+
+impl Config {
+    fn new(params: &Parameters) -> Self {
+        Config {
+            enabled: get_parameter_value(params, "enabled"),
+            min_snap_head_radii: get_parameter_value(params, "min_snap_head_radii"),
+            min_snap_degrees: get_parameter_value(params, "min_snap_degrees"),
+            max_snap_degrees: get_parameter_value(params, "max_snap_degrees"),
+            held_min_ratio: get_parameter_value(params, "held_min_ratio"),
+            held_min_stay: get_parameter_value(params, "held_min_stay"),
+            held_max_direction_cos: get_parameter_value(params, "held_max_direction_cos"),
+            check_silent: get_parameter_value(params, "check_silent"),
+            silent_min_ratio: get_parameter_value(params, "silent_min_ratio"),
+            silent_max_return: get_parameter_value(params, "silent_max_return"),
+            max_snap_gap_ticks: get_parameter_value(params, "max_snap_gap_ticks"),
+            min_dot_distance: get_parameter_value(params, "min_dot_distance"),
+            check_eye_silent: get_parameter_value(params, "check_eye_silent"),
+            eye_silent_min_degrees: get_parameter_value(params, "eye_silent_min_degrees"),
+            check_silent_outlier: get_parameter_value(params, "check_silent_outlier"),
+            outlier_max_path_ratio: get_parameter_value(params, "outlier_max_path_ratio"),
+            check_post_spike: get_parameter_value(params, "check_post_spike"),
+            post_spike_degrees: get_parameter_value(params, "post_spike_degrees"),
+            post_spike_tolerance: get_parameter_value(params, "post_spike_tolerance"),
+            post_spike_max_return: get_parameter_value(params, "post_spike_max_return"),
+            check_flick: get_parameter_value(params, "check_flick"),
+            silent_flick_min_impulse: get_parameter_value(params, "silent_flick_min_impulse"),
+            silent_flick_max_turn: get_parameter_value(params, "silent_flick_max_turn"),
+            flick_along_motion_cos: get_parameter_value(params, "flick_along_motion_cos"),
+            flick_along_motion_ratio: get_parameter_value(params, "flick_along_motion_ratio"),
+            miss_flick_min_impulse: get_parameter_value(params, "miss_flick_min_impulse"),
+            miss_flick_max_head_error: get_parameter_value(params, "miss_flick_max_head_error"),
+            plain_flick_min_jump: get_parameter_value(params, "plain_flick_min_jump"),
+            plain_flick_min_ratio: get_parameter_value(params, "plain_flick_min_ratio"),
+            plain_flick_large_jump: get_parameter_value(params, "plain_flick_large_jump"),
+            plain_flick_large_ratio: get_parameter_value(params, "plain_flick_large_ratio"),
+            plain_flick_max_direction_cos: get_parameter_value(params, "plain_flick_max_direction_cos"),
+            body_flick_min_jump: get_parameter_value(params, "body_flick_min_jump"),
+            body_flick_min_ratio: get_parameter_value(params, "body_flick_min_ratio"),
+            body_flick_min_rest_ticks: get_parameter_value(params, "body_flick_min_rest_ticks"),
+            gated_min_detections: get_parameter_value(params, "gated_min_detections"),
+            flag_min_detections: get_parameter_value(params, "flag_min_detections"),
+            flag_window_ticks: get_parameter_value(params, "flag_window_ticks"),
+            silent_flick_weak_impulse: get_parameter_value(params, "silent_flick_weak_impulse"),
+        }
+    }
+
+    /// Classifies the aim change on the shot tick, `None` when it is not an aimbot snap.
+    fn classify(&self, shot_tick: u32, shooter: &VecDeque<Snap>, dots: &VecDeque<(u32, [f32; 3])>, headshot: bool) -> Option<SnapEvent> {
+        let min_head_radii = self.min_snap_head_radii;
+        let min_angle = self.min_snap_degrees;
+        let max_angle = self.max_snap_degrees;
+        let held_min_ratio = self.held_min_ratio;
+        let held_min_stay = self.held_min_stay;
+        let check_silent = self.check_silent;
+        let silent_min_ratio = self.silent_min_ratio;
+        let silent_max_return = self.silent_max_return;
+        let max_gap = self.max_snap_gap_ticks;
+        let min_dot_distance = self.min_dot_distance;
+        let check_outlier = self.check_silent_outlier;
+        let outlier_max_path_ratio = self.outlier_max_path_ratio;
+        let held_max_direction_cos = self.held_max_direction_cos;
+
+        let (samples, shot, updates) = SniperAim::aim_updates(shot_tick, shooter, dots)?;
+        let i0 = updates.iter().position(|u| u.start <= 0 && 0 <= u.end)?;
+        // The aimbot moves the aim in the usercmd that fires.
+        if i0 == 0 || updates[i0].start != 0 {
+            return None;
+        }
+        let cur = updates[i0];
+        let prev = updates[i0 - 1];
+        let gap = cur.start - prev.end;
+        if gap > max_gap {
+            return None;
+        }
+
+        let snap_vec = sub2(cur.pos, prev.pos);
+        let angle = len2(snap_vec);
+        let head_angle = (HEAD_RADIUS / shot.distance.min(MAX_HEAD_DISTANCE)).atan().to_degrees();
+        let head_radii = angle / head_angle;
+        let prev_sample = samples.iter().find(|s| s.j == prev.end)?;
+        if shot.distance.min(prev_sample.distance) < min_dot_distance {
+            return None;
+        }
+
+        let mut prior = Vec::new();
+        for k in (1..i0).rev() {
+            if updates[k].start < cur.start - PRIOR_WINDOW || prior.len() >= PRIOR_UPDATES {
+                break;
+            }
+            prior.push(len2(sub2(updates[k].pos, updates[k - 1].pos)));
+        }
+        // With little preceding movement (e.g. right after scoping in) only a silent snap is judged, a
+        // held snap from rest is a normal flick. With none at all the aim must have rested.
+        let rested = prior.len() < 2;
+        let snap_ok = head_radii >= min_head_radii
+            && angle >= min_angle
+            && angle <= max_angle
+            && !(prior.is_empty() && prev.end - prev.start + 1 < MIN_REST_TICKS);
+        let prior_max = prior.iter().copied().fold(0.0f32, f32::max);
+
+        // A tick without a packet splits an unchanged aim into two updates; the next one that moved counts.
+        let next = updates[i0 + 1..].iter().find(|u| len2(sub2(u.pos, cur.pos)) >= SAME_AIM_EPSILON);
+        let return_ratio = match next {
+            Some(next) => len2(sub2(next.pos, prev.pos)) / angle.max(f32::EPSILON),
+            None if cur.end >= HOLD_TICKS => 1.0,
+            None => return None,
+        };
+
+        // The coarse eye angles must show the same change.
+        let cos_pitch = shot.pitch.to_radians().cos();
+        let eye_angle = SniperAim::eye_confirms(shooter, shot_tick, prev.end, cur.start, cos_pitch, angle)?;
+
+        // Outlier: the shot aim lies off the straight path from the previous to the next update by several
+        // head radii and the aim comes back, so the aim left the path for exactly one update. Unlike
+        // `silent_snap` it does not compare the jump with the preceding motion, which hides silent snaps
+        // fired while turning. The eye angles must confirm the way back as well.
+        let path = next.filter(|n| n.start - cur.end <= max_gap).map(|n| (n, path_deviation(&prev, &cur, n)));
+        let outlier = check_outlier
+            && !(prior.is_empty() && prev.end - prev.start + 1 < MIN_REST_TICKS)
+            && path.is_some_and(|(n, (deviation, span))| {
+                deviation / head_angle >= min_head_radii
+                    && deviation >= min_angle
+                    && deviation <= max_angle
+                    && span <= outlier_max_path_ratio * deviation
+                    && samples.iter().find(|s| s.j == n.start).is_some_and(|s| s.distance >= min_dot_distance)
+                    && SniperAim::eye_confirms(shooter, shot_tick, cur.end, n.start, cos_pitch, len2(sub2(n.pos, cur.pos))).is_some()
+            });
+
+        // A human flick keeps moving after the shot, and either carries on the motion before it or follows
+        // through. An aimbot snap points at the head, whatever the player's own mouse was doing, and the aim
+        // stops dead on it when the snap happens to carry on the player's turn. Directions of updates much
+        // smaller than the snap are noise.
+        let pre_cos = if i0 >= 2 { cosine(sub2(prev.pos, updates[i0 - 2].pos), snap_vec) } else { 0.0 };
+        let post_move = next.map_or(0.0, |n| len2(sub2(n.pos, cur.pos)) / angle.max(f32::EPSILON));
+        let post_cos = next.map_or(0.0, |n| cosine(sub2(n.pos, cur.pos), snap_vec));
+        let human_flick = post_move >= DIRECTION_MIN_MOVE
+            && ((pre_cos >= held_max_direction_cos && prior_max >= DIRECTION_MIN_MOVE * angle) || post_cos >= held_max_direction_cos);
+
+        let kind = if snap_ok && check_silent && return_ratio <= silent_max_return && angle >= silent_min_ratio * prior_max {
+            SnapKind::Silent
+        } else if snap_ok && !rested && headshot && !human_flick && return_ratio >= held_min_stay && angle >= held_min_ratio * prior_max {
+            SnapKind::Held
+        } else if outlier {
+            SnapKind::Outlier
+        } else {
+            return None;
+        };
+        Some(SnapEvent {
+            kind,
+            angle,
+            head_radii,
+            prior_max,
+            return_ratio,
+            path_deviation: path.map_or(0.0, |(_, (deviation, _))| deviation),
+            eye_angle,
+            gap_ticks: gap,
+            distance: shot.distance,
+            post_move,
+            post_cos,
+            pre_cos,
+        })
+    }
+
+    /// Out-and-back jump of about `post_spike_degrees` in both yaw and pitch on the update right after the
+    /// shot (seen after the reference cheater 76561198022035121's shots). The aim then returns to the
+    /// shot aim. No mouse moves out diagonally by a fixed angle and back within one update.
+    fn post_spike(&self, shot_tick: u32, shooter: &VecDeque<Snap>, dots: &VecDeque<(u32, [f32; 3])>) -> Option<PostSpike> {
+        let degrees = self.post_spike_degrees;
+        let tolerance = self.post_spike_tolerance;
+        let max_return = self.post_spike_max_return;
+        let max_gap = self.max_snap_gap_ticks;
+        let min_dot_distance = self.min_dot_distance;
+
+        let (samples, shot, updates) = SniperAim::aim_updates(shot_tick, shooter, dots)?;
+        let i0 = updates.iter().position(|u| u.start <= 0 && 0 <= u.end)?;
+        let cur = updates[i0];
+        let mut moved = updates[i0 + 1..].iter().filter(|u| len2(sub2(u.pos, cur.pos)) >= SAME_AIM_EPSILON);
+        let spike = *moved.next()?;
+        let back = *updates.iter().skip_while(|u| u.start <= spike.start).find(|u| len2(sub2(u.pos, spike.pos)) >= SAME_AIM_EPSILON)?;
+        if spike.start > HOLD_TICKS || spike.start - cur.end > max_gap || back.start - spike.end > max_gap {
+            return None;
+        }
+        let far = |j: i32| samples.iter().find(|s| s.j == j).is_some_and(|s| s.distance >= min_dot_distance);
+        if shot.distance < min_dot_distance || !far(spike.start) || !far(back.start) {
+            return None;
+        }
+        let (yaw, pitch) = sub2(spike.pos, cur.pos);
+        let near = |v: f32| (v.abs() - degrees).abs() <= tolerance;
+        if !near(yaw) || !near(pitch) {
+            return None;
+        }
+        let size = len2((yaw, pitch));
+        let return_ratio = len2(sub2(back.pos, cur.pos)) / size;
+        if return_ratio > max_return {
+            return None;
+        }
+        let cos_pitch = shot.pitch.to_radians().cos();
+        SniperAim::eye_confirms(shooter, shot_tick, cur.end, spike.start, cos_pitch, size)?;
+        SniperAim::eye_confirms(shooter, shot_tick, spike.end, back.start, cos_pitch, len2(sub2(back.pos, spike.pos)))?;
+        Some(PostSpike { yaw, pitch, return_ratio, delay: spike.start, distance: shot.distance })
+    }
+
+    /// Silent snap seen in the coarse eye angles alone (for hits without a usable dot): the eye angles
+    /// rest, jump on the shot tick and are back on the exact same quantized value by the next sample.
+    /// Returns the jump in degrees.
+    fn eye_spike(&self, shot_tick: u32, shooter: &VecDeque<Snap>) -> Option<f32> {
+        let min_angle = self.eye_silent_min_degrees;
+        let max_angle = self.max_snap_degrees;
+        let at = snap_at(shooter, shot_tick)?;
+        let before: Vec<&Snap> =
+            shooter.iter().filter(|s| s.tick < shot_tick && s.tick + EYE_REST_TICKS as u32 >= shot_tick).collect();
+        let last = *before.last()?;
+        let after = shooter.iter().find(|s| s.tick > shot_tick)?;
+        if last.tick + EYE_MAX_GAP < shot_tick || after.tick > shot_tick + EYE_MAX_GAP {
+            return None;
+        }
+        let same = |a: &Snap, b: &Snap, yaw_tol: f32, pitch_tol: f32| {
+            wrap180(a.yaw - b.yaw).abs() <= yaw_tol && (a.pitch - b.pitch).abs() <= pitch_tol
+        };
+        // Exact return, and at most one quantization step of movement before the shot.
+        if !same(after, last, EYE_SAME, EYE_SAME) || before.len() < 2 || !before.iter().all(|s| same(s, last, EYE_YAW_STEP, EYE_PITCH_STEP)) {
+            return None;
+        }
+        let angle = (wrap180(at.yaw - last.yaw) * last.pitch.to_radians().cos()).hypot(at.pitch - last.pitch);
+        (angle >= min_angle && angle <= max_angle).then_some(angle)
+    }
+
+    /// An out-and-back along the direction the aim was already moving, no larger than a few of its
+    /// updates: the fired aim ran ahead of the dot track (update timing), not an aimbot. An aimbot's
+    /// out-and-back points at the head, whatever the mouse was doing.
+    fn along_motion(&self, flick: &Flick) -> bool {
+        flick.pre_cos >= self.flick_along_motion_cos
+            && flick.impulse < self.flick_along_motion_ratio * flick.prior
+    }
+
+    /// Kind of aimbot flick of a hit, `None` when the aim could be a human's.
+    fn flick_kind(&self, flick: &Flick, headshot: bool) -> Option<&'static str> {
+        let max_angle = self.max_snap_degrees;
+        let min_dot_distance = self.min_dot_distance;
+        if flick.jump_degrees > max_angle || flick.distance < min_dot_distance {
+            return None;
+        }
+        let min_impulse = self.silent_flick_min_impulse;
+        let max_turn = self.silent_flick_max_turn;
+        if flick.impulse >= min_impulse && flick.turn <= max_turn {
+            return (!self.along_motion(flick)).then_some("silent_flick");
+        }
+        // A held jump that carries on the preceding motion and follows through after the shot is a flick.
+        let max_cos = self.plain_flick_max_direction_cos;
+        if flick.pre_cos >= max_cos && flick.post_cos >= max_cos {
+            return None;
+        }
+        if flick.prior_updates == 0 {
+            return None;
+        }
+        let jump_over = |min_jump: f32, min_ratio: f32| flick.jump >= min_jump && flick.jump >= min_ratio * flick.prior;
+        if headshot && (jump_over(self.plain_flick_min_jump, self.plain_flick_min_ratio) || jump_over(self.plain_flick_large_jump, self.plain_flick_large_ratio)) {
+            return Some("plain_flick");
+        }
+        let min_rest = self.body_flick_min_rest_ticks;
+        if !headshot && flick.rest_ticks >= min_rest && jump_over(self.body_flick_min_jump, self.body_flick_min_ratio) {
+            return Some("plain_flick");
+        }
+        None
+    }
+}
+
+/// The last `HEAD_RECORDS` simulation records of a player.
+#[derive(Default)]
+struct HeadHistory {
+    /// `HEAD_RING` places, the record with number n at n % `HEAD_RING`
+    ring: Vec<HeadRecord>,
+    /// Records since the last time the history was cleared
+    count: usize,
+    last_sim: i64,
+    last_tick: u32,
+}
+
+const HEAD_RING: usize = 128;
+
+impl HeadHistory {
+    /// Adds a record of simulation tick `sim` unless it isn't a new one.
+    #[inline(always)]
+    fn add(&mut self, sim: i64, tick: u32, record: impl FnOnce() -> HeadRecord) {
+        if self.count > 0 {
+            if self.last_sim > sim || self.last_tick > tick {
+                self.count = 0;
+            } else if self.last_sim == sim {
+                return;
+            }
+        }
+        (self.last_sim, self.last_tick) = (sim, tick);
+        let place = self.count % HEAD_RING;
+        self.count += 1;
+        match self.ring.get_mut(place) {
+            Some(old) => *old = record(),
+            None => {
+                self.ring.reserve_exact(HEAD_RING - self.ring.len());
+                self.ring.push(record());
+            }
+        }
+    }
+
+    fn records(&self) -> VecDeque<HeadRecord> {
+        let numbers = self.count.saturating_sub(HEAD_RECORDS)..self.count;
+        numbers.filter_map(|n| self.ring.get(n % HEAD_RING).copied()).collect()
+    }
+}
+
+/// A history per entity index.
+struct ByEntity<T>(Vec<VecDeque<T>>);
+
+impl<T> Default for ByEntity<T> {
+    fn default() -> Self {
+        ByEntity(Vec::new())
+    }
+}
+
+impl<T> ByEntity<T> {
+    /// None without any record.
+    fn get(&self, entity: u32) -> Option<&VecDeque<T>> {
+        self.0.get(entity as usize).filter(|records| !records.is_empty())
+    }
+
+    #[inline(always)]
+    fn entry(&mut self, entity: u32) -> &mut VecDeque<T> {
+        let index = entity as usize;
+        if index >= self.0.len() {
+            self.0.resize_with(index + 1, VecDeque::new);
+        }
+        &mut self.0[index]
+    }
+}
+
 pub struct SniperAim {
     params: Parameters,
-    history: FxHashMap<u32, VecDeque<Snap>>,
-    /// CSniperDot entity -> its state
-    dots: FxHashMap<u32, Dot>,
-    dot_history: FxHashMap<u32, VecDeque<(u32, [f32; 3])>>,
+    config: Option<Config>,
+    /// Snipers, by entity
+    history: ByEntity<Snap>,
+    /// `CSniperDot` entities and their state
+    dots: Vec<(u32, Dot)>,
+    /// Whether an entity is in `dots`
+    tracked: Box<[bool]>,
+    /// By the entity of the owner
+    dot_history: ByEntity<(u32, [f32; 3])>,
     pending: Vec<Shot>,
     hurts: VecDeque<Hurt>,
     /// Simulation records of every player, by entity
-    heads: FxHashMap<u32, VecDeque<HeadRecord>>,
+    heads: Vec<HeadHistory>,
     /// Hit points of bullets: tick, victim entity, position
     bloods: VecDeque<(u32, u32, [f32; 3])>,
     /// Newest simulation tick of any player per demo tick
@@ -464,6 +858,10 @@ pub struct SniperAim {
     /// Plain flicks. Humans make these often enough that one kind pairing with another is no evidence,
     /// so they are reported from `gated_min_detections` per player or when the player is flagged.
     plain_flicks: Vec<Detection>,
+    dot_class: ClassMap<bool>,
+    dot_codes: PropCodes,
+    bullets_class: ClassMap<bool>,
+    blood_class: ClassMap<bool>,
 }
 
 impl Default for SniperAim {
@@ -516,17 +914,23 @@ impl SniperAim {
                 ("flag_window_ticks".to_string(), Parameter::Int(20000)),
                 ("silent_flick_weak_impulse".to_string(), Parameter::Float(1.0)),
             ]),
-            history: FxHashMap::default(),
-            dots: FxHashMap::default(),
-            dot_history: FxHashMap::default(),
+            config: None,
+            history: ByEntity::default(),
+            dots: Vec::new(),
+            tracked: vec![false; MAX_ENTITIES].into_boxed_slice(),
+            dot_history: ByEntity::default(),
             pending: Vec::new(),
             hurts: VecDeque::new(),
-            heads: FxHashMap::default(),
+            heads: Vec::new(),
             bloods: VecDeque::new(),
             server_ticks: VecDeque::new(),
             reported: HashSet::new(),
             weak_flicks: Vec::new(),
             plain_flicks: Vec::new(),
+            dot_class: ClassMap::default(),
+            dot_codes: PropCodes::default(),
+            bullets_class: ClassMap::default(),
+            blood_class: ClassMap::default(),
         }
     }
 
@@ -560,187 +964,6 @@ impl SniperAim {
         let e1 = snap_at(shooter, (shot_tick as i64 + j1 as i64) as u32)?;
         let eye_angle = (wrap180(e1.yaw - e0.yaw) * cos_pitch).hypot(e1.pitch - e0.pitch);
         ((eye_angle - angle).abs() <= EYE_TOLERANCE + EYE_TOLERANCE_RATIO * angle).then_some(eye_angle)
-    }
-
-    /// Classifies the aim change on the shot tick, `None` when it is not an aimbot snap.
-    fn classify(&self, shot_tick: u32, shooter: &VecDeque<Snap>, dots: &VecDeque<(u32, [f32; 3])>, headshot: bool) -> Option<SnapEvent> {
-        let min_head_radii: f32 = get_parameter_value(&self.params, "min_snap_head_radii");
-        let min_angle: f32 = get_parameter_value(&self.params, "min_snap_degrees");
-        let max_angle: f32 = get_parameter_value(&self.params, "max_snap_degrees");
-        let held_min_ratio: f32 = get_parameter_value(&self.params, "held_min_ratio");
-        let held_min_stay: f32 = get_parameter_value(&self.params, "held_min_stay");
-        let check_silent: bool = get_parameter_value(&self.params, "check_silent");
-        let silent_min_ratio: f32 = get_parameter_value(&self.params, "silent_min_ratio");
-        let silent_max_return: f32 = get_parameter_value(&self.params, "silent_max_return");
-        let max_gap: i32 = get_parameter_value(&self.params, "max_snap_gap_ticks");
-        let min_dot_distance: f32 = get_parameter_value(&self.params, "min_dot_distance");
-        let check_outlier: bool = get_parameter_value(&self.params, "check_silent_outlier");
-        let outlier_max_path_ratio: f32 = get_parameter_value(&self.params, "outlier_max_path_ratio");
-        let held_max_direction_cos: f32 = get_parameter_value(&self.params, "held_max_direction_cos");
-
-        let (samples, shot, updates) = Self::aim_updates(shot_tick, shooter, dots)?;
-        let i0 = updates.iter().position(|u| u.start <= 0 && 0 <= u.end)?;
-        // The aimbot moves the aim in the usercmd that fires.
-        if i0 == 0 || updates[i0].start != 0 {
-            return None;
-        }
-        let cur = updates[i0];
-        let prev = updates[i0 - 1];
-        let gap = cur.start - prev.end;
-        if gap > max_gap {
-            return None;
-        }
-
-        let snap_vec = sub2(cur.pos, prev.pos);
-        let angle = len2(snap_vec);
-        let head_angle = (HEAD_RADIUS / shot.distance.min(MAX_HEAD_DISTANCE)).atan().to_degrees();
-        let head_radii = angle / head_angle;
-        let prev_sample = samples.iter().find(|s| s.j == prev.end)?;
-        if shot.distance.min(prev_sample.distance) < min_dot_distance {
-            return None;
-        }
-
-        let mut prior = Vec::new();
-        for k in (1..i0).rev() {
-            if updates[k].start < cur.start - PRIOR_WINDOW || prior.len() >= PRIOR_UPDATES {
-                break;
-            }
-            prior.push(len2(sub2(updates[k].pos, updates[k - 1].pos)));
-        }
-        // With little preceding movement (e.g. right after scoping in) only a silent snap is judged, a
-        // held snap from rest is a normal flick. With none at all the aim must have rested.
-        let rested = prior.len() < 2;
-        let snap_ok = head_radii >= min_head_radii
-            && angle >= min_angle
-            && angle <= max_angle
-            && !(prior.is_empty() && prev.end - prev.start + 1 < MIN_REST_TICKS);
-        let prior_max = prior.iter().copied().fold(0.0f32, f32::max);
-
-        // A tick without a packet splits an unchanged aim into two updates; the next one that moved counts.
-        let next = updates[i0 + 1..].iter().find(|u| len2(sub2(u.pos, cur.pos)) >= SAME_AIM_EPSILON);
-        let return_ratio = match next {
-            Some(next) => len2(sub2(next.pos, prev.pos)) / angle.max(f32::EPSILON),
-            None if cur.end >= HOLD_TICKS => 1.0,
-            None => return None,
-        };
-
-        // The coarse eye angles must show the same change.
-        let cos_pitch = shot.pitch.to_radians().cos();
-        let eye_angle = Self::eye_confirms(shooter, shot_tick, prev.end, cur.start, cos_pitch, angle)?;
-
-        // Outlier: the shot aim lies off the straight path from the previous to the next update by several
-        // head radii and the aim comes back, so the aim left the path for exactly one update. Unlike
-        // `silent_snap` it does not compare the jump with the preceding motion, which hides silent snaps
-        // fired while turning. The eye angles must confirm the way back as well.
-        let path = next.filter(|n| n.start - cur.end <= max_gap).map(|n| (n, path_deviation(&prev, &cur, n)));
-        let outlier = check_outlier
-            && !(prior.is_empty() && prev.end - prev.start + 1 < MIN_REST_TICKS)
-            && path.is_some_and(|(n, (deviation, span))| {
-                deviation / head_angle >= min_head_radii
-                    && deviation >= min_angle
-                    && deviation <= max_angle
-                    && span <= outlier_max_path_ratio * deviation
-                    && samples.iter().find(|s| s.j == n.start).is_some_and(|s| s.distance >= min_dot_distance)
-                    && Self::eye_confirms(shooter, shot_tick, cur.end, n.start, cos_pitch, len2(sub2(n.pos, cur.pos))).is_some()
-            });
-
-        // A human flick keeps moving after the shot, and either carries on the motion before it or follows
-        // through. An aimbot snap points at the head, whatever the player's own mouse was doing, and the aim
-        // stops dead on it when the snap happens to carry on the player's turn. Directions of updates much
-        // smaller than the snap are noise.
-        let pre_cos = if i0 >= 2 { cosine(sub2(prev.pos, updates[i0 - 2].pos), snap_vec) } else { 0.0 };
-        let post_move = next.map_or(0.0, |n| len2(sub2(n.pos, cur.pos)) / angle.max(f32::EPSILON));
-        let post_cos = next.map_or(0.0, |n| cosine(sub2(n.pos, cur.pos), snap_vec));
-        let human_flick = post_move >= DIRECTION_MIN_MOVE
-            && ((pre_cos >= held_max_direction_cos && prior_max >= DIRECTION_MIN_MOVE * angle) || post_cos >= held_max_direction_cos);
-
-        let kind = if snap_ok && check_silent && return_ratio <= silent_max_return && angle >= silent_min_ratio * prior_max {
-            SnapKind::Silent
-        } else if snap_ok && !rested && headshot && !human_flick && return_ratio >= held_min_stay && angle >= held_min_ratio * prior_max {
-            SnapKind::Held
-        } else if outlier {
-            SnapKind::Outlier
-        } else {
-            return None;
-        };
-        Some(SnapEvent {
-            kind,
-            angle,
-            head_radii,
-            prior_max,
-            return_ratio,
-            path_deviation: path.map_or(0.0, |(_, (deviation, _))| deviation),
-            eye_angle,
-            gap_ticks: gap,
-            distance: shot.distance,
-            post_move,
-            post_cos,
-            pre_cos,
-        })
-    }
-
-    /// Out-and-back jump of about `post_spike_degrees` in both yaw and pitch on the update right after the
-    /// shot (seen after the reference cheater 76561198022035121's shots). The aim then returns to the
-    /// shot aim. No mouse moves out diagonally by a fixed angle and back within one update.
-    fn post_spike(&self, shot_tick: u32, shooter: &VecDeque<Snap>, dots: &VecDeque<(u32, [f32; 3])>) -> Option<PostSpike> {
-        let degrees: f32 = get_parameter_value(&self.params, "post_spike_degrees");
-        let tolerance: f32 = get_parameter_value(&self.params, "post_spike_tolerance");
-        let max_return: f32 = get_parameter_value(&self.params, "post_spike_max_return");
-        let max_gap: i32 = get_parameter_value(&self.params, "max_snap_gap_ticks");
-        let min_dot_distance: f32 = get_parameter_value(&self.params, "min_dot_distance");
-
-        let (samples, shot, updates) = Self::aim_updates(shot_tick, shooter, dots)?;
-        let i0 = updates.iter().position(|u| u.start <= 0 && 0 <= u.end)?;
-        let cur = updates[i0];
-        let mut moved = updates[i0 + 1..].iter().filter(|u| len2(sub2(u.pos, cur.pos)) >= SAME_AIM_EPSILON);
-        let spike = *moved.next()?;
-        let back = *updates.iter().skip_while(|u| u.start <= spike.start).find(|u| len2(sub2(u.pos, spike.pos)) >= SAME_AIM_EPSILON)?;
-        if spike.start > HOLD_TICKS || spike.start - cur.end > max_gap || back.start - spike.end > max_gap {
-            return None;
-        }
-        let far = |j: i32| samples.iter().find(|s| s.j == j).is_some_and(|s| s.distance >= min_dot_distance);
-        if shot.distance < min_dot_distance || !far(spike.start) || !far(back.start) {
-            return None;
-        }
-        let (yaw, pitch) = sub2(spike.pos, cur.pos);
-        let near = |v: f32| (v.abs() - degrees).abs() <= tolerance;
-        if !near(yaw) || !near(pitch) {
-            return None;
-        }
-        let size = len2((yaw, pitch));
-        let return_ratio = len2(sub2(back.pos, cur.pos)) / size;
-        if return_ratio > max_return {
-            return None;
-        }
-        let cos_pitch = shot.pitch.to_radians().cos();
-        Self::eye_confirms(shooter, shot_tick, cur.end, spike.start, cos_pitch, size)?;
-        Self::eye_confirms(shooter, shot_tick, spike.end, back.start, cos_pitch, len2(sub2(back.pos, spike.pos)))?;
-        Some(PostSpike { yaw, pitch, return_ratio, delay: spike.start, distance: shot.distance })
-    }
-
-    /// Silent snap seen in the coarse eye angles alone (for hits without a usable dot): the eye angles
-    /// rest, jump on the shot tick and are back on the exact same quantized value by the next sample.
-    /// Returns the jump in degrees.
-    fn eye_spike(&self, shot_tick: u32, shooter: &VecDeque<Snap>) -> Option<f32> {
-        let min_angle: f32 = get_parameter_value(&self.params, "eye_silent_min_degrees");
-        let max_angle: f32 = get_parameter_value(&self.params, "max_snap_degrees");
-        let at = snap_at(shooter, shot_tick)?;
-        let before: Vec<&Snap> =
-            shooter.iter().filter(|s| s.tick < shot_tick && s.tick + EYE_REST_TICKS as u32 >= shot_tick).collect();
-        let last = *before.last()?;
-        let after = shooter.iter().find(|s| s.tick > shot_tick)?;
-        if last.tick + EYE_MAX_GAP < shot_tick || after.tick > shot_tick + EYE_MAX_GAP {
-            return None;
-        }
-        let same = |a: &Snap, b: &Snap, yaw_tol: f32, pitch_tol: f32| {
-            wrap180(a.yaw - b.yaw).abs() <= yaw_tol && (a.pitch - b.pitch).abs() <= pitch_tol
-        };
-        // Exact return, and at most one quantization step of movement before the shot.
-        if !same(after, last, EYE_SAME, EYE_SAME) || before.len() < 2 || !before.iter().all(|s| same(s, last, EYE_YAW_STEP, EYE_PITCH_STEP)) {
-            return None;
-        }
-        let angle = (wrap180(at.yaw - last.yaw) * last.pitch.to_radians().cos()).hypot(at.pitch - last.pitch);
-        (angle >= min_angle && angle <= max_angle).then_some(angle)
     }
 
     /// The aim around a shot relative to the fired aim: the hit point when known, the dot on a miss. All
@@ -827,48 +1050,6 @@ impl SniperAim {
         })
     }
 
-    /// An out-and-back along the direction the aim was already moving, no larger than a few of its
-    /// updates: the fired aim ran ahead of the dot track (update timing), not an aimbot. An aimbot's
-    /// out-and-back points at the head, whatever the mouse was doing.
-    fn along_motion(&self, flick: &Flick) -> bool {
-        flick.pre_cos >= get_parameter_value::<f32>(&self.params, "flick_along_motion_cos")
-            && flick.impulse < get_parameter_value::<f32>(&self.params, "flick_along_motion_ratio") * flick.prior
-    }
-
-    /// Kind of aimbot flick of a hit, `None` when the aim could be a human's.
-    fn flick_kind(&self, flick: &Flick, headshot: bool) -> Option<&'static str> {
-        let max_angle: f32 = get_parameter_value(&self.params, "max_snap_degrees");
-        let min_dot_distance: f32 = get_parameter_value(&self.params, "min_dot_distance");
-        if flick.jump_degrees > max_angle || flick.distance < min_dot_distance {
-            return None;
-        }
-        let min_impulse: f32 = get_parameter_value(&self.params, "silent_flick_min_impulse");
-        let max_turn: f32 = get_parameter_value(&self.params, "silent_flick_max_turn");
-        if flick.impulse >= min_impulse && flick.turn <= max_turn {
-            return (!self.along_motion(flick)).then_some("silent_flick");
-        }
-        // A held jump that carries on the preceding motion and follows through after the shot is a flick.
-        let max_cos: f32 = get_parameter_value(&self.params, "plain_flick_max_direction_cos");
-        if flick.pre_cos >= max_cos && flick.post_cos >= max_cos {
-            return None;
-        }
-        if flick.prior_updates == 0 {
-            return None;
-        }
-        let jump_over = |min_jump: &str, min_ratio: &str| {
-            flick.jump >= get_parameter_value::<f32>(&self.params, min_jump)
-                && flick.jump >= get_parameter_value::<f32>(&self.params, min_ratio) * flick.prior
-        };
-        if headshot && (jump_over("plain_flick_min_jump", "plain_flick_min_ratio") || jump_over("plain_flick_large_jump", "plain_flick_large_ratio")) {
-            return Some("plain_flick");
-        }
-        let min_rest: i32 = get_parameter_value(&self.params, "body_flick_min_rest_ticks");
-        if !headshot && flick.rest_ticks >= min_rest && jump_over("body_flick_min_jump", "body_flick_min_ratio") {
-            return Some("plain_flick");
-        }
-        None
-    }
-
     /// Closest enemy head to the fired ray over the past rewinds: (HU, rewind ticks, entity).
     fn nearest_head(&self, shot: &Shot, shooter: &Player, state: &CheatAnalyserState, fired: [f32; 3]) -> Option<(f32, i32, u32)> {
         let origin = shot.origin?;
@@ -877,9 +1058,9 @@ impl SniperAim {
         let mut best = None;
         for enemy in state.players.iter().filter(|p| p.team != shooter.team && p.entity != shooter.entity) {
             let ent = u32::from(enemy.entity);
-            let Some(records) = self.heads.get(&ent) else { continue };
+            let Some(records) = self.heads.get(ent as usize).map(HeadHistory::records) else { continue };
             for k in 0..=MISS_MAX_REWIND {
-                let Some(head) = head_at(records, now - k as f32) else { continue };
+                let Some(head) = head_at(&records, now - k as f32) else { continue };
                 let e = ray_error(origin, dir, head);
                 if best.is_none_or(|(b, _, _)| e < b) {
                     best = Some((e, k, ent));
@@ -894,23 +1075,23 @@ impl SniperAim {
     }
 
     /// A rifle bullet that hurt nobody. Only a silent flick onto an enemy's past head is judged.
-    fn evaluate_miss(&self, shot: Shot, shooter: &Player, sid: u64, state: &CheatAnalyserState) -> Option<Detection> {
-        if !get_parameter_value::<bool>(&self.params, "check_flick") {
+    fn evaluate_miss(&self, cfg: &Config, shot: Shot, shooter: &Player, sid: u64, state: &CheatAnalyserState) -> Option<Detection> {
+        if !cfg.check_flick {
             return None;
         }
-        let shooter_hist = self.history.get(&shot.ent)?;
-        let dots = self.dot_history.get(&shot.ent)?;
+        let shooter_hist = self.history.get(shot.ent)?;
+        let dots = self.dot_history.get(shot.ent)?;
         let flick = Self::flick(&shot, shooter_hist, dots, None)?;
-        let min_impulse: f32 = get_parameter_value(&self.params, "miss_flick_min_impulse");
-        let max_turn: f32 = get_parameter_value(&self.params, "silent_flick_max_turn");
-        let max_angle: f32 = get_parameter_value(&self.params, "max_snap_degrees");
-        let min_dot_distance: f32 = get_parameter_value(&self.params, "min_dot_distance");
-        if flick.impulse < min_impulse || flick.turn > max_turn || flick.jump_degrees > max_angle || flick.distance < min_dot_distance || self.along_motion(&flick) {
+        let min_impulse = cfg.miss_flick_min_impulse;
+        let max_turn = cfg.silent_flick_max_turn;
+        let max_angle = cfg.max_snap_degrees;
+        let min_dot_distance = cfg.min_dot_distance;
+        if flick.impulse < min_impulse || flick.turn > max_turn || flick.jump_degrees > max_angle || flick.distance < min_dot_distance || cfg.along_motion(&flick) {
             return None;
         }
         let fired = dots.iter().find(|(t, _)| *t == shot.tick).map(|(_, d)| *d)?;
         let (error, rewind, ent) = self.nearest_head(&shot, shooter, state, fired)?;
-        if error > get_parameter_value::<f32>(&self.params, "miss_flick_max_head_error") {
+        if error > cfg.miss_flick_max_head_error {
             return None;
         }
         let target = state.players.iter().find(|p| u32::from(p.entity) == ent).and_then(|p| player_sid(p, state));
@@ -937,11 +1118,11 @@ impl SniperAim {
         })
     }
 
-    fn evaluate_shot(&mut self, shot: Shot, state: &CheatAnalyserState) -> Option<Detection> {
+    fn evaluate_shot(&mut self, cfg: &Config, shot: Shot, state: &CheatAnalyserState) -> Option<Detection> {
         if !is_rifle(shot.weapon_id) {
             return None;
         }
-        let (detection, weak) = self.judge_shot(shot, state);
+        let (detection, weak) = self.judge_shot(cfg, shot, state);
         self.weak_flicks.extend(weak);
         if detection.as_ref().is_some_and(|d| d.data["type"] == "plain_flick") {
             self.plain_flicks.extend(detection);
@@ -958,31 +1139,31 @@ impl SniperAim {
         self.bloods.iter().find(|(t, e, _)| *e == victim_ent && *t >= shot.tick && *t <= shot.tick + 1).map(|(_, _, p)| *p)
     }
 
-    fn judge_shot(&self, shot: Shot, state: &CheatAnalyserState) -> (Option<Detection>, Option<Detection>) {
+    fn judge_shot(&self, cfg: &Config, shot: Shot, state: &CheatAnalyserState) -> (Option<Detection>, Option<Detection>) {
         let Some(info) = self.shot_info(&shot, state) else { return (None, None) };
         let ShotInfo { shooter, sid, hurt } = info;
         let Some(hurt) = hurt else {
-            return (self.evaluate_miss(shot, shooter, sid, state), None);
+            return (self.evaluate_miss(cfg, shot, shooter, sid, state), None);
         };
         let victim = state.players.iter().find(|p| p.info.as_ref().is_some_and(|i| u16::from(i.user_id) == hurt.victim_uid));
         let victim_ent = victim.map(|p| u32::from(p.entity));
         let hit_point = victim_ent.and_then(|ent| self.hit_point(&shot, ent));
-        let detection = self.evaluate_hit(shot, shooter, sid, &hurt, victim, hit_point, state);
-        let weak = if detection.is_none() { self.weak_flick(&shot, shooter, sid, victim, hit_point, state) } else { None };
+        let detection = self.evaluate_hit(cfg, shot, shooter, sid, &hurt, victim, hit_point, state);
+        let weak = if detection.is_none() { self.weak_flick(cfg, &shot, shooter, sid, victim, hit_point, state) } else { None };
         (detection, weak)
     }
 
     /// An out-and-back too small to flag anyone on its own.
-    fn weak_flick(&self, shot: &Shot, shooter: &Player, sid: u64, victim: Option<&Player>, hit_point: Option<[f32; 3]>, state: &CheatAnalyserState) -> Option<Detection> {
-        if !get_parameter_value::<bool>(&self.params, "check_flick") {
+    fn weak_flick(&self, cfg: &Config, shot: &Shot, shooter: &Player, sid: u64, victim: Option<&Player>, hit_point: Option<[f32; 3]>, state: &CheatAnalyserState) -> Option<Detection> {
+        if !cfg.check_flick {
             return None;
         }
-        let f = Self::flick(shot, self.history.get(&shot.ent)?, self.dot_history.get(&shot.ent)?, hit_point)?;
-        let max_angle: f32 = get_parameter_value(&self.params, "max_snap_degrees");
-        let min_dot_distance: f32 = get_parameter_value(&self.params, "min_dot_distance");
-        let min_impulse: f32 = get_parameter_value(&self.params, "silent_flick_weak_impulse");
-        let max_turn: f32 = get_parameter_value(&self.params, "silent_flick_max_turn");
-        if f.jump_degrees > max_angle || f.distance < min_dot_distance || f.impulse < min_impulse || f.turn > max_turn || self.along_motion(&f) {
+        let f = Self::flick(shot, self.history.get(shot.ent)?, self.dot_history.get(shot.ent)?, hit_point)?;
+        let max_angle = cfg.max_snap_degrees;
+        let min_dot_distance = cfg.min_dot_distance;
+        let min_impulse = cfg.silent_flick_weak_impulse;
+        let max_turn = cfg.silent_flick_max_turn;
+        if f.jump_degrees > max_angle || f.distance < min_dot_distance || f.impulse < min_impulse || f.turn > max_turn || cfg.along_motion(&f) {
             return None;
         }
         let round2 = |v: f32| (v * 100.0).round() / 100.0;
@@ -1006,7 +1187,7 @@ impl SniperAim {
     }
 
     fn shot_info<'s>(&self, shot: &Shot, state: &'s CheatAnalyserState) -> Option<ShotInfo<'s>> {
-        snap_at(self.history.get(&shot.ent)?, shot.tick)?;
+        snap_at(self.history.get(shot.ent)?, shot.tick)?;
         let shooter = state.players.iter().find(|p| u32::from(p.entity) == shot.ent)?;
         let sid = player_sid(shooter, state)?;
         let shooter_uid = u16::from(shooter.info.as_ref()?.user_id);
@@ -1018,19 +1199,19 @@ impl SniperAim {
         Some(ShotInfo { shooter, sid, hurt })
     }
 
-    fn evaluate_hit(&self, shot: Shot, shooter: &Player, sid: u64, hurt: &Hurt, victim: Option<&Player>, hit_point: Option<[f32; 3]>, state: &CheatAnalyserState) -> Option<Detection> {
-        let shooter_hist = self.history.get(&shot.ent)?;
+    fn evaluate_hit(&self, cfg: &Config, shot: Shot, shooter: &Player, sid: u64, hurt: &Hurt, victim: Option<&Player>, hit_point: Option<[f32; 3]>, state: &CheatAnalyserState) -> Option<Detection> {
+        let shooter_hist = self.history.get(shot.ent)?;
         // Unscoped shots have no dot; only the eye angles can be checked.
         let no_dots = VecDeque::new();
-        let dots = self.dot_history.get(&shot.ent).unwrap_or(&no_dots);
+        let dots = self.dot_history.get(shot.ent).unwrap_or(&no_dots);
         let weapon = state.get_player_weapon(shooter);
         let headshot = HEADSHOT_CUSTOMS.contains(&hurt.custom) || (weapon == SYDNEY_SLEEPER && hurt.plain_mini_crit);
 
-        let event = self.classify(shot.tick, shooter_hist, dots, headshot);
+        let event = cfg.classify(shot.tick, shooter_hist, dots, headshot);
         let target = victim.and_then(|p| player_sid(p, state));
         let round2 = |v: f32| (v * 100.0).round() / 100.0;
-        let post = if event.is_none() && get_parameter_value::<bool>(&self.params, "check_post_spike") {
-            self.post_spike(shot.tick, shooter_hist, dots)
+        let post = if event.is_none() && cfg.check_post_spike {
+            cfg.post_spike(shot.tick, shooter_hist, dots)
         } else {
             None
         };
@@ -1053,9 +1234,9 @@ impl SniperAim {
             });
         }
         let Some(event) = event else {
-            if get_parameter_value::<bool>(&self.params, "check_flick") {
+            if cfg.check_flick {
                 let flick = Self::flick(&shot, shooter_hist, dots, hit_point);
-                if let Some((kind, f)) = flick.as_ref().and_then(|f| self.flick_kind(f, headshot).map(|kind| (kind, f))) {
+                if let Some((kind, f)) = flick.as_ref().and_then(|f| cfg.flick_kind(f, headshot).map(|kind| (kind, f))) {
                     return Some(Detection {
                         tick: shot.tick,
                         algorithm: "fidoo/sniperaim".to_string(),
@@ -1079,10 +1260,10 @@ impl SniperAim {
                     });
                 }
             }
-            if !get_parameter_value::<bool>(&self.params, "check_eye_silent") {
+            if !cfg.check_eye_silent {
                 return None;
             }
-            let angle = self.eye_spike(shot.tick, shooter_hist)?;
+            let angle = cfg.eye_spike(shot.tick, shooter_hist)?;
             return Some(Detection {
                 tick: shot.tick,
                 algorithm: "fidoo/sniperaim".to_string(),
@@ -1140,6 +1321,7 @@ impl<'a> CheatAlgorithm<'a> for SniperAim {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.config = None;
         Some(&mut self.params)
     }
 
@@ -1148,9 +1330,10 @@ impl<'a> CheatAlgorithm<'a> for SniperAim {
     }
 
     fn init(&mut self) -> Result<(), Error> {
-        self.history.clear();
+        self.history.0.clear();
         self.dots.clear();
-        self.dot_history.clear();
+        self.tracked.fill(false);
+        self.dot_history.0.clear();
         self.pending.clear();
         self.hurts.clear();
         self.heads.clear();
@@ -1162,243 +1345,143 @@ impl<'a> CheatAlgorithm<'a> for SniperAim {
         Ok(())
     }
 
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![
+            PropInterest { class: is_dot, props: DOT_PROPS },
+            PropInterest { class: is_bullets, props: BULLETS_PROPS },
+            PropInterest { class: is_blood, props: BLOOD_PROPS },
+        ])
+    }
+
+    fn on_entities(&mut self, frame: &Frame, _: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        let ticknum = u32::from(tick);
+        self.dot_class.sync(frame.tables, is_dot);
+        self.dot_codes.sync(frame.tables, DOT_PROPS);
+        for e in frame.entities {
+            let dot_class = self.dot_class.get(e.class);
+            if !dot_class && self.dots.is_empty() {
+                continue;
+            }
+            let id = e.index as usize;
+            let Some(tracked) = self.tracked.get_mut(id) else { continue };
+            let entering = e.update == UpdateType::Enter;
+            if matches!(e.update, UpdateType::Delete | UpdateType::Leave) || (entering && !dot_class) {
+                // Gone, or the index was reused by another entity
+                if std::mem::take(tracked) {
+                    self.dots.retain(|(dot, _)| *dot != id as u32);
+                }
+                continue;
+            }
+            if !*tracked {
+                if !entering {
+                    continue;
+                }
+                *tracked = true;
+                self.dots.push((id as u32, Dot::default()));
+            }
+            let Some((_, dot)) = self.dots.iter_mut().find(|(dot, _)| *dot == id as u32) else { continue };
+            let mut apply = |prop: &crate::fast::Prop| match self.dot_codes.get(prop) {
+                1 => {
+                    if let Some(v) = prop.value.vector() {
+                        dot.pos = [v.x, v.y, v.z];
+                        dot.moved = ticknum;
+                    }
+                }
+                2 => {
+                    if let Some(v) = prop.value.int() {
+                        dot.owner = (v as u32) & 0x7FF;
+                    }
+                }
+                _ => {}
+            };
+            if entering {
+                frame.props(e).iter().for_each(&mut apply);
+                dot.entered = ticknum;
+            } else {
+                frame.own_props(e).iter().for_each(&mut apply);
+            }
+        }
+        Ok(vec![])
+    }
+
+    fn on_temp_entities(&mut self, frame: &TempFrame, _: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        let ticknum = u32::from(tick);
+        self.bullets_class.sync(frame.tables, is_bullets);
+        self.blood_class.sync(frame.tables, is_blood);
+        for event in frame.events {
+            let int = |id: SendPropIdentifier| frame.find(event, id).and_then(|value| value.int());
+            if self.blood_class.get(event.class) {
+                let coord = |id: SendPropIdentifier| frame.find(event, id).and_then(|value| value.float());
+                if let (Some(x), Some(y), Some(z), Some(ent)) = (coord(BLOOD_X), coord(BLOOD_Y), coord(BLOOD_Z), int(BLOOD_ENT)) {
+                    self.bloods.push_back((ticknum, ent as u32, [x, y, z]));
+                }
+            } else if self.bullets_class.get(event.class) {
+                if let (Some(player), Some(weapon_id)) = (int(BULLETS_PLAYER), int(BULLETS_WEAPON)) {
+                    if is_rifle(weapon_id) {
+                        let origin = frame.find(event, BULLETS_ORIGIN).and_then(|value| value.vector()).map(|v| [v.x, v.y, v.z]);
+                        // m_iPlayer is the entity index - 1
+                        self.pending.push(Shot { tick: ticknum, ent: (player as u32).wrapping_add(1), weapon_id, origin });
+                    }
+                }
+            }
+        }
+        Ok(vec![])
+    }
+
     fn on_message(
         &mut self,
         message: &Message,
         state: &CheatAnalyserState,
-        parser_state: &ParserState,
+        _: &ParserState,
         tick: DemoTick,
     ) -> Result<Vec<Detection>, Error> {
-        let ticknum: u32 = tick.into();
-        match message {
-            Message::TempEntities(msg) => {
-                for event in &msg.events {
-                    let class = &parser_state.server_classes[usize::from(event.class_id)].name;
-                    if class.as_str() == "CTETFBlood" {
-                        let coord = |id: SendPropIdentifier| {
-                            event.props.iter().find(|p| p.identifier == id).and_then(|p| f32::try_from(&p.value).ok())
-                        };
-                        let ent = event.props.iter().find(|p| p.identifier == BLOOD_ENT).and_then(|p| i64::try_from(&p.value).ok());
-                        if let (Some(x), Some(y), Some(z), Some(ent)) = (coord(BLOOD_X), coord(BLOOD_Y), coord(BLOOD_Z), ent) {
-                            self.bloods.push_back((ticknum, ent as u32, [x, y, z]));
-                        }
-                        continue;
-                    }
-                    if class.as_str() != "CTEFireBullets" {
-                        continue;
-                    }
-                    let prop = |id: SendPropIdentifier| {
-                        event.props.iter().find(|p| p.identifier == id).and_then(|p| i64::try_from(&p.value).ok())
-                    };
-                    if let (Some(player), Some(weapon_id)) = (prop(BULLETS_PLAYER), prop(BULLETS_WEAPON)) {
-                        if is_rifle(weapon_id) {
-                            let origin = event
-                                .props
-                                .iter()
-                                .find(|p| p.identifier == BULLETS_ORIGIN)
-                                .and_then(|p| Vector::try_from(&p.value).ok())
-                                .map(|v| [v.x, v.y, v.z]);
-                            // m_iPlayer is the entity index - 1
-                            self.pending.push(Shot { tick: ticknum, ent: player as u32 + 1, weapon_id, origin });
-                        }
-                    }
-                }
+        crate::fast::expect_frames(message);
+        if let Message::GameEvent(ev) = message {
+            if let GameEvent::PlayerHurt(h) = &ev.event {
+                let by_uid = |uid: u16| state.players.iter().find(|p| p.info.as_ref().is_some_and(|i| u16::from(i.user_id) == uid));
+                let other_mini_crit = || {
+                    by_uid(h.user_id).is_some_and(|p| VICTIM_MINI_CRIT_CONDS.iter().any(|&c| has_cond(p, c)))
+                        || by_uid(h.attacker).is_some_and(|p| ATTACKER_MINI_CRIT_CONDS.iter().any(|&c| has_cond(p, c)))
+                };
+                self.hurts.push_back(Hurt {
+                    tick: u32::from(tick),
+                    attacker_uid: h.attacker,
+                    victim_uid: h.user_id,
+                    custom: h.custom,
+                    plain_mini_crit: h.mini_crit && !other_mini_crit(),
+                });
             }
-            Message::PacketEntities(msg) => {
-                for e in &msg.entities {
-                    let id = u32::from(e.entity_index);
-                    if matches!(e.update_type, UpdateType::Delete | UpdateType::Leave) {
-                        self.dots.remove(&id);
-                        continue;
-                    }
-                    let entering = e.update_type == UpdateType::Enter;
-                    let is_dot = if entering {
-                        parser_state
-                            .server_classes
-                            .get(usize::from(e.server_class))
-                            .is_some_and(|c| c.name.as_str() == "CSniperDot")
-                    } else {
-                        self.dots.contains_key(&id)
-                    };
-                    if !is_dot {
-                        // The index was reused by another entity.
-                        if entering {
-                            self.dots.remove(&id);
-                        }
-                        continue;
-                    }
-                    let dot = self.dots.entry(id).or_default();
-                    if entering {
-                        dot.entered = ticknum;
-                    }
-                    let mut apply = |identifier: SendPropIdentifier, value: &tf_demo_parser::demo::sendprop::SendPropValue| {
-                        match identifier {
-                            DOT_ORIGIN => {
-                                if let Ok(v) = Vector::try_from(value) {
-                                    dot.pos = [v.x, v.y, v.z];
-                                    dot.moved = ticknum;
-                                }
-                            }
-                            DOT_OWNER => {
-                                if let Ok(v) = i64::try_from(value) {
-                                    dot.owner = (v as u32) & 0x7FF;
-                                }
-                            }
-                            _ => {}
-                        }
-                    };
-                    if entering {
-                        for prop in e.props(parser_state) {
-                            apply(prop.identifier, &prop.value);
-                        }
-                    } else {
-                        for prop in &e.props {
-                            apply(prop.identifier, &prop.value);
-                        }
-                    }
-                }
-            }
-            Message::GameEvent(ev) => {
-                if let GameEvent::PlayerHurt(h) = &ev.event {
-                    let by_uid = |uid: u16| state.players.iter().find(|p| p.info.as_ref().is_some_and(|i| u16::from(i.user_id) == uid));
-                    let other_mini_crit = by_uid(h.user_id).is_some_and(|p| VICTIM_MINI_CRIT_CONDS.iter().any(|&c| has_cond(p, c)))
-                        || by_uid(h.attacker).is_some_and(|p| ATTACKER_MINI_CRIT_CONDS.iter().any(|&c| has_cond(p, c)));
-                    self.hurts.push_back(Hurt {
-                        tick: ticknum,
-                        attacker_uid: h.attacker,
-                        victim_uid: h.user_id,
-                        custom: h.custom,
-                        plain_mini_crit: h.mini_crit && !other_mini_crit,
-                    });
-                }
-            }
-            _ => {}
         }
         Ok(vec![])
     }
 
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
-        if !get_parameter_value::<bool>(&self.params, "enabled") {
+        if !self.config.get_or_insert_with(|| Config::new(&self.params)).enabled {
             return Ok(vec![]);
         }
         let ticknum = u32::from(state.tick);
-        let mut newest_sim = None;
-        for p in &state.players {
-            if p.state != PlayerState::Alive || !p.in_pvs {
-                continue;
-            }
-            let sim = state.sim_tick(p);
-            newest_sim = newest_sim.max(Some(sim));
-            let records = self.heads.entry(u32::from(p.entity)).or_default();
-            if records.back().is_some_and(|r| r.sim > sim || r.tick > ticknum) {
-                records.clear();
-            }
-            if records.back().is_none_or(|r| r.sim < sim) {
-                records.push_back(HeadRecord {
-                    sim,
-                    tick: ticknum,
-                    pos: [p.position.x, p.position.y, p.position.z],
-                    yaw: p.view_angle,
-                    pitch: p.pitch_angle,
-                    ducking: p.is_ducking(),
-                    class: p.class,
-                });
-                if records.len() > HEAD_RECORDS {
-                    records.pop_front();
-                }
-            }
-        }
-        if let Some(sim) = newest_sim {
-            if self.server_ticks.back().is_some_and(|(t, _)| *t > ticknum) {
-                self.server_ticks.clear();
-            }
-            if self.server_ticks.back().is_none_or(|(t, _)| *t < ticknum) {
-                self.server_ticks.push_back((ticknum, sim));
-            }
-            while self.server_ticks.len() > HISTORY_TICKS {
-                self.server_ticks.pop_front();
-            }
-        }
-        while self.bloods.front().is_some_and(|b| b.0 + 2 * EVAL_DELAY < ticknum) {
-            self.bloods.pop_front();
-        }
-        for p in &state.players {
-            if p.class != Class::Sniper || p.state != PlayerState::Alive {
-                continue;
-            }
-            let hist = self.history.entry(u32::from(p.entity)).or_default();
-            if hist.back().is_some_and(|s| s.tick > ticknum) {
-                hist.clear(); // signon packets carry unrelated ticks
-            }
-            if hist.back().is_some_and(|s| s.tick == ticknum) {
-                continue;
-            }
-            hist.push_back(Snap {
-                tick: ticknum,
-                pos: [p.position.x, p.position.y, p.position.z],
-                yaw: p.view_angle,
-                pitch: p.pitch_angle,
-                ducking: p.is_ducking(),
-            });
-            while hist.len() > HISTORY_TICKS {
-                hist.pop_front();
-            }
-        }
-        for dot in self.dots.values_mut() {
-            let Some(owner) = state.players.iter().find(|p| u32::from(p.entity) == dot.owner) else { continue };
-            let view = (owner.view_angle, owner.pitch_angle, [owner.position.x, owner.position.y, owner.position.z]);
-            match dot.owner_view {
-                Some((yaw, pitch, pos)) if dot.moved != ticknum => {
-                    if wrap180(view.0 - yaw).abs() > FROZEN_DOT_YAW
-                        || (view.1 - pitch).abs() > FROZEN_DOT_PITCH
-                        || dist(view.2, pos) > FROZEN_DOT_MOVE
-                    {
-                        dot.frozen = true;
-                    }
-                }
-                _ => {
-                    dot.owner_view = Some(view);
-                    dot.frozen = false;
-                }
-            }
-        }
-        // Each owner's most recently moved / created dot first; the others are skipped below.
-        let mut dots: Vec<(u32, &Dot)> = self.dots.iter().filter(|(_, d)| !d.frozen).map(|(&id, dot)| (id, dot)).collect();
-        dots.sort_unstable_by_key(|&(id, d)| (d.owner, std::cmp::Reverse(d.moved.max(d.entered)), id));
-        for (_, &Dot { owner, pos, .. }) in dots {
-            let hist = self.dot_history.entry(owner).or_default();
-            if hist.back().is_some_and(|(t, _)| *t > ticknum) {
-                hist.clear();
-            }
-            if hist.back().is_some_and(|(t, _)| *t == ticknum) {
-                continue;
-            }
-            hist.push_back((ticknum, pos));
-            while hist.len() > HISTORY_TICKS {
-                hist.pop_front();
-            }
-        }
-        while self.hurts.front().is_some_and(|h| h.tick + 2 * EVAL_DELAY < ticknum) {
-            self.hurts.pop_front();
-        }
-        if self.pending.is_empty() {
+        self.record_tick(state, ticknum);
+        if !self.pending.iter().any(|s| s.tick + EVAL_DELAY <= ticknum) {
             return Ok(vec![]);
         }
-        let (ready, rest): (Vec<Shot>, Vec<Shot>) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|s| s.tick + EVAL_DELAY <= ticknum);
+        let (ready, rest): (Vec<Shot>, Vec<Shot>) =
+            std::mem::take(&mut self.pending).into_iter().partition(|s| s.tick + EVAL_DELAY <= ticknum);
         self.pending = rest;
-        Ok(ready.into_iter().filter_map(|shot| self.evaluate_shot(shot, state)).collect())
+        let cfg = self.config.take().unwrap_or_else(|| Config::new(&self.params));
+        let detections = ready.into_iter().filter_map(|shot| self.evaluate_shot(&cfg, shot, state)).collect();
+        self.config = Some(cfg);
+        Ok(detections)
     }
 
     /// Everything that needs all of a player's shots: the kinds that only count for an already flagged player.
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
-        if !get_parameter_value::<bool>(&self.params, "enabled") {
+        let cfg = Config::new(&self.params);
+        if !cfg.enabled {
             return Ok(vec![]);
         }
-        let gated_min = get_parameter_value::<i32>(&self.params, "gated_min_detections").max(1) as usize;
-        let flag_min = get_parameter_value::<i32>(&self.params, "flag_min_detections").max(1) as usize;
-        let flag_window = get_parameter_value::<i32>(&self.params, "flag_window_ticks").max(0) as u32;
+        let gated_min = cfg.gated_min_detections.max(1) as usize;
+        let flag_min = cfg.flag_min_detections.max(1) as usize;
+        let flag_window = cfg.flag_window_ticks.max(0) as u32;
         // Plain flicks count from `gated_min` per player, and never pair with another
         // kind. Weak flicks only tell a reviewer more about a player flagged by something else.
         let mut flagged: HashSet<u64> = HashSet::new();
@@ -1427,6 +1510,111 @@ impl<'a> CheatAlgorithm<'a> for SniperAim {
             }
         }
         Ok(detections)
+    }
+}
+
+impl SniperAim {
+    fn record_tick(&mut self, state: &CheatAnalyserState, ticknum: u32) {
+        let mut newest_sim = None;
+        for (p, fast) in state.fast_players() {
+            if p.state != PlayerState::Alive {
+                continue;
+            }
+            let entity = u32::from(p.entity);
+            let pos = [p.position.x, p.position.y, p.position.z];
+            if p.in_pvs {
+                let sim = state.fast_sim_tick(p, fast);
+                newest_sim = newest_sim.max(Some(sim));
+                if self.heads.len() <= entity as usize {
+                    self.heads.resize_with(entity as usize + 1, HeadHistory::default);
+                }
+                self.heads[entity as usize].add(sim, ticknum, || HeadRecord {
+                    sim,
+                    pos,
+                    yaw: p.view_angle,
+                    pitch: p.pitch_angle,
+                    ducking: p.is_ducking(),
+                    class: p.class,
+                });
+            }
+            if p.class == Class::Sniper {
+                let hist = self.history.entry(entity);
+                if hist.back().is_some_and(|s| s.tick > ticknum) {
+                    hist.clear(); // signon packets carry unrelated ticks
+                }
+                if hist.back().is_some_and(|s| s.tick == ticknum) {
+                    continue;
+                }
+                if hist.len() >= HISTORY_TICKS {
+                    hist.pop_front();
+                }
+                hist.push_back(Snap { tick: ticknum, pos, yaw: p.view_angle, pitch: p.pitch_angle, ducking: p.is_ducking() });
+            }
+        }
+        if let Some(sim) = newest_sim {
+            if self.server_ticks.back().is_some_and(|(t, _)| *t > ticknum) {
+                self.server_ticks.clear();
+            }
+            if self.server_ticks.back().is_none_or(|(t, _)| *t < ticknum) {
+                self.server_ticks.push_back((ticknum, sim));
+            }
+            while self.server_ticks.len() > HISTORY_TICKS {
+                self.server_ticks.pop_front();
+            }
+        }
+        while self.bloods.front().is_some_and(|b| b.0 + 2 * EVAL_DELAY < ticknum) {
+            self.bloods.pop_front();
+        }
+        if !self.dots.is_empty() {
+            self.update_dots(state, ticknum);
+        }
+        while self.hurts.front().is_some_and(|h| h.tick + 2 * EVAL_DELAY < ticknum) {
+            self.hurts.pop_front();
+        }
+    }
+
+    fn update_dots(&mut self, state: &CheatAnalyserState, ticknum: u32) {
+        for (_, dot) in &mut self.dots {
+            let Some(owner) = state.fast.player_index(EntityId::from(dot.owner)).and_then(|index| state.players.get(index)) else {
+                continue;
+            };
+            let view = (owner.view_angle, owner.pitch_angle, [owner.position.x, owner.position.y, owner.position.z]);
+            match dot.owner_view {
+                Some((yaw, pitch, pos)) if dot.moved != ticknum => {
+                    if wrap180(view.0 - yaw).abs() > FROZEN_DOT_YAW
+                        || (view.1 - pitch).abs() > FROZEN_DOT_PITCH
+                        || dist(view.2, pos) > FROZEN_DOT_MOVE
+                    {
+                        dot.frozen = true;
+                    }
+                }
+                _ => {
+                    dot.owner_view = Some(view);
+                    dot.frozen = false;
+                }
+            }
+        }
+        // Each owner's most recently moved / created dot; the others are skipped.
+        let rank = |id: u32, dot: &Dot| (std::cmp::Reverse(dot.moved.max(dot.entered)), id);
+        for (id, dot) in self.dots.iter().filter(|(_, dot)| !dot.frozen) {
+            let better = |(other_id, other): &(u32, Dot)| {
+                other.owner == dot.owner && !other.frozen && rank(*other_id, other) < rank(*id, dot)
+            };
+            if self.dots.iter().any(better) {
+                continue;
+            }
+            let hist = self.dot_history.entry(dot.owner);
+            if hist.back().is_some_and(|(t, _)| *t > ticknum) {
+                hist.clear();
+            }
+            if hist.back().is_some_and(|(t, _)| *t == ticknum) {
+                continue;
+            }
+            if hist.len() >= HISTORY_TICKS {
+                hist.pop_front();
+            }
+            hist.push_back((ticknum, dot.pos));
+        }
     }
 }
 
@@ -1472,10 +1660,8 @@ mod tests {
         (shooter, dots)
     }
 
-    fn enabled() -> SniperAim {
-        let mut algo = SniperAim::new();
-        algo.params.insert("enabled".to_string(), Parameter::Bool(true));
-        algo
+    fn enabled() -> Config {
+        Config::new(&SniperAim::new().params)
     }
 
     #[test]
@@ -1597,7 +1783,7 @@ mod tests {
         assert_eq!(event.kind, SnapKind::Outlier);
         assert!((event.path_deviation - 0.6).abs() < 0.01);
         let mut algo = enabled();
-        algo.params.insert("check_silent_outlier".to_string(), Parameter::Bool(false));
+        algo.check_silent_outlier = false;
         assert!(algo.classify(1000, &shooter, &dots, false).is_none());
     }
 
@@ -1639,7 +1825,7 @@ mod tests {
     }
 
     fn record(sim: i64, pos: [f32; 3], yaw: f32) -> HeadRecord {
-        HeadRecord { sim, tick: sim as u32, pos, yaw, pitch: 0.0, ducking: false, class: Class::Soldier }
+        HeadRecord { sim, pos, yaw, pitch: 0.0, ducking: false, class: Class::Soldier }
     }
 
     #[test]
@@ -1715,7 +1901,7 @@ mod tests {
 
     #[test]
     fn plain_flicks_count_from_three_and_do_not_pair_with_other_kinds() {
-        let mut algo = enabled();
+        let mut algo = SniperAim::new();
         algo.plain_flicks = vec![gated("plain_flick", 1, 100), gated("plain_flick", 1, 200), gated("plain_flick", 2, 100), gated("plain_flick", 2, 200), gated("plain_flick", 2, 300), gated("plain_flick", 3, 100)];
         // Player 3 has one strong detection and one plain flick: not enough. Player 4 is flagged and so
         // also gets a weak flick.

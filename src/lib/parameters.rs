@@ -222,6 +222,13 @@ pub fn strip_session_only_parameters(config: &mut HashMap<String, Parameters>) {
 // Maps algorithm names to their parameters.
 pub type Config = HashMap<String, Parameters>;
 
+/// Whether a learned algorithm runs for a feature dumper (`examples/dump_ml_*.rs`), which sets `min_score`
+/// above 1, a score no player can reach. Its public records (`hits`, `units`...) then have to be complete:
+/// every feature and score of every event and player, also those a normal run skips to save time.
+pub fn keeps_training_data(params: &Parameters) -> bool {
+    get_parameter_value::<f32>(params, "min_score") > 1.0
+}
+
 pub fn get_parameter_value<T>(params: &Parameters, param_name: &str) -> T
 where
     T: for<'a> TryFrom<&'a Parameter, Error = ParameterError>,

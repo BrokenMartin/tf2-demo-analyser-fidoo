@@ -1,6 +1,6 @@
 [package]
 name = "analysis-template"
-version = "1.10.1"
+version = "2.0.0"
 edition = "2021"
 default-run = "cli"
 
@@ -67,6 +67,8 @@ experimental = [
 parallel = [ "dep:rayon", "dem_compress/parallel" ]
 rcon = [ "gui" ]
 tf2bd = []
+# The old, slower demo parser and the algorithm versions written for it (src/algorithms_legacy); see docs/fast_parser.md
+legacy = []
 
 [[bin]]
 name = "gui"

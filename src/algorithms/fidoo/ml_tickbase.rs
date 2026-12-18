@@ -11,30 +11,36 @@
 //! embedded player LightGBM model (`unit`) stored in `assets/ml_tickbase_model.json`.
 //!
 //! `examples/dump_ml_tickbase_features.rs` dumps the features for model training and exploration.
+//!
+//! Nearly every update of a player is a tick or two of time and movement after the previous one. Those
+//! take the short way through `on_tick` (`Track::regular_update`); anything else, or an open warp or
+//! charge candidate, goes through `Track::irregular_update`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gameevent_gen::GameEvent;
 use tf_demo_parser::demo::message::gameevent::GameEventMessage;
 use tf_demo_parser::demo::message::packetentities::{EntityId, UpdateType};
 use tf_demo_parser::demo::message::Message;
-use tf_demo_parser::demo::sendprop::{SendProp, SendPropIdentifier};
-use tf_demo_parser::demo::vector::{Vector, VectorXY};
+use tf_demo_parser::demo::vector::Vector;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Class, Player, PlayerState};
+use crate::fast::entities::MAX_ENTITIES;
+use crate::fast::{
+    BoosterJson, ClassMap, Compare, Entity, Forest, Frame, PropCodes, PropInterest, PropPattern, PropValue, TempFrame,
+    NO_PID,
+};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
 use crate::util::helpers::{handle_to_entid, resolve_recorder_sid, FxHashMap};
 
 const ALGORITHM_NAME: &str = "fidoo/ml_tickbase";
-const TICK_INTERVAL: f32 = 0.015;
 const MAX_WARP_DIST_3D: f32 = 230.0;
 const MOVEMENT_COND_GRACE_TICKS: u32 = 18;
 const WARP_LOOKAHEAD_TICKS: u32 = 12;
@@ -44,103 +50,148 @@ const POST_COMBAT_WINDOW_TICKS: u32 = 200;
 const MINIGUN_FIRING_STATE: i64 = 2;
 const MINIGUN_EVENTS_PER_TICK: f32 = 1.2;
 const MINIGUN_WINDOW_TICKS: u32 = 20;
+/// Players aren't judged for this long after a spawn, resupply or teleport
+const SPAWN_GRACE_TICKS: u32 = 60;
+/// Shortest jump (2D, in one update) that counts as a possible warp
+const MIN_WARP_STEP: f32 = 14.0;
 
-const MINIGUN_STATE_PROP: SendPropIdentifier =
-    SendPropIdentifier::new("DT_WeaponMinigun", "m_iWeaponState");
+const PROPS: &[PropPattern] = &[
+    PropPattern::id("DT_TEFireBullets", "m_iPlayer"),
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_hPlayer"),
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_iEvent"),
+    PropPattern::id("DT_BaseEntity", "m_ubInterpolationFrame"),
+    PropPattern::id("DT_WeaponMinigun", "m_iWeaponState"),
+    PropPattern::id("DT_BaseGrenade", "m_hThrower"),
+    PropPattern::id("DT_BaseEntity", "m_hOwnerEntity"),
+    PropPattern::id("DT_TFProjectile_Pipebomb", "m_iType"),
+    PropPattern::id("DT_TFProjectile_Pipebomb", "m_bTouched"),
+    PropPattern::id("DT_TFBaseRocket", "m_vecOrigin"),
+    PropPattern::id("DT_TFWeaponBaseGrenadeProj", "m_vecOrigin"),
+    PropPattern::id("DT_BaseEntity", "m_vecOrigin"),
+    PropPattern::id("DT_TFBaseRocket", "m_iDeflected"),
+    PropPattern::id("DT_TFWeaponBaseGrenadeProj", "m_iDeflected"),
+];
+const BULLETS_PLAYER: u8 = 1;
+const ANIM_PLAYER: u8 = 2;
+const ANIM_EVENT: u8 = 3;
+const INTERP_FRAME: u8 = 4;
+const MINIGUN_STATE: u8 = 5;
+const THROWER: u8 = 6;
+const OWNER: u8 = 7;
+const PIPE_TYPE: u8 = 8;
+const PIPE_TOUCHED: u8 = 9;
+const ROCKET_ORIGIN: u8 = 10;
+const GRENADE_ORIGIN: u8 = 11;
+const BASE_ORIGIN: u8 = 12;
+const ROCKET_DEFLECTED: u8 = 13;
+const GRENADE_DEFLECTED: u8 = 14;
 
-// TF_COND bit masks (from tf_shareddefs.h)
-const COND_TELEPORTED: u32 = 1 << 6;
-const COND_TAUNTING: u32 = 1 << 7;
-const COND_SHIELD_CHARGE: u32 = 1 << 17;
-const COND_EX2_RUNE_HASTE: u32 = 1 << (91 - 64);
-const COND_EX2_RUNE_PRECISION: u32 = 1 << (95 - 64);
-const COND_EX3_RUNE_AGILITY: u32 = 1; // bit 96 (96 - 96)
-const COND_EX3_GRAPPLING_MASK: u32 = (1 << (97 - 96))
-    | (1 << (98 - 96))
-    | (1 << (99 - 96))
-    | (1 << (120 - 96))
-    | (1 << (121 - 96));
-const COND_EX3_RUNE_KNOCKOUT: u32 = 1 << (103 - 96);
-const COND_EX3_RUNE_KING: u32 = 1 << (109 - 96);
-const COND_EX3_KING_BUFFED: u32 = 1 << (113 - 96);
-const COND_EX3_ROCKETPACK: u32 = 1 << (127 - 96);
+const FIRE_PROPS: &[PropPattern] = &[PROPS[0], PROPS[1], PROPS[2]];
+const PLAYER_PROPS: &[PropPattern] = &[PROPS[3]];
+const MINIGUN_PROPS: &[PropPattern] = &[PROPS[4]];
+const PROJECTILE_PROPS: &[PropPattern] =
+    &[PROPS[5], PROPS[6], PROPS[7], PROPS[8], PROPS[9], PROPS[10], PROPS[11], PROPS[12], PROPS[13]];
+
+/// Server classes of the entities and temp entities the algorithm reads
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Other,
+    Player,
+    Minigun,
+    Pipebomb,
+    Projectile,
+    FireBullets,
+    AnimEvent,
+}
+
+impl Kind {
+    fn new(class_name: &str) -> Self {
+        match class_name {
+            "CTFPlayer" => Kind::Player,
+            "CTFMinigun" => Kind::Minigun,
+            "CTFGrenadePipebombProjectile" => Kind::Pipebomb,
+            "CTFProjectile_Rocket" | "CTFProjectile_Flare" | "CTFProjectile_Syringe" | "CTFProjectile_HealingBolt" => {
+                Kind::Projectile
+            }
+            "CTEFireBullets" => Kind::FireBullets,
+            "CTEPlayerAnimEvent" => Kind::AnimEvent,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// Bits of conditions (TF_COND, from tf_shareddefs.h) in `cond`, `cond_ex`, `cond_ex2` and `cond_ex3`
+const fn cond_bits(conds: &[u32]) -> [u32; 4] {
+    let mut bits = [0; 4];
+    let mut i = 0;
+    while i < conds.len() {
+        bits[(conds[i] / 32) as usize] |= 1 << (conds[i] % 32);
+        i += 1;
+    }
+    bits
+}
+
+/// Conditions in which players move faster or further than their class allows
+const MOVEMENT_CONDS: [u32; 4] = cond_bits(&[
+    6,  // teleported
+    7,  // taunting
+    17, // shield charge
+    53, 54, // Halloween bomb head, thriller
+    75, 77, // tiny (infinite jumps), ghost (flight)
+    80, 122, // parachute
+    81, // blast jumping
+    82, 83, 88, // kart
+    91, 95, 96, // runes: haste, precision, agility
+    97, 98, 99, 120, 121, // grappling hook
+    115, // knocked into the air
+    127, // rocket pack
+]);
+
+/// Conditions that change the fire rate: runes haste, knockout, king and the king's buff
+const FIRERATE_CONDS: [u32; 4] = cond_bits(&[91, 103, 109, 113]);
+
+#[inline(always)]
+fn has_cond(player: &Player, [cond, cond_ex, cond_ex2, cond_ex3]: [u32; 4]) -> bool {
+    (player.cond & cond) | (player.cond_ex & cond_ex) | (player.cond_ex2 & cond_ex2) | (player.cond_ex3 & cond_ex3) != 0
+}
 
 const EMBEDDED_MODEL_JSON: &str = include_str!("../../../assets/ml_tickbase_model.json");
 static MODEL: OnceLock<Option<Model>> = OnceLock::new();
 
-#[derive(Deserialize, Clone)]
-struct Tree {
-    feature: Vec<usize>,
-    threshold: Vec<f32>,
-    left: Vec<i32>,
-    right: Vec<i32>,
-    default_left: Vec<bool>,
-    missing: Vec<u8>,
-    leaf: Vec<f64>,
-}
-
-impl Tree {
-    fn predict(&self, x: &[f32]) -> f64 {
-        if self.feature.is_empty() {
-            return self.leaf.first().copied().unwrap_or(0.0);
-        }
-        let mut node: i32 = 0;
-        while node >= 0 {
-            let n = node as usize;
-            let mut v = x[self.feature[n]];
-            let m = self.missing[n];
-            let is_nan = v.is_nan();
-            let go_default = match m {
-                2 => is_nan,
-                1 => is_nan || v.abs() <= 1e-35,
-                _ => false,
-            };
-            if m != 2 && is_nan {
-                v = 0.0;
-            }
-            let left = if go_default {
-                self.default_left[n]
-            } else {
-                v <= self.threshold[n]
-            };
-            node = if left { self.left[n] } else { self.right[n] };
-        }
-        self.leaf[!node as usize]
-    }
-}
-
 #[derive(Deserialize)]
-struct Booster {
-    features: Vec<String>,
-    trees: Vec<Tree>,
+struct ModelJson {
+    unit: BoosterJson,
+    warp: BoosterJson,
+    charge: BoosterJson,
+    dt: BoosterJson,
 }
 
-impl Booster {
-    fn probability(&self, x: &[f32]) -> f32 {
-        let raw: f64 = self.trees.iter().map(|t| t.predict(x)).sum();
-        (1.0 / (1.0 + (-raw).exp())) as f32
-    }
-}
-
-#[derive(Deserialize)]
 struct Model {
-    unit: Booster,
-    warp: Booster,
-    charge: Booster,
-    dt: Booster,
+    unit: Forest,
+    warp: Forest,
+    charge: Forest,
+    dt: Forest,
+}
+
+impl Model {
+    /// `None` when the features aren't the ones of this version.
+    fn new(json: &str) -> Option<Self> {
+        let model: ModelJson = serde_json::from_str(json).ok()?;
+        let forest = |booster: &BoosterJson, names: Vec<String>| {
+            (booster.features == names).then(|| Forest::new(&booster.trees, names.len(), Compare::F32))?
+        };
+        Some(Model {
+            unit: forest(&model.unit, unit_feature_names())?,
+            warp: forest(&model.warp, warp_feature_names())?,
+            charge: forest(&model.charge, charge_feature_names())?,
+            dt: forest(&model.dt, dt_feature_names())?,
+        })
+    }
 }
 
 fn model() -> Option<&'static Model> {
-    MODEL
-        .get_or_init(|| {
-            let model: Model = serde_json::from_str(EMBEDDED_MODEL_JSON).ok()?;
-            let ok = model.unit.features == unit_feature_names()
-                && model.warp.features == warp_feature_names()
-                && model.charge.features == charge_feature_names()
-                && model.dt.features == dt_feature_names();
-            ok.then_some(model)
-        })
-        .as_ref()
+    MODEL.get_or_init(|| Model::new(EMBEDDED_MODEL_JSON)).as_ref()
 }
 
 pub const WARP_FEATURES: [&str; 30] = [
@@ -373,15 +424,173 @@ struct ShotRecord {
     clean_history: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// One update of a player: how far he moved and how his clock advanced
+#[derive(Clone, Copy, Debug, Default)]
 struct HistEntry {
     srv: u32,
     dx: f32,
     dy: f32,
     d2d: f32,
     dsrv: u32,
-    dsim: i64,
-    offset: i64,
+    dsim: i32,
+    offset: i32,
+}
+
+impl HistEntry {
+    #[inline(always)]
+    fn is_clock_drift(&self) -> bool {
+        self.dsim as i64 != self.dsrv as i64 || self.dsim <= 0 || !(0..7).contains(&self.offset)
+    }
+
+    #[inline(always)]
+    fn is_unit_tick(&self) -> bool {
+        self.dsrv == 1 && self.dsim == 1
+    }
+
+    /// The movement reverses from one tick to the next (`next` is the later update).
+    #[inline(always)]
+    fn bounces_into(&self, next: &HistEntry) -> bool {
+        next.srv.saturating_sub(self.srv) == 1
+            && self.is_unit_tick()
+            && next.is_unit_tick()
+            && is_impossible_tick_bounce(self, next)
+    }
+}
+
+#[inline(always)]
+fn is_impossible_tick_bounce(prev: &HistEntry, next: &HistEntry) -> bool {
+    if prev.d2d < 2.0 || next.d2d < 2.0 {
+        return false;
+    }
+    let dot = prev.dx * next.dx + prev.dy * next.dy;
+    dot < 0.0 && dot / (prev.d2d * next.d2d) < -0.70
+}
+
+/// Clock differences are compared with small numbers only.
+#[inline(always)]
+fn clamp_i32(value: i64) -> i32 {
+    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// A `HistEntry` in a quarter of a cache line
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(align(16))]
+struct PackedEntry {
+    dx: f32,
+    dy: f32,
+    /// Low bits of the server tick
+    srv: u16,
+    /// LONG_GAP: the entry is `History::long`
+    dsrv: u16,
+    /// Both are only compared with `dsrv` and small numbers
+    dsim: i16,
+    offset: i16,
+}
+
+const LONG_GAP: u16 = i16::MAX as u16;
+
+#[inline(always)]
+fn clamp_i16(value: i32) -> i16 {
+    value.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// The updates of the last HISTORY_WINDOW_TICKS server ticks before the newest one.
+#[derive(Clone, Debug, Default)]
+#[repr(C)]
+struct History {
+    /// Entry n is at n % len, the length is a power of two
+    ring: Box<[PackedEntry]>,
+    /// The entries are first..end, none is more than HISTORY_WINDOW_TICKS older than the next one. The
+    /// oldest ones may be out of the window or overwritten.
+    first: u32,
+    end: u32,
+    newest_srv: u32,
+    /// The entry after a gap of at least LONG_GAP ticks, which is the first one of the window
+    long: HistEntry,
+}
+
+impl History {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.first = self.end;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, entry: HistEntry) {
+        if entry.srv.saturating_sub(self.newest_srv) > HISTORY_WINDOW_TICKS {
+            self.clear();
+        }
+        self.newest_srv = entry.srv;
+        let packed = PackedEntry {
+            dx: entry.dx,
+            dy: entry.dy,
+            srv: entry.srv as u16,
+            dsrv: entry.dsrv.min(LONG_GAP as u32) as u16,
+            dsim: clamp_i16(entry.dsim),
+            offset: clamp_i16(entry.offset),
+        };
+        if packed.dsrv == LONG_GAP {
+            self.long = entry;
+        }
+        if self.end - self.first >= self.ring.len() as u32 {
+            let oldest = self.ring.get(self.end as usize & self.ring.len().wrapping_sub(1));
+            if oldest.map_or(true, |oldest| packed.srv.wrapping_sub(oldest.srv) <= HISTORY_WINDOW_TICKS as u16) {
+                self.grow();
+            }
+        }
+        let mask = self.ring.len() - 1;
+        self.ring[self.end as usize & mask] = packed;
+        self.end += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let mut ring = vec![PackedEntry::default(); (self.ring.len() * 2).max(128)].into_boxed_slice();
+        self.first = self.first.max(self.end.saturating_sub(self.ring.len() as u32));
+        for n in self.first..self.end {
+            ring[n as usize & (ring.len() - 1)] = self.ring[n as usize & (self.ring.len() - 1)];
+        }
+        self.ring = ring;
+    }
+
+    #[inline(always)]
+    fn unpack(&self, packed: &PackedEntry) -> HistEntry {
+        if packed.dsrv == LONG_GAP {
+            return self.long;
+        }
+        let &PackedEntry { dx, dy, .. } = packed;
+        HistEntry {
+            srv: self.newest_srv - u32::from((self.newest_srv as u16).wrapping_sub(packed.srv)),
+            dx,
+            dy,
+            d2d: (dx * dx + dy * dy).sqrt(),
+            dsrv: packed.dsrv.into(),
+            dsim: packed.dsim.into(),
+            offset: packed.offset.into(),
+        }
+    }
+
+    #[inline(always)]
+    fn newest(&self) -> Option<HistEntry> {
+        if self.first == self.end {
+            return None;
+        }
+        let newest = self.ring.get((self.end as usize).wrapping_sub(1) & self.ring.len().wrapping_sub(1));
+        newest.map(|packed| self.unpack(packed))
+    }
+
+    /// Newest first
+    #[inline(always)]
+    fn iter(&self) -> impl Iterator<Item = HistEntry> + '_ {
+        let mask = self.ring.len().wrapping_sub(1);
+        let first = self.first.max(self.end.saturating_sub(self.ring.len() as u32));
+        (first..self.end)
+            .rev()
+            .filter_map(move |n| self.ring.get(n as usize & mask))
+            .map(|packed| self.unpack(packed))
+            .take_while(|h| self.newest_srv - h.srv <= HISTORY_WINDOW_TICKS)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -406,34 +615,19 @@ struct PendingWarp {
     class_name: &'static str,
     weapon_name: String,
     on_ground: bool,
-    first_after_dx: f32,
-    first_after_dy: f32,
-    first_after_d2d: f32,
-    has_first_after: bool,
-    after_sum_d2d: f32,
-    after_ticks_observed: u32,
     min_after_hu: f32,
-    after_drift_samples: u32,
     after_samples: u32,
-    after_max_dsrv: u32,
-    after_neg_offset: u32,
     after_bounce_samples: u32,
-    last_after_dx: f32,
-    last_after_dy: f32,
-    last_after_d2d: f32,
-    last_after_srv: u32,
-    last_after_unit_tick: bool,
+    last_after: HistEntry,
     rubberband_cos_1: f32,
     rubberband_cos_4: f32,
     ticks_waited: u32,
-    in_movement_cond: bool,
 }
 
 #[derive(Clone, Debug)]
 struct PendingCharge {
     demo_tick: u32,
     start_srv: u32,
-    resume_srv: u32,
     dsrv: u32,
     dsim_snap: i64,
     frozen_snaps: u32,
@@ -459,33 +653,83 @@ struct PendingCharge {
     weapon_name: String,
 }
 
-#[derive(Default, Clone)]
-struct PlayerTrack {
-    initialized: bool,
-    pvs_updates: u32,
-    pvs_enter_srv: u32,
-    last_class: Class,
-    last_health: u16,
+/// The current tick
+#[derive(Clone, Copy)]
+struct Now {
+    demo: u32,
+    srv: u32,
+    /// Server ticks since the previous one
+    srv_step: u32,
+}
+
+/// What changed for a player since his previous update
+struct Step<'s> {
+    player: &'s Player,
+    weapon_name: &'s str,
+    sim: i64,
+    /// Simulation tick - server tick
+    offset: i64,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    d2d: f32,
+    /// Server ticks since the previous update, at least 1
+    dsrv: u32,
+    dsim: i64,
+}
+
+impl Step<'_> {
+    #[inline(always)]
+    fn entry(&self, srv: u32) -> HistEntry {
+        HistEntry {
+            srv,
+            dx: self.dx,
+            dy: self.dy,
+            d2d: self.d2d,
+            dsrv: self.dsrv,
+            dsim: clamp_i32(self.dsim),
+            offset: clamp_i32(self.offset),
+        }
+    }
+}
+
+/// A player in sight at the start of the tick
+#[derive(Clone, Copy)]
+struct Seen {
+    pid: u16,
     last_srv: u32,
-    last_snap_srv: u32,
-    last_demo: u32,
+    enter_srv: u32,
+}
+
+#[derive(Clone, Default)]
+#[repr(C, align(64))]
+struct Track {
+    // Read every tick
+    /// Simulation tick, server tick, demo tick and position of the last update
     last_sim: i64,
     last_pos: Vector,
-    last_offset: i64,
-    last_hu_per_sim: f32,
+    last_srv: u32,
+    last_demo: u32,
+    last_snap_srv: u32,
     frozen_snaps: u32,
-    recent_hu_per_tick: VecDeque<f32>,
-    history: VecDeque<HistEntry>,
-    sim_hist: VecDeque<(u32, i64)>,
+    /// Demo tick of the last spawn, resupply or teleport
+    guard_tick: u32,
     last_movement_cond_tick: u32,
-    last_solo_freeze_srv: Option<u32>,
-    last_combat_srv: Option<u32>,
-    pending_warp: Option<PendingWarp>,
-    pending_charge: Option<PendingCharge>,
-    last_fire_bullets: Option<ShotRecord>,
-    last_anim_attack: Option<ShotRecord>,
-    last_projectile: Option<ShotRecord>,
-    deliveries: FxHashMap<EntityId, VecDeque<(u32, u32)>>,
+    last_health: u16,
+    last_class: Class,
+    initialized: bool,
+    /// There is a pending warp or charge
+    pending: bool,
+    pvs_updates: u32,
+    /// Movement of the last update if it was one tick of time, otherwise 0
+    last_unit_move: (f32, f32),
+
+    /// Server tick of the first sample since the player came in sight
+    pvs_enter_srv: u32,
+    history: History,
+    /// Speed (HU per tick) of the last four regular updates, the newest at (recent_count - 1) % 4
+    recent_hu_per_tick: [f32; 4],
+    recent_count: u32,
     // Whole-demo per-player accumulators (preserved across PVS exits / respawns)
     observed_srv_ticks: u32,
     post_combat_alive_ticks: u32,
@@ -495,83 +739,117 @@ struct PlayerTrack {
     bg_drift_updates: u32,
     bg_neg_offset_updates: u32,
     bg_bounces: u32,
+    last_combat_srv: Option<u32>,
+
+    last_solo_freeze_srv: Option<u32>,
+    last_spawn: u32,
+    last_teleport: u32,
+    sid: u64,
+    pings: Vec<u16>,
+    pending_warp: Option<PendingWarp>,
+    pending_charge: Option<PendingCharge>,
+    last_fire_bullets: Option<ShotRecord>,
+    last_anim_attack: Option<ShotRecord>,
+    last_projectile: Option<ShotRecord>,
+    /// Bullet events of every minigun entity: (server tick, count)
+    deliveries: Vec<(EntityId, VecDeque<(u32, u32)>)>,
     freeze_lengths: Vec<u16>,
     passive_snaps: u32,
-    passive_snap_events: Vec<(u32, u32, &'static str, String)>,
-    pings: Vec<f32>,
+    passive_snap_events: Vec<(u32, &'static str, String)>,
     warps: Vec<WarpRecord>,
     charges: Vec<ChargeRecord>,
     dts: Vec<DtRecord>,
-    last_class_name: &'static str,
-    last_weapon_name: String,
 }
 
-impl PlayerTrack {
-    fn reset_pvs(&mut self) {
+impl Track {
+    /// The player went out of sight, died, spawned or jumped: candidates end here and the next
+    /// sample starts over.
+    fn reset(&mut self) {
+        self.finalize_pending();
         self.initialized = false;
         self.pvs_updates = 0;
         self.pvs_enter_srv = 0;
-        self.last_hu_per_sim = 0.0;
         self.frozen_snaps = 0;
-        self.recent_hu_per_tick.clear();
+        self.recent_count = 0;
         self.history.clear();
-        self.sim_hist.clear();
         self.last_fire_bullets = None;
         self.last_anim_attack = None;
         self.last_projectile = None;
         self.deliveries.clear();
     }
 
+    fn finalize_pending(&mut self) {
+        if self.pending {
+            if let Some(pw) = self.pending_warp.take() {
+                self.finalize_warp(pw);
+            }
+            if let Some(pc) = self.pending_charge.take() {
+                self.finalize_charge(pc);
+            }
+            self.pending = false;
+        }
+    }
+
+    /// The first sample after a reset.
+    fn restart(&mut self, sid: u64, player: &Player, sim: i64, now: Now) {
+        self.reset();
+        self.sid = sid;
+        self.initialized = true;
+        self.pvs_updates = 1;
+        self.pvs_enter_srv = now.srv;
+        self.last_class = player.class;
+        self.last_health = player.health;
+        self.last_srv = now.srv;
+        self.last_snap_srv = now.srv;
+        self.last_demo = now.demo;
+        self.last_sim = sim;
+        self.last_pos = player.position;
+        self.last_unit_move = (0.0, 0.0);
+    }
+
+    /// The movement reverses from the last update to this one, see `HistEntry::bounces_into`.
+    #[inline(always)]
+    fn bounced(&self, entry: &HistEntry) -> bool {
+        let (dx, dy) = self.last_unit_move;
+        // Most of the time the player just goes on
+        if dx * entry.dx + dy * entry.dy >= 0.0 {
+            return false;
+        }
+        let last = HistEntry { srv: self.last_srv, dx, dy, d2d: (dx * dx + dy * dy).sqrt(), dsrv: 1, dsim: 1, offset: 0 };
+        last.bounces_into(entry)
+    }
+
+    #[inline(always)]
+    fn updated(&mut self, step: &Step, now: Now) {
+        self.last_unit_move = if step.dsrv == 1 && step.dsim == 1 { (step.dx, step.dy) } else { (0.0, 0.0) };
+        self.pvs_updates = self.pvs_updates.saturating_add(1);
+        self.last_srv = now.srv;
+        self.last_snap_srv = now.srv;
+        self.last_demo = now.demo;
+        self.last_sim = step.sim;
+        self.last_pos = step.player.position;
+        self.frozen_snaps = 0;
+    }
+
     fn avg_recent_hu(&self) -> f32 {
-        if self.recent_hu_per_tick.is_empty() {
+        let count = self.recent_count.min(4);
+        if count == 0 {
             return 0.0;
         }
-        let sum: f32 = self.recent_hu_per_tick.iter().sum();
-        sum / self.recent_hu_per_tick.len() as f32
+        // Added up from the oldest to the newest
+        let oldest = self.recent_count - count;
+        let sum: f32 = (oldest..self.recent_count).map(|n| self.recent_hu_per_tick[n as usize % 4]).sum();
+        sum / count as f32
     }
 
     fn max_recent_hu(&self) -> f32 {
-        self.recent_hu_per_tick
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max)
+        self.recent_hu_per_tick[..self.recent_count.min(4) as usize].iter().copied().fold(0.0_f32, f32::max)
     }
 
+    #[inline(always)]
     fn push_recent_hu(&mut self, hu: f32) {
-        self.recent_hu_per_tick.push_back(hu);
-        while self.recent_hu_per_tick.len() > 4 {
-            self.recent_hu_per_tick.pop_front();
-        }
-    }
-
-    fn push_history(&mut self, entry: HistEntry) {
-        self.history.push_back(entry);
-        while self
-            .history
-            .front()
-            .is_some_and(|h| entry.srv.saturating_sub(h.srv) > HISTORY_WINDOW_TICKS)
-        {
-            self.history.pop_front();
-        }
-    }
-
-    fn is_clock_drift_update(dsrv: u32, dsim: i64, offset: i64) -> bool {
-        dsim != dsrv as i64 || dsim <= 0 || !(0..7).contains(&offset)
-    }
-
-    fn is_impossible_tick_bounce(
-        prev_dx: f32,
-        prev_dy: f32,
-        prev_d2d: f32,
-        dx: f32,
-        dy: f32,
-        d2d: f32,
-    ) -> bool {
-        if prev_d2d < 2.0 || d2d < 2.0 {
-            return false;
-        }
-        let cos_a = (prev_dx * dx + prev_dy * dy) / (prev_d2d * d2d);
-        cos_a < -0.70
+        self.recent_hu_per_tick[self.recent_count as usize % 4] = hu;
+        self.recent_count += 1;
     }
 
     fn drift_stats(&self, start_srv: u32, end_srv: u32) -> (f32, f32, u32) {
@@ -579,7 +857,7 @@ impl PlayerTrack {
         let mut drift = 0u32;
         let mut neg = 0u32;
         let mut max_dsrv = 0u32;
-        for h in self.history.iter().rev() {
+        for h in self.history.iter() {
             if h.srv > end_srv {
                 continue;
             }
@@ -587,7 +865,7 @@ impl PlayerTrack {
                 break;
             }
             total += 1;
-            if Self::is_clock_drift_update(h.dsrv, h.dsim, h.offset) {
+            if h.is_clock_drift() {
                 drift += 1;
             }
             if h.offset < 0 {
@@ -598,18 +876,14 @@ impl PlayerTrack {
         if total == 0 {
             (0.0, 0.0, max_dsrv)
         } else {
-            (
-                drift as f32 / total as f32,
-                neg as f32 / total as f32,
-                max_dsrv,
-            )
+            (drift as f32 / total as f32, neg as f32 / total as f32, max_dsrv)
         }
     }
 
     fn zero_offset_frac(&self, start_srv: u32, end_srv: u32) -> f32 {
         let mut total = 0u32;
         let mut zeros = 0u32;
-        for h in self.history.iter().rev() {
+        for h in self.history.iter() {
             if h.srv > end_srv {
                 continue;
             }
@@ -630,43 +904,27 @@ impl PlayerTrack {
 
     fn impossible_bounces_in(&self, start_srv: u32, end_srv: u32) -> u32 {
         let mut bounces = 0u32;
-        let mut next_entry: Option<&HistEntry> = None;
-        for h in self.history.iter().rev() {
+        let mut next_entry: Option<HistEntry> = None;
+        for h in self.history.iter() {
             if h.srv > end_srv {
                 continue;
             }
             if h.srv < start_srv {
                 break;
             }
-            if let Some(next) = next_entry {
-                if next.srv.saturating_sub(h.srv) == 1
-                    && h.dsrv == 1
-                    && h.dsim == 1
-                    && next.dsrv == 1
-                    && next.dsim == 1
-                    && Self::is_impossible_tick_bounce(
-                        h.dx, h.dy, h.d2d, next.dx, next.dy, next.d2d,
-                    )
-                {
-                    bounces += 1;
-                }
+            if next_entry.is_some_and(|next| h.bounces_into(&next)) {
+                bounces += 1;
             }
             next_entry = Some(h);
         }
         bounces
     }
 
-    fn pre_freeze_stats(
-        &self,
-        warp_start_srv: u32,
-        window: u32,
-        est_hu: f32,
-        burst_d2d: f32,
-    ) -> (f32, f32) {
+    fn pre_freeze_stats(&self, warp_start_srv: u32, window: u32, est_hu: f32, burst_d2d: f32) -> (f32, f32) {
         let start = warp_start_srv.saturating_sub(window);
         let mut freeze_ticks = 0u32;
         let mut stalled_dist = 0.0f32;
-        for h in self.history.iter().rev() {
+        for h in self.history.iter() {
             if h.srv >= warp_start_srv {
                 continue;
             }
@@ -679,17 +937,14 @@ impl PlayerTrack {
                 stalled_dist += (expected - h.d2d).max(0.0);
             }
         }
-        (
-            freeze_ticks as f32,
-            stalled_dist / burst_d2d.max(1.0),
-        )
+        (freeze_ticks as f32, stalled_dist / burst_d2d.max(1.0))
     }
 
     fn surplus_over(&self, win_start: u32, win_end: u32, min_span: u32, baseline_hu: f32, class_base_hu: f32) -> f32 {
         let mut sum_d2d = 0.0f32;
         let mut oldest_srv: Option<u32> = None;
         let mut newest_srv: Option<u32> = None;
-        for h in self.history.iter().rev() {
+        for h in self.history.iter() {
             if h.srv > win_end {
                 continue;
             }
@@ -712,307 +967,380 @@ impl PlayerTrack {
         (sum_d2d - baseline_hu * span as f32) / class_base_hu.max(1.0)
     }
 
+    /// Largest step of the simulation tick between two samples of the last 30 ticks.
     fn max_sim_step_30(&self, srv: u32) -> i64 {
+        let in_window = |t: u32| srv.saturating_sub(t) <= 30;
         let mut best = 0i64;
-        let mut prev: Option<i64> = None;
-        for &(t, sim) in self
-            .sim_hist
-            .iter()
-            .filter(|(t, _)| srv.saturating_sub(*t) <= 30)
-        {
-            let _ = t;
-            if let Some(p) = prev.filter(|p| sim - p < 100) {
-                best = best.max(sim - p);
+        let mut entries = self.history.iter().peekable();
+        while let Some(h) = entries.next() {
+            if !in_window(h.srv) {
+                break;
             }
-            prev = Some(sim);
+            // The step leads from the previous sample, for the first update that is the one of `restart`
+            let previous = entries.peek().map_or(self.pvs_enter_srv, |previous| previous.srv);
+            if in_window(previous) && h.dsim < 100 {
+                best = best.max(h.dsim as i64);
+            }
         }
         best
     }
 
     fn had_recent_lag_event(&self, curr_srv: u32, window: u32) -> bool {
-        for h in self.history.iter().rev() {
-            if curr_srv.saturating_sub(h.srv) > window {
-                break;
-            }
-            if h.dsrv >= 4 || h.dsim >= 5 || h.dsim < 0 || h.offset < 0 {
-                return true;
-            }
-        }
-        false
+        self.history
+            .iter()
+            .take_while(|h| curr_srv.saturating_sub(h.srv) <= window)
+            .any(|h| h.dsrv >= 4 || h.dsim >= 5 || h.dsim < 0 || h.offset < 0)
     }
 
     fn had_recent_passive_lag_event(&self, curr_srv: u32, window: u32) -> bool {
-        for h in self.history.iter().rev() {
-            if curr_srv.saturating_sub(h.srv) > window {
-                break;
-            }
-            if h.dsrv >= 4 || h.dsim >= 5 || h.dsim < 0 || h.offset < -2 {
-                return true;
-            }
-        }
-        false
+        self.history
+            .iter()
+            .take_while(|h| curr_srv.saturating_sub(h.srv) <= window)
+            .any(|h| h.dsrv >= 4 || h.dsim >= 5 || h.dsim < 0 || h.offset < -2)
     }
 
     fn had_recent_dt_lag_event(&self, curr_srv: u32, window: u32) -> bool {
-        for h in self.history.iter().rev() {
-            if curr_srv.saturating_sub(h.srv) > window {
-                break;
-            }
-            if h.dsrv >= 4 || h.dsim >= 5 || h.offset < 0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn last_history_dsim(&self) -> i64 {
-        self.history.back().map(|h| h.dsim).unwrap_or(1)
-    }
-}
-
-pub struct MlTickbase {
-    params: Parameters,
-    tracks: FxHashMap<u64, PlayerTrack>,
-    last_spawn_tick: FxHashMap<u64, u32>,
-    last_teleport_tick: FxHashMap<u64, u32>,
-    pending_shots: Vec<PendingShot>,
-    seen_projectiles: HashSet<EntityId>,
-    minigun_state: FxHashMap<EntityId, i64>,
-    firing_hist: FxHashMap<EntityId, VecDeque<(u32, u32)>>,
-    last_interp_frame: FxHashMap<EntityId, i64>,
-    interp_teleport_ents: HashSet<EntityId>,
-    last_server_tick: u32,
-    recorder_sid: Option<u64>,
-    is_mvm_map: bool,
-    map_checked: bool,
-    pub warps: Vec<WarpRecord>,
-    pub charges: Vec<ChargeRecord>,
-    pub dts: Vec<DtRecord>,
-    pub units: Vec<UnitRecord>,
-}
-
-impl Default for MlTickbase {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MlTickbase {
-    pub fn new() -> Self {
-        Self {
-            params: HashMap::from([
-                ("enabled".to_string(), Parameter::Bool(false)),
-                ("min_score".to_string(), Parameter::Float(0.80)),
-                ("min_observed_ticks".to_string(), Parameter::Int(300)),
-                ("max_detections".to_string(), Parameter::Int(15)),
-                // Score multiplier for players whose only evidence is one warp or charge event
-                // (no doubletap): a lone freeze or burst is what a network stall looks like.
-                ("isolated_weight".to_string(), Parameter::Float(0.80)),
-            ]),
-            tracks: FxHashMap::default(),
-            last_spawn_tick: FxHashMap::default(),
-            last_teleport_tick: FxHashMap::default(),
-            pending_shots: Vec::new(),
-            seen_projectiles: HashSet::new(),
-            minigun_state: FxHashMap::default(),
-            firing_hist: FxHashMap::default(),
-            last_interp_frame: FxHashMap::default(),
-            interp_teleport_ents: HashSet::new(),
-            last_server_tick: 0,
-            recorder_sid: None,
-            is_mvm_map: false,
-            map_checked: false,
-            warps: Vec::new(),
-            charges: Vec::new(),
-            dts: Vec::new(),
-            units: Vec::new(),
-        }
-    }
-
-    fn class_base_hu(class: Class) -> f32 {
-        match class {
-            Class::Scout => 6.0,
-            Class::Medic => 4.8,
-            Class::Spy => 4.8,
-            Class::Pyro => 4.5,
-            Class::Sniper => 4.5,
-            Class::Engineer => 4.5,
-            Class::Demoman => 4.2,
-            Class::Soldier => 3.6,
-            Class::Heavy => 3.45,
-            Class::Other => 4.5,
-        }
-    }
-
-    fn class_max_buffed_hu(class: Class) -> f32 {
-        match class {
-            Class::Scout => 7.8,
-            Class::Spy => 6.6,
-            Class::Demoman => 6.5,
-            Class::Medic => 6.5,
-            Class::Pyro => 6.4,
-            Class::Sniper => 6.2,
-            Class::Engineer => 6.2,
-            Class::Soldier => 5.8,
-            Class::Heavy => 5.4,
-            Class::Other => 6.5,
-        }
-    }
-
-    fn has_warp_excluding_cond(player: &Player) -> bool {
-        player.is_blastjumping()
-            || player.is_knocked_into_air()
-            || player.has_special_movement_cond()
-            || (player.cond & (COND_TELEPORTED | COND_TAUNTING | COND_SHIELD_CHARGE)) != 0
-            || (player.cond_ex2 & (COND_EX2_RUNE_HASTE | COND_EX2_RUNE_PRECISION)) != 0
-            || (player.cond_ex3
-                & (COND_EX3_RUNE_AGILITY | COND_EX3_GRAPPLING_MASK | COND_EX3_ROCKETPACK))
-                != 0
-    }
-
-    fn has_firerate_modifying_cond(player: &Player) -> bool {
-        (player.cond_ex2 & COND_EX2_RUNE_HASTE) != 0
-            || (player.cond_ex3
-                & (COND_EX3_RUNE_KING | COND_EX3_KING_BUFFED | COND_EX3_RUNE_KNOCKOUT))
-                != 0
-    }
-
-    fn weapon_min_fire_ticks(
-        item_def: Option<u16>,
-        class_name: &str,
-        stream: FireStream,
-        proj_subtype: Option<i64>,
-    ) -> Option<(i64, bool)> {
-        if matches!(
-            class_name,
-            "CTFRocketLauncher_AirStrike"
-                | "CTFWeaponFlameBall"
-                | "CTFMechanicalArm"
-                | "CTFDRGPomson"
-                | "CTFRaygun"
-                | "CTFParticleCannon"
-                | "CTFCompoundBow"
-        ) {
-            return None;
-        }
-        if matches!(
-            item_def,
-            Some(730 | 1104 | 1178 | 528 | 588 | 442 | 441 | 56 | 1092)
-        ) {
-            return None;
-        }
-
-        if stream == FireStream::Projectile {
-            if let Some(id) = item_def {
-                let mapped = match id {
-                    19 | 206 | 308 | 996 | 1007 | 1151 => Some((39, false)),
-                    130 => Some((29, false)),
-                    1150 => Some((33, false)),
-                    20 | 207 | 265 | 661 => Some((39, false)),
-                    18 | 205 | 127 | 228 | 237 | 414 | 513 | 658 | 1085 => Some((51, false)),
-                    997 | 1055 => Some((40, false)),
-                    305 | 1079 => Some((90, false)),
-                    39 | 351 | 740 | 595 | 1081 => Some((120, false)),
-                    17 | 204 | 36 | 412 => Some((7, true)),
-                    _ => None,
-                };
-                if mapped.is_some() {
-                    return mapped;
-                }
-            }
-            return match class_name {
-                "CTFGrenadeLauncher" | "CTFCannon" => Some((39, false)),
-                "CTFPipebombLauncher" => Some((29, false)),
-                "CTFRocketLauncher" | "CTFRocketLauncher_DirectHit" => Some((51, false)),
-                "CTFShotgun_BuildingRescue" => Some((40, false)),
-                "CTFCrossbow" => Some((90, false)),
-                "CTFFlareGun" | "CTFFlareGun_Revenge" => Some((120, false)),
-                "CTFSyringeGun" => Some((7, true)),
-                _ => match proj_subtype {
-                    Some(0) | Some(2) => Some((39, false)),
-                    Some(1) => Some((29, false)),
-                    _ => None,
-                },
-            };
-        }
-
-        if let Some(id) = item_def {
-            let mapped = match id {
-                45 | 448 | 1078 => Some((20, false)),
-                220 => return (stream == FireStream::FireBullets).then_some((23, false)),
-                13 | 200 | 669 | 772 | 1103 => Some((40, false)),
-                773 => return (stream == FireStream::FireBullets).then_some((8, true)),
-                23 | 209 | 22 | 160 | 294 | 450 | 30666 => {
-                    return (stream == FireStream::FireBullets).then_some((9, true))
-                }
-                424 => return (stream == FireStream::FireBullets).then_some((8, true)),
-                15 | 41 | 202 | 298 | 312 | 654 | 811 | 850 => {
-                    return (stream == FireStream::FireBullets).then_some((7, true))
-                }
-                425 => Some((34, false)),
-                9 | 10 | 11 | 12 | 199 | 141 | 415 | 527 | 1141 | 1153 => Some((40, false)),
-                61 | 460 | 1006 => Some((39, false)),
-                24 | 210 | 161 | 224 | 525 | 1142 => Some((32, false)),
-                751 => return (stream == FireStream::FireBullets).then_some((8, true)),
-                16 | 203 | 1149 => return (stream == FireStream::FireBullets).then_some((7, true)),
-                _ => None,
-            };
-            if mapped.is_some() {
-                return mapped;
-            }
-        }
-
-        if stream == FireStream::FireBullets {
-            match class_name {
-                "CTFScatterGun" => Some((20, false)),
-                "CTFMinigun" => Some((7, true)),
-                "CTFPistol"
-                | "CTFPistol_Scout"
-                | "CTFPistol_ScoutPrimary"
-                | "CTFPistol_ScoutSecondary" => Some((8, true)),
-                "CTFRevolver" => Some((32, false)),
-                "CTFSMG" => Some((7, true)),
-                s if s.starts_with("CTFShotgun") => Some((34, false)),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-
-    fn prop_int(props: &[SendProp], target: SendPropIdentifier) -> Option<i64> {
-        props
+        self.history
             .iter()
-            .find(|p| p.identifier == target)
-            .and_then(|p| i64::try_from(&p.value).ok())
+            .take_while(|h| curr_srv.saturating_sub(h.srv) <= window)
+            .any(|h| h.dsrv >= 4 || h.dsim >= 5 || h.offset < 0)
     }
 
-    fn prop_vec(props: &[SendProp], target: SendPropIdentifier) -> Option<Vector> {
-        props.iter().find(|p| p.identifier == target).and_then(|p| {
-            Vector::try_from(&p.value).ok().or_else(|| {
-                VectorXY::try_from(&p.value)
-                    .ok()
-                    .map(|xy| Vector { x: xy.x, y: xy.y, z: 0.0 })
-            })
-        })
-    }
-
-    fn reset_player(&mut self, sid: u64) {
-        if let Some(tr) = self.tracks.get_mut(&sid) {
-            if let Some(pw) = tr.pending_warp.take() {
-                Self::finalize_warp(sid, pw, tr);
-            }
-            if let Some(pc) = tr.pending_charge.take() {
-                Self::finalize_charge(sid, pc, tr);
-            }
-            tr.reset_pvs();
+    /// Nothing changed since the last update: the player's clock stands still.
+    #[inline(always)]
+    fn no_update(&mut self, now: Now) {
+        if now.srv > self.last_snap_srv {
+            self.frozen_snaps = self.frozen_snaps.saturating_add(1);
         }
+        if self.pending {
+            if let Some(mut pw) = self.pending_warp.take() {
+                pw.ticks_waited += now.srv_step;
+                if pw.ticks_waited >= WARP_LOOKAHEAD_TICKS {
+                    self.finalize_warp(pw);
+                } else {
+                    self.pending_warp = Some(pw);
+                }
+            }
+            if let Some(mut pc) = self.pending_charge.take() {
+                pc.ticks_waited += now.srv_step;
+                if pc.ticks_waited >= CHARGE_LOOKAHEAD_TICKS {
+                    self.finalize_charge(pc);
+                } else {
+                    self.pending_charge = Some(pc);
+                }
+            }
+            self.pending = self.pending_warp.is_some() || self.pending_charge.is_some();
+        }
+        self.last_snap_srv = now.srv;
     }
 
-    fn finalize_warp(sid: u64, pw: PendingWarp, tr: &mut PlayerTrack) {
-        if pw.in_movement_cond {
-            return;
+    /// Up to three ticks of time, less than MIN_WARP_STEP of movement and no pending candidate. The same
+    /// as `irregular_update` without everything that can't happen then.
+    #[inline(always)]
+    fn regular_update(&mut self, step: &Step, now: Now) {
+        let entry = step.entry(now.srv);
+        self.update_count += 1;
+        self.single_step_updates += u32::from(entry.is_unit_tick());
+        self.bg_drift_updates += u32::from(entry.is_clock_drift());
+        self.bg_neg_offset_updates += u32::from(entry.offset < 0);
+        if self.bounced(&entry) {
+            self.bg_bounces += 1;
         }
+        let sim_ticks = step.dsim as f32;
+        let hu_per_sim = step.d2d / sim_ticks;
+        if hu_per_sim >= class_base_hu(step.player.class) * 2.2
+            && step.d2d >= 3.0 * sim_ticks
+            && self.had_recent_lag_event(now.srv, 8)
+        {
+            self.lag_catchup_bursts += 1;
+        }
+        self.history.push(entry);
+        self.push_recent_hu(hu_per_sim);
+        self.updated(step, now);
+    }
+
+    /// Any update. False when a warp candidate was completed by it; shots of this tick aren't
+    /// looked at then.
+    #[inline(never)]
+    fn irregular_update(&mut self, step: &Step, now: Now, pid: u16, seen: &[Seen]) -> bool {
+        let &Step { player, weapon_name, offset, dx, dy, dz, d2d, dsrv, dsim, .. } = step;
+        let Now { demo, srv, srv_step } = now;
+        let entry = step.entry(srv);
+        let pos = player.position;
+        let class_base_hu = class_base_hu(player.class);
+        let in_movement_cond = self.last_movement_cond_tick > 0
+            && srv.saturating_sub(self.last_movement_cond_tick) <= MOVEMENT_COND_GRACE_TICKS;
+        let frozen_snaps = self.frozen_snaps;
+        let prev_offset = self.last_sim - self.last_srv as i64;
+        let doff = offset - prev_offset;
+        let prev_avg_hu = self.avg_recent_hu();
+        let prev_max_hu = self.max_recent_hu();
+
+        let hu_per_sim = d2d / dsim.max(1) as f32;
+        let hu_per_srv = d2d / dsrv as f32;
+
+        // Update whole-demo baseline network counters
+        self.update_count += 1;
+        if entry.is_unit_tick() {
+            self.single_step_updates += 1;
+        }
+        if entry.is_clock_drift() {
+            self.bg_drift_updates += 1;
+        }
+        if offset < 0 {
+            self.bg_neg_offset_updates += 1;
+        }
+        if self.bounced(&entry) {
+            self.bg_bounces += 1;
+        }
+
+        // Track freezes and distance-conserving lag catch-ups
+        let freeze_len = dsrv.saturating_sub(1);
+        let mut others_frozen_frac = 0.0f32;
+        if freeze_len >= 4 {
+            let freeze_start = self.last_srv;
+            let mut tracked_others = 0usize;
+            let mut frozen_others = 0usize;
+            for other in seen {
+                if other.pid != pid && other.enter_srv <= freeze_start {
+                    tracked_others += 1;
+                    if other.last_srv <= freeze_start + 1 {
+                        frozen_others += 1;
+                    }
+                }
+            }
+            if tracked_others > 0 {
+                others_frozen_frac = frozen_others as f32 / tracked_others as f32;
+            }
+            if others_frozen_frac < 0.25 && freeze_len <= 120 {
+                self.freeze_lengths.push(freeze_len as u16);
+            }
+        }
+
+        // Distance-conserving lag catchup / fakelag burst counter
+        if dsrv >= 4 && prev_avg_hu >= 1.2 {
+            let expected = prev_avg_hu * dsrv as f32;
+            if d2d / expected >= 0.55 {
+                self.lag_catchup_bursts += 1;
+            }
+        } else if (hu_per_sim >= class_base_hu * 2.2 || dsim >= 5)
+            && self.had_recent_lag_event(srv, 8)
+            && d2d >= 3.0 * dsim.max(1) as f32
+        {
+            self.lag_catchup_bursts += 1;
+        }
+
+        // Passive sawtooth recharge detection (drop 1 cmd periodically -> offset drifts <= 1 -> clock snap +4..+8 with ~1 tick of movement)
+        if dsrv <= 2
+            && (4..=8).contains(&dsim)
+            && (2..=6).contains(&offset)
+            && prev_offset <= 1
+            && doff >= 3
+            && d2d <= (prev_avg_hu * 1.8 + 2.0).max(12.0)
+            && !in_movement_cond
+            && self.passive_drop_steps(srv) >= 2
+            && !self.had_recent_passive_lag_event(srv, 10)
+        {
+            self.passive_snaps += 1;
+            if self.passive_snap_events.len() < 32 {
+                self.passive_snap_events.push((demo, player.class_name(), weapon_name.to_string()));
+            }
+        }
+
+        // 1) Update/merge or advance PendingWarp
+        let is_warp_step = !in_movement_cond
+            && self.pvs_updates >= 5
+            && dsrv <= 4
+            && dsim <= 8
+            && d2d >= MIN_WARP_STEP
+            && hu_per_sim >= (class_base_hu * 2.2).max(10.5)
+            && hu_per_srv >= (class_base_hu * 1.8).max(9.0);
+
+        let mut merged_into_warp = false;
+        if let Some(mut pw) = self.pending_warp.take() {
+            let gap_from_burst = srv.saturating_sub(pw.end_srv);
+            let same_dir = (dx * pw.jump_dx + dy * pw.jump_dy) > 0.0;
+            if is_warp_step && gap_from_burst <= 3 && same_dir && pw.after_samples == 0 {
+                pw.end_srv = srv;
+                pw.end_pos = pos;
+                pw.total_d2d += d2d;
+                pw.total_dz_abs += dz.abs();
+                pw.jump_dx += dx;
+                pw.jump_dy += dy;
+                pw.total_dsrv += dsrv;
+                pw.total_dsim += dsim;
+                pw.burst_ticks += 1;
+                pw.sim_rollback |= dsim <= 0;
+                pw.offset_after = offset;
+                pw.ticks_waited = 0;
+                merged_into_warp = true;
+            } else {
+                pw.add_after(&entry, pos, hu_per_sim, srv_step);
+                if pw.ticks_waited >= WARP_LOOKAHEAD_TICKS {
+                    // The history has to include this update for surplus_40/post_drift
+                    self.history.push(entry);
+                    self.finalize_warp(pw);
+                    if (1..=4).contains(&dsim) && dsrv <= 4 && hu_per_sim < 60.0 {
+                        self.push_recent_hu(hu_per_sim);
+                    }
+                    self.updated(step, now);
+                    self.pending = self.pending_charge.is_some();
+                    return false;
+                }
+            }
+            self.pending_warp = Some(pw);
+        }
+
+        // 2) Advance PendingCharge
+        if let Some(mut pc) = self.pending_charge.take() {
+            pc.ticks_waited += srv_step;
+            pc.after_samples += 1;
+            pc.total_after_dist += d2d;
+            pc.max_after_hu_per_sim = pc.max_after_hu_per_sim.max(hu_per_sim);
+            pc.after_max_dsrv = pc.after_max_dsrv.max(dsrv);
+
+            let delayed_snap = !pc.clock_corrected
+                && pc.fell_behind
+                && pc.ticks_waited <= 2
+                && dsim >= (pc.dsrv as i64 - 4).max(4)
+                && (2..=6).contains(&offset)
+                && d2d <= (pc.prev_avg_hu * 1.8 + 3.0).min(16.0);
+            if delayed_snap {
+                pc.clock_corrected = true;
+                pc.correction_delay = pc.ticks_waited as i64;
+                pc.dsim_snap += dsim;
+                pc.offset_after = offset;
+            } else if entry.is_clock_drift() {
+                pc.after_drift_samples += 1;
+            }
+
+            if pc.ticks_waited >= CHARGE_LOOKAHEAD_TICKS {
+                self.finalize_charge(pc);
+            } else {
+                self.pending_charge = Some(pc);
+            }
+        }
+
+        // 3) Check new Warp candidate
+        if !merged_into_warp && is_warp_step && self.pending_warp.is_none() {
+            let baseline_hu = prev_max_hu.max(prev_avg_hu).max(class_base_hu);
+            self.pending_warp = Some(PendingWarp {
+                demo_tick: demo,
+                start_srv: srv,
+                end_srv: srv,
+                end_pos: pos,
+                total_d2d: d2d,
+                total_dz_abs: dz.abs(),
+                jump_dx: dx,
+                jump_dy: dy,
+                total_dsrv: dsrv,
+                total_dsim: dsim,
+                burst_ticks: 1,
+                sim_rollback: dsim <= 0,
+                offset_before: prev_offset,
+                offset_after: offset,
+                prev_hu_per_tick: prev_max_hu.max(prev_avg_hu),
+                baseline_hu,
+                class_base_hu,
+                class_name: player.class_name(),
+                weapon_name: weapon_name.to_string(),
+                on_ground: player.is_on_ground(),
+                min_after_hu: f32::MAX,
+                after_samples: 0,
+                after_bounce_samples: 0,
+                last_after: HistEntry::default(),
+                rubberband_cos_1: 0.0,
+                rubberband_cos_4: 0.0,
+                ticks_waited: 0,
+            });
+        }
+
+        // 4) Check new Charge candidate (loose recall gate: 6..=32 frozen ticks, low move ratio)
+        if self.pending_charge.is_none()
+            && self.pvs_updates >= 5
+            && !in_movement_cond
+            && demo.saturating_sub(self.last_demo) * 2 >= dsrv
+            && (6..=32).contains(&freeze_len)
+            && frozen_snaps >= 4
+            && prev_offset <= 6
+            && self.history.newest().map_or(1, |h| h.dsim) <= 5
+        {
+            let expected_dist = prev_avg_hu * dsrv as f32;
+            let move_ratio = if expected_dist > 1.0 { d2d / expected_dist } else { 1.0 };
+            let fell_behind = dsim <= 2 && doff <= -4 && offset <= 1;
+            let immediate_corr = dsim >= (dsrv as i64 - 3).max(4) && (2..=6).contains(&offset);
+            // The first packet after a recharge can carry a few choked commands, so allow up
+            // to ~4 ticks of resume movement; move_ratio still rejects distance-conserving lag.
+            if prev_avg_hu >= 1.0
+                && prev_max_hu <= 11.0
+                && move_ratio <= 0.50
+                && d2d <= (prev_max_hu * 4.0 + 4.0).min(36.0)
+                && (fell_behind || immediate_corr)
+            {
+                let freeze_start = self.last_srv;
+                let (pre_drift_frac_30, _, _) =
+                    self.drift_stats(freeze_start.saturating_sub(30), freeze_start.saturating_sub(1));
+                let pre_isolated_ticks = self
+                    .last_solo_freeze_srv
+                    .map_or(200.0, |prev| freeze_start.saturating_sub(prev).min(200) as f32);
+                if others_frozen_frac < 0.25 {
+                    self.last_solo_freeze_srv = Some(srv);
+                }
+                let after_own_combat = self
+                    .last_combat_srv
+                    .is_some_and(|c| freeze_start >= c && freeze_start - c <= POST_COMBAT_WINDOW_TICKS);
+                self.pending_charge = Some(PendingCharge {
+                    demo_tick: demo,
+                    start_srv: freeze_start,
+                    dsrv,
+                    dsim_snap: dsim,
+                    frozen_snaps,
+                    offset_before: prev_offset,
+                    offset_after: offset,
+                    fell_behind,
+                    clock_corrected: immediate_corr,
+                    correction_delay: if immediate_corr { 0 } else { -1 },
+                    d2d_resume: d2d,
+                    prev_avg_hu,
+                    class_base_hu,
+                    pre_drift_frac_30,
+                    pre_isolated_ticks,
+                    others_frozen_frac,
+                    after_own_combat,
+                    max_after_hu_per_sim: 0.0,
+                    total_after_dist: 0.0,
+                    after_drift_samples: 0,
+                    after_samples: 0,
+                    after_max_dsrv: 0,
+                    ticks_waited: 0,
+                    class_name: player.class_name(),
+                    weapon_name: weapon_name.to_string(),
+                });
+            }
+        } else if freeze_len >= 6 && others_frozen_frac < 0.25 {
+            self.last_solo_freeze_srv = Some(srv);
+        }
+
+        // Update history & speed baseline
+        self.history.push(entry);
+        if (1..=4).contains(&dsim) && dsrv <= 4 && hu_per_sim < 60.0 {
+            self.push_recent_hu(hu_per_sim);
+        }
+        self.updated(step, now);
+        self.pending = self.pending_warp.is_some() || self.pending_charge.is_some();
+        true
+    }
+
+    /// Updates of the last 30 ticks in which the clock fell behind by a command.
+    fn passive_drop_steps(&self, srv: u32) -> usize {
+        self.history
+            .iter()
+            .take_while(|h| srv.saturating_sub(h.srv) <= 30)
+            .filter(|h| h.dsrv <= 2 && (h.dsim as i64) < h.dsrv as i64)
+            .count()
+    }
+
+    fn finalize_warp(&mut self, pw: PendingWarp) {
         let eff_sim = pw.total_dsim.max(1) as f32;
         let eff_srv = pw.total_dsrv.max(1) as f32;
         let hu_per_sim = pw.total_d2d / eff_sim;
@@ -1037,21 +1365,21 @@ impl MlTickbase {
             .max(3.0);
         let spike_ratio = hu_per_sim / denom_speed;
 
-        let surplus_20 = tr.surplus_over(
+        let surplus_20 = self.surplus_over(
             pw.end_srv.saturating_sub(8),
             pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
             10,
             pw.baseline_hu,
             pw.class_base_hu,
         );
-        let surplus_40 = tr.surplus_over(
+        let surplus_40 = self.surplus_over(
             pw.end_srv.saturating_sub(28),
             pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
             18,
             pw.baseline_hu,
             pw.class_base_hu,
         );
-        let surplus_60 = tr.surplus_over(
+        let surplus_60 = self.surplus_over(
             pw.end_srv.saturating_sub(48),
             pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
             28,
@@ -1061,14 +1389,14 @@ impl MlTickbase {
 
         let est_hu = pw.prev_hu_per_tick.max(pw.class_base_hu * 0.75);
         let (pre_freeze_ticks_12, _) =
-            tr.pre_freeze_stats(pw.start_srv, 12, est_hu, pw.total_d2d);
+            self.pre_freeze_stats(pw.start_srv, 12, est_hu, pw.total_d2d);
         let (pre_freeze_ticks_30, pre_freeze_explained) =
-            tr.pre_freeze_stats(pw.start_srv, 30, est_hu, pw.total_d2d);
+            self.pre_freeze_stats(pw.start_srv, 30, est_hu, pw.total_d2d);
         let (pre_drift_frac_30, pre_neg_offset_30, _) =
-            tr.drift_stats(pw.start_srv.saturating_sub(30), pw.start_srv.saturating_sub(1));
+            self.drift_stats(pw.start_srv.saturating_sub(30), pw.start_srv.saturating_sub(1));
         let (post_drift_frac_12, post_neg_frac_12, post_max_dsrv) =
             if pw.after_samples > 0 {
-                let (d, n, m) = tr.drift_stats(
+                let (d, n, m) = self.drift_stats(
                     pw.end_srv.saturating_add(1),
                     pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
                 );
@@ -1077,18 +1405,18 @@ impl MlTickbase {
                 (f32::NAN, f32::NAN, f32::NAN)
             };
 
-        let bounce_count_30 = tr.impossible_bounces_in(
+        let bounce_count_30 = self.impossible_bounces_in(
             pw.start_srv.saturating_sub(20),
             pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
         ) as f32;
-        let zero_offset_frac_12 = tr.zero_offset_frac(
+        let zero_offset_frac_12 = self.zero_offset_frac(
             pw.start_srv.saturating_sub(6),
             pw.end_srv.saturating_add(WARP_LOOKAHEAD_TICKS),
         );
         let dz_ratio = pw.total_dz_abs / pw.total_d2d.max(1.0);
 
         let (_, post_neg_4, post_max_dsrv_4) = if pw.after_samples > 0 {
-            tr.drift_stats(
+            self.drift_stats(
                 pw.end_srv.saturating_add(1),
                 pw.end_srv.saturating_add(4),
             )
@@ -1145,10 +1473,10 @@ impl MlTickbase {
             if pw.on_ground { 1.0 } else { 0.0 },
         ];
 
-        tr.warps.push(WarpRecord {
+        self.warps.push(WarpRecord {
             demo_tick: pw.demo_tick,
             srv_tick: pw.start_srv,
-            player: sid,
+            player: self.sid,
             class_name: pw.class_name,
             weapon_name: pw.weapon_name,
             is_clean,
@@ -1157,7 +1485,7 @@ impl MlTickbase {
         });
     }
 
-    fn finalize_charge(sid: u64, pc: PendingCharge, tr: &mut PlayerTrack) {
+    fn finalize_charge(&mut self, pc: PendingCharge) {
         let frozen_ticks = pc.dsrv.saturating_sub(1) as f32;
         let snap_ratio = pc.dsim_snap as f32 / pc.dsrv.max(1) as f32;
         let move_ratio = pc.d2d_resume / (pc.prev_avg_hu * pc.dsrv as f32).max(1.0);
@@ -1211,10 +1539,10 @@ impl MlTickbase {
             pc.others_frozen_frac,
         ];
 
-        tr.charges.push(ChargeRecord {
+        self.charges.push(ChargeRecord {
             demo_tick: pc.demo_tick,
             srv_tick: pc.start_srv,
-            player: sid,
+            player: self.sid,
             class_name: pc.class_name,
             weapon_name: pc.weapon_name,
             frozen_ticks: frozen_ticks as i64,
@@ -1225,82 +1553,465 @@ impl MlTickbase {
         });
     }
 
-    fn firing_ticks(firing: Option<&VecDeque<(u32, u32)>>, tick: u32, ticks: u32) -> u32 {
-        let Some(hist) = firing else {
-            return ticks;
-        };
-        let covered: u32 = hist
-            .iter()
-            .rev()
-            .take_while(|(t, _)| tick.saturating_sub(*t) < ticks)
-            .map(|(_, n)| *n)
-            .sum();
-        covered.min(ticks)
-    }
+    /// Compares the shots of this tick with the refire time of the weapon (synchronized on the server tick).
+    #[inline(never)]
+    fn judge_shots(&mut self, step: &Step, now: Now, shots: &[PendingShot], weapon: &ActiveWeapon, before: &BeforeUpdate) {
+        let &Step { player, weapon_name, sim, offset, dsrv, dsim, .. } = step;
+        let Now { demo, srv, srv_step } = now;
+        let pos = player.position;
+        let shots = shots.iter().filter(|shot| shot.entity == player.entity);
 
-    fn minigun_allowed(ticks: u32) -> u32 {
-        ticks + (ticks as f32 * (MINIGUN_EVENTS_PER_TICK - 1.0)).floor() as u32
-    }
-
-    fn minigun_best_window(
-        prev: &VecDeque<(u32, u32)>,
-        tick: u32,
-        events: u32,
-        gap: u32,
-        window: u32,
-        firing: Option<&VecDeque<(u32, u32)>>,
-    ) -> (i64, u32, u32) {
-        let mut total = events;
-        let mut best: Option<(i64, u32, u32)> = None;
-        let mut consider = |ticks: u32, total: u32| {
-            let ticks = ticks.min(Self::firing_ticks(firing, tick, ticks).max(gap)).max(1);
-            let excess = total as i64 - Self::minigun_allowed(ticks) as i64;
-            if best.map_or(true, |(e, ..)| excess < e) {
-                best = Some((excess, ticks, total));
+        // Check Minigun burst stream (counts CTEFireBullets / AnimAttack deliveries)
+        if weapon.timing.minigun {
+            let fb_count = shots.clone().filter(|s| s.stream == FireStream::FireBullets).count() as u32;
+            if fb_count > 0 && before.pvs_updates >= 6 {
+                let index = self.deliveries.iter().position(|(ent, _)| *ent == weapon.entity).unwrap_or_else(|| {
+                    self.deliveries.push((weapon.entity, VecDeque::new()));
+                    self.deliveries.len() - 1
+                });
+                let dq = &mut self.deliveries[index].1;
+                while dq.front().is_some_and(|(t, _)| srv.saturating_sub(*t) > MINIGUN_WINDOW_TICKS) {
+                    dq.pop_front();
+                }
+                let (excess, win_ticks, _win_total) =
+                    minigun_best_window(dq, srv, fb_count, srv_step.max(1), MINIGUN_WINDOW_TICKS, weapon.firing);
+                dq.push_back((srv, fb_count));
+                if excess >= 3 {
+                    let max_sim_30 = self.max_sim_step_30(srv) as f32;
+                    let pre_drift_20 = self.drift_stats(srv.saturating_sub(20), srv).0;
+                    let pre_max_dsrv_10 = self.drift_stats(srv.saturating_sub(10), srv).2 as f32;
+                    let lag_excuse_ratio = max_sim_30 / (excess as f32).max(1.0);
+                    let is_clean = excess >= 5 && lag_excuse_ratio < 0.6 && pre_max_dsrv_10 < 4.0 && before.clean_history;
+                    let features = [
+                        excess as f32,
+                        excess as f32 / 7.0,
+                        win_ticks as f32,
+                        srv_step as f32,
+                        dsim.max(0) as f32,
+                        if srv_step == 0 { 1.0 } else { 0.0 },
+                        if dsim <= 0 { 1.0 } else { 0.0 },
+                        max_sim_30,
+                        lag_excuse_ratio,
+                        pre_drift_20,
+                        pre_max_dsrv_10,
+                        offset as f32,
+                        0.0,
+                        1.0,
+                    ];
+                    self.dts.push(DtRecord {
+                        demo_tick: demo,
+                        srv_tick: srv,
+                        player: self.sid,
+                        class_name: player.class_name(),
+                        weapon_name: weapon_name.to_string(),
+                        stream: "minigun_burst",
+                        is_clean,
+                        score: f32::NAN,
+                        features,
+                    });
+                }
             }
-        };
-        for &(t, n) in prev.iter().rev() {
-            let since = tick.saturating_sub(t);
-            if since == 0 {
+        }
+
+        for shot in shots {
+            let is_projectile = shot.stream == FireStream::Projectile;
+            if is_projectile {
+                let Some(proj_origin) = shot.origin else {
+                    continue;
+                };
+                let pdx = proj_origin.x - pos.x;
+                let pdy = proj_origin.y - pos.y;
+                let pdz = proj_origin.z - (pos.z + 56.0);
+                if pdx * pdx + pdy * pdy + pdz * pdz > 80.0 * 80.0 {
+                    continue;
+                }
+            }
+            let Some(min_fire_ticks) = weapon.timing.min_fire_ticks(shot) else {
+                continue;
+            };
+
+            let rec = ShotRecord {
+                srv_tick: srv,
+                sim_before: before.sim,
+                sim_after: sim,
+                dsrv_at_shot: dsrv,
+                dsim_at_shot: dsim,
+                weapon_ent: weapon.entity,
+                item_def: weapon.item_def,
+                pvs_updates_at_shot: before.pvs_updates,
+                clean_history: before.clean_history,
+            };
+            let last = match shot.stream {
+                FireStream::FireBullets => &mut self.last_fire_bullets,
+                FireStream::AnimAttack => &mut self.last_anim_attack,
+                FireStream::Projectile => &mut self.last_projectile,
+            };
+            let Some(prev) = last.replace(rec) else {
+                continue;
+            };
+
+            let req_pvs = if is_projectile { 10 } else { 5 };
+            let min_possible_dt_gap =
+                if is_projectile && min_fire_ticks >= 30 { (min_fire_ticks - 26).max(6) } else { 0 };
+            if prev.pvs_updates_at_shot < req_pvs
+                || prev.weapon_ent != rec.weapon_ent
+                || prev.item_def != rec.item_def
+                || rec.srv_tick < prev.srv_tick
+                || rec.srv_tick - prev.srv_tick >= 200
+            {
                 continue;
             }
-            if since > window {
-                break;
+            let srv_delta = (rec.srv_tick - prev.srv_tick) as i64;
+            let sim_gap = (rec.sim_after - (prev.sim_before + 1)).max(0);
+            let srv_gap = srv_delta + (prev.dsrv_at_shot.saturating_sub(1)) as i64;
+            let effective_gap = sim_gap.max(srv_gap);
+            let deficit = min_fire_ticks - effective_gap;
+            if effective_gap < min_possible_dt_gap || deficit < 3 {
+                continue;
             }
-            consider(since, total);
-            total += n;
+
+            let max_sim_30 = self.max_sim_step_30(srv) as f32;
+            let (pre_drift_20, _, _) = self.drift_stats(srv.saturating_sub(20), srv);
+            let (_, _, pre_max_dsrv_10) = self.drift_stats(srv.saturating_sub(10), srv);
+            let lag_excuse_ratio = max_sim_30 / (deficit as f32).max(1.0);
+            let rollback = prev.dsim_at_shot <= 0 || rec.dsim_at_shot <= 0;
+            let is_clean = prev.clean_history
+                && rec.clean_history
+                && deficit >= 5
+                && lag_excuse_ratio < 0.5
+                && pre_max_dsrv_10 < 4;
+            let features = [
+                deficit as f32,
+                deficit as f32 / (min_fire_ticks as f32).max(1.0),
+                effective_gap as f32,
+                srv_delta as f32,
+                sim_gap as f32,
+                if srv_delta == 0 { 1.0 } else { 0.0 },
+                if rollback { 1.0 } else { 0.0 },
+                max_sim_30,
+                lag_excuse_ratio,
+                pre_drift_20,
+                pre_max_dsrv_10 as f32,
+                offset as f32,
+                if is_projectile { 1.0 } else { 0.0 },
+                0.0,
+            ];
+            self.dts.push(DtRecord {
+                demo_tick: demo,
+                srv_tick: srv,
+                player: self.sid,
+                class_name: player.class_name(),
+                weapon_name: weapon_name.to_string(),
+                stream: match shot.stream {
+                    FireStream::FireBullets => "fire_bullets",
+                    FireStream::AnimAttack => "anim_attack",
+                    FireStream::Projectile => "projectile",
+                },
+                is_clean,
+                score: f32::NAN,
+                features,
+            });
         }
-        consider(window, total);
-        best.unwrap_or((events as i64 - Self::minigun_allowed(gap) as i64, gap, events))
+    }
+}
+
+impl PendingWarp {
+    /// An update after the burst.
+    fn add_after(&mut self, entry: &HistEntry, pos: Vector, hu_per_sim: f32, srv_step: u32) {
+        let &HistEntry { dx, dy, d2d, .. } = entry;
+        self.ticks_waited += srv_step;
+        self.after_samples += 1;
+        self.min_after_hu = self.min_after_hu.min(hu_per_sim);
+        if self.last_after.bounces_into(entry) {
+            self.after_bounce_samples += 1;
+        }
+        self.last_after = *entry;
+
+        let jump_mag = (self.jump_dx * self.jump_dx + self.jump_dy * self.jump_dy).sqrt();
+        if self.after_samples == 1 && d2d >= 2.0 && self.total_d2d > 0.0 && jump_mag > 0.0 {
+            self.rubberband_cos_1 = (dx * self.jump_dx + dy * self.jump_dy) / (d2d * jump_mag);
+        }
+        if self.ticks_waited <= 4 {
+            let net_dx = pos.x - self.end_pos.x;
+            let net_dy = pos.y - self.end_pos.y;
+            let net_d = (net_dx * net_dx + net_dy * net_dy).sqrt();
+            if net_d >= 4.0 && jump_mag > 0.0 {
+                let cos4 = (net_dx * self.jump_dx + net_dy * self.jump_dy) / (net_d * jump_mag);
+                self.rubberband_cos_4 = self.rubberband_cos_4.min(cos4);
+            }
+        }
+    }
+}
+
+/// State of a player before the update of the tick
+struct BeforeUpdate {
+    sim: i64,
+    pvs_updates: u32,
+    /// No lag in the last ticks or in this update
+    clean_history: bool,
+}
+
+/// Fastest legitimate refire of a weapon in ticks, by what shows the shot (`weapon_min_fire_ticks`)
+#[derive(Clone, Copy)]
+struct WeaponTiming {
+    minigun: bool,
+    bullets: Option<i64>,
+    anim: Option<i64>,
+    /// By `PendingShot::proj_subtype`: pipebombs, stickybombs, everything else
+    projectile: [Option<i64>; 3],
+}
+
+impl WeaponTiming {
+    fn new(item_def: Option<u16>, class_name: &str) -> Self {
+        let projectile = |subtype| weapon_min_fire_ticks(item_def, class_name, FireStream::Projectile, subtype);
+        WeaponTiming {
+            minigun: class_name == "CTFMinigun",
+            bullets: weapon_min_fire_ticks(item_def, class_name, FireStream::FireBullets, None),
+            anim: weapon_min_fire_ticks(item_def, class_name, FireStream::AnimAttack, None),
+            projectile: [projectile(Some(0)), projectile(Some(1)), projectile(None)],
+        }
     }
 
-    fn periodic_fraction(ticks: &[u32], min_intervals: usize) -> f32 {
-        if ticks.len() <= min_intervals {
-            return 0.0;
+    fn min_fire_ticks(&self, shot: &PendingShot) -> Option<i64> {
+        match (shot.stream, shot.proj_subtype) {
+            (FireStream::FireBullets, _) => self.bullets,
+            (FireStream::AnimAttack, _) => self.anim,
+            (FireStream::Projectile, Some(0 | 2)) => self.projectile[0],
+            (FireStream::Projectile, Some(1)) => self.projectile[1],
+            (FireStream::Projectile, _) => self.projectile[2],
         }
-        let intervals: Vec<i64> = ticks
-            .windows(2)
-            .map(|w| w[1] as i64 - w[0] as i64)
-            .filter(|&d| d >= 20)
-            .collect();
-        if intervals.len() < min_intervals {
-            return 0.0;
-        }
-        let mut best = 0usize;
-        for &period in &intervals {
-            let support = intervals
-                .iter()
-                .filter(|&&d| {
-                    (1..=3).any(|k| {
-                        let p = period * k;
-                        (d - p).abs() as f64 <= (0.02 * p as f64).max(3.0)
-                    })
-                })
-                .count();
-            best = best.max(support);
-        }
-        best as f32 / intervals.len() as f32
     }
+}
+
+struct ActiveWeapon<'s> {
+    entity: EntityId,
+    item_def: Option<u16>,
+    timing: WeaponTiming,
+    /// When it was firing lately, for miniguns with a known state
+    firing: Option<&'s VecDeque<(u32, u32)>>,
+}
+
+/// A minigun entity whose state is known
+struct Minigun {
+    entity: u32,
+    /// `m_iWeaponState`
+    state: i64,
+    /// False when it left since the last tick. Its history only survives if it is back before the next one.
+    known: bool,
+    /// (server tick, server ticks covered) of the recent snapshots in which it was firing
+    firing: VecDeque<(u32, u32)>,
+}
+
+fn class_base_hu(class: Class) -> f32 {
+    match class {
+        Class::Scout => 6.0,
+        Class::Medic => 4.8,
+        Class::Spy => 4.8,
+        Class::Pyro => 4.5,
+        Class::Sniper => 4.5,
+        Class::Engineer => 4.5,
+        Class::Demoman => 4.2,
+        Class::Soldier => 3.6,
+        Class::Heavy => 3.45,
+        Class::Other => 4.5,
+    }
+}
+
+fn class_max_buffed_hu(class: Class) -> f32 {
+    match class {
+        Class::Scout => 7.8,
+        Class::Spy => 6.6,
+        Class::Demoman => 6.5,
+        Class::Medic => 6.5,
+        Class::Pyro => 6.4,
+        Class::Sniper => 6.2,
+        Class::Engineer => 6.2,
+        Class::Soldier => 5.8,
+        Class::Heavy => 5.4,
+        Class::Other => 6.5,
+    }
+}
+
+/// Fastest legitimate time between two shots of a weapon in ticks. `None`: not judged, or this stream
+/// doesn't show its shots.
+fn weapon_min_fire_ticks(
+    item_def: Option<u16>,
+    class_name: &str,
+    stream: FireStream,
+    proj_subtype: Option<i64>,
+) -> Option<i64> {
+    if matches!(
+        class_name,
+        "CTFRocketLauncher_AirStrike"
+            | "CTFWeaponFlameBall"
+            | "CTFMechanicalArm"
+            | "CTFDRGPomson"
+            | "CTFRaygun"
+            | "CTFParticleCannon"
+            | "CTFCompoundBow"
+    ) {
+        return None;
+    }
+    if matches!(
+        item_def,
+        Some(730 | 1104 | 1178 | 528 | 588 | 442 | 441 | 56 | 1092)
+    ) {
+        return None;
+    }
+
+    if stream == FireStream::Projectile {
+        if let Some(id) = item_def {
+            let mapped = match id {
+                19 | 206 | 308 | 996 | 1007 | 1151 => Some(39),
+                130 => Some(29),
+                1150 => Some(33),
+                20 | 207 | 265 | 661 => Some(39),
+                18 | 205 | 127 | 228 | 237 | 414 | 513 | 658 | 1085 => Some(51),
+                997 | 1055 => Some(40),
+                305 | 1079 => Some(90),
+                39 | 351 | 740 | 595 | 1081 => Some(120),
+                17 | 204 | 36 | 412 => Some(7),
+                _ => None,
+            };
+            if mapped.is_some() {
+                return mapped;
+            }
+        }
+        return match class_name {
+            "CTFGrenadeLauncher" | "CTFCannon" => Some(39),
+            "CTFPipebombLauncher" => Some(29),
+            "CTFRocketLauncher" | "CTFRocketLauncher_DirectHit" => Some(51),
+            "CTFShotgun_BuildingRescue" => Some(40),
+            "CTFCrossbow" => Some(90),
+            "CTFFlareGun" | "CTFFlareGun_Revenge" => Some(120),
+            "CTFSyringeGun" => Some(7),
+            _ => match proj_subtype {
+                Some(0) | Some(2) => Some(39),
+                Some(1) => Some(29),
+                _ => None,
+            },
+        };
+    }
+
+    if let Some(id) = item_def {
+        let mapped = match id {
+            45 | 448 | 1078 => Some(20),
+            220 => return (stream == FireStream::FireBullets).then_some(23),
+            13 | 200 | 669 | 772 | 1103 => Some(40),
+            773 => return (stream == FireStream::FireBullets).then_some(8),
+            23 | 209 | 22 | 160 | 294 | 450 | 30666 => {
+                return (stream == FireStream::FireBullets).then_some(9)
+            }
+            424 => return (stream == FireStream::FireBullets).then_some(8),
+            15 | 41 | 202 | 298 | 312 | 654 | 811 | 850 => {
+                return (stream == FireStream::FireBullets).then_some(7)
+            }
+            425 => Some(34),
+            9 | 10 | 11 | 12 | 199 | 141 | 415 | 527 | 1141 | 1153 => Some(40),
+            61 | 460 | 1006 => Some(39),
+            24 | 210 | 161 | 224 | 525 | 1142 => Some(32),
+            751 => return (stream == FireStream::FireBullets).then_some(8),
+            16 | 203 | 1149 => return (stream == FireStream::FireBullets).then_some(7),
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+
+    if stream == FireStream::FireBullets {
+        match class_name {
+            "CTFScatterGun" => Some(20),
+            "CTFMinigun" => Some(7),
+            "CTFPistol"
+            | "CTFPistol_Scout"
+            | "CTFPistol_ScoutPrimary"
+            | "CTFPistol_ScoutSecondary" => Some(8),
+            "CTFRevolver" => Some(32),
+            "CTFSMG" => Some(7),
+            s if s.starts_with("CTFShotgun") => Some(34),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn firing_ticks(firing: Option<&VecDeque<(u32, u32)>>, tick: u32, ticks: u32) -> u32 {
+    let Some(hist) = firing else {
+        return ticks;
+    };
+    let covered: u32 = hist
+        .iter()
+        .rev()
+        .take_while(|(t, _)| tick.saturating_sub(*t) < ticks)
+        .map(|(_, n)| *n)
+        .sum();
+    covered.min(ticks)
+}
+
+fn minigun_allowed(ticks: u32) -> u32 {
+    ticks + (ticks as f32 * (MINIGUN_EVENTS_PER_TICK - 1.0)).floor() as u32
+}
+
+fn minigun_best_window(
+    prev: &VecDeque<(u32, u32)>,
+    tick: u32,
+    events: u32,
+    gap: u32,
+    window: u32,
+    firing: Option<&VecDeque<(u32, u32)>>,
+) -> (i64, u32, u32) {
+    let mut total = events;
+    let mut best: Option<(i64, u32, u32)> = None;
+    let mut consider = |ticks: u32, total: u32| {
+        let ticks = ticks.min(firing_ticks(firing, tick, ticks).max(gap)).max(1);
+        let excess = total as i64 - minigun_allowed(ticks) as i64;
+        if best.map_or(true, |(e, ..)| excess < e) {
+            best = Some((excess, ticks, total));
+        }
+    };
+    for &(t, n) in prev.iter().rev() {
+        let since = tick.saturating_sub(t);
+        if since == 0 {
+            continue;
+        }
+        if since > window {
+            break;
+        }
+        consider(since, total);
+        total += n;
+    }
+    consider(window, total);
+    best.unwrap_or((events as i64 - minigun_allowed(gap) as i64, gap, events))
+}
+
+fn periodic_fraction(ticks: &[u32], min_intervals: usize) -> f32 {
+    if ticks.len() <= min_intervals {
+        return 0.0;
+    }
+    let intervals: Vec<i64> = ticks
+        .windows(2)
+        .map(|w| w[1] as i64 - w[0] as i64)
+        .filter(|&d| d >= 20)
+        .collect();
+    if intervals.len() < min_intervals {
+        return 0.0;
+    }
+    let mut best = 0usize;
+    for &period in &intervals {
+        let support = intervals
+            .iter()
+            .filter(|&&d| {
+                (1..=3).any(|k| {
+                    let p = period * k;
+                    (d - p).abs() as f64 <= (0.02 * p as f64).max(3.0)
+                })
+            })
+            .count();
+        best = best.max(support);
+    }
+    best as f32 / intervals.len() as f32
 }
 
 fn quantile(v: &mut [f32], q: f32) -> f32 {
@@ -1336,17 +2047,284 @@ fn freeze_entropy(lengths: &[u16]) -> f32 {
     if lengths.is_empty() {
         return f32::NAN;
     }
-    let mut counts: HashMap<u16, usize> = HashMap::new();
+    let mut counts = [0usize; 61]; // lengths are at most 120
     for &l in lengths {
-        *counts.entry(l / 2).or_default() += 1;
+        counts[usize::from(l / 2).min(60)] += 1;
     }
     let n = lengths.len() as f32;
     let mut h = 0.0f32;
-    for &c in counts.values() {
+    for &c in counts.iter().filter(|&&c| c > 0) {
         let p = c as f32 / n;
         h -= p * p.ln();
     }
     h
+}
+#[derive(Default)]
+struct EntitySet([u64; MAX_ENTITIES / 64]);
+
+impl EntitySet {
+    /// False when it was already in the set.
+    fn insert(&mut self, entity: u32) -> bool {
+        let Some(word) = self.0.get_mut(entity as usize / 64) else {
+            return false;
+        };
+        let new = *word >> (entity % 64) & 1 == 0;
+        *word |= 1 << (entity % 64);
+        new
+    }
+
+    fn remove(&mut self, entity: u32) {
+        if let Some(word) = self.0.get_mut(entity as usize / 64) {
+            *word &= !(1 << (entity % 64));
+        }
+    }
+}
+
+/// `interp_frames` of entities that aren't players in sight
+const NO_INTERP_FRAME: i64 = i64::MIN;
+
+pub struct MlTickbase {
+    params: Parameters,
+    /// The parameter, read once
+    enabled: Option<bool>,
+    codes: PropCodes,
+    kinds: ClassMap<Kind>,
+    /// Position of `m_ubInterpolationFrame` in the props of a player, 0 until it is seen
+    interp_index: u16,
+    tables_generation: u32,
+    /// By pid
+    tracks: Vec<Track>,
+    /// By pid: whether the last entity of the player was in sight. If not, the track is not initialized.
+    started: Vec<bool>,
+    /// Shots since the last tick
+    shots: Vec<PendingShot>,
+    seen_projectiles: EntitySet,
+    miniguns: Vec<Minigun>,
+    /// `m_ubInterpolationFrame` by entity
+    interp_frames: Vec<i64>,
+    /// Players whose interpolation frame changed since the last tick (teleports)
+    teleported: Vec<EntityId>,
+    /// By server class and item definition
+    timings: FxHashMap<(u16, Option<u16>), WeaponTiming>,
+    /// Only used within `on_tick`
+    seen: Vec<Seen>,
+    /// Only used within `on_tick`: indices of the players in sight or with a track that was started
+    watched: Vec<u16>,
+    last_server_tick: u32,
+    recorder_sid: Option<u64>,
+    is_mvm_map: bool,
+    map_checked: bool,
+    pub warps: Vec<WarpRecord>,
+    pub charges: Vec<ChargeRecord>,
+    pub dts: Vec<DtRecord>,
+    pub units: Vec<UnitRecord>,
+}
+
+impl Default for MlTickbase {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MlTickbase {
+    pub fn new() -> Self {
+        Self {
+            params: HashMap::from([
+                ("enabled".to_string(), Parameter::Bool(true)),
+                ("min_score".to_string(), Parameter::Float(0.80)),
+                ("min_observed_ticks".to_string(), Parameter::Int(300)),
+                ("max_detections".to_string(), Parameter::Int(15)),
+                // Score multiplier for players whose only evidence is one warp or charge event
+                // (no doubletap): a lone freeze or burst is what a network stall looks like.
+                ("isolated_weight".to_string(), Parameter::Float(0.80)),
+            ]),
+            enabled: None,
+            codes: PropCodes::default(),
+            kinds: ClassMap::default(),
+            interp_index: 0,
+            tables_generation: 0,
+            tracks: Vec::new(),
+            started: Vec::new(),
+            shots: Vec::new(),
+            seen_projectiles: EntitySet::default(),
+            miniguns: Vec::new(),
+            interp_frames: vec![NO_INTERP_FRAME; MAX_ENTITIES],
+            teleported: Vec::new(),
+            timings: FxHashMap::default(),
+            seen: Vec::new(),
+            watched: Vec::new(),
+            last_server_tick: 0,
+            recorder_sid: None,
+            is_mvm_map: false,
+            map_checked: false,
+            warps: Vec::new(),
+            charges: Vec::new(),
+            dts: Vec::new(),
+            units: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn enabled(&mut self) -> bool {
+        match self.enabled {
+            Some(enabled) => enabled,
+            None => *self.enabled.insert(get_parameter_value(&self.params, "enabled")),
+        }
+    }
+
+    fn track(&mut self, pid: u16) -> &mut Track {
+        let index = usize::from(pid);
+        if self.tracks.len() <= index {
+            self.tracks.resize_with(index + 1, Track::default);
+        }
+        &mut self.tracks[index]
+    }
+
+    fn entity_gone(&mut self, entity: u32) {
+        if let Some(frame) = self.interp_frames.get_mut(entity as usize) {
+            *frame = NO_INTERP_FRAME;
+        }
+        if let Some(minigun) = self.miniguns.iter_mut().find(|minigun| minigun.entity == entity) {
+            minigun.known = false;
+        }
+    }
+
+    /// A player teleported when his interpolation frame changes.
+    #[inline(always)]
+    fn player_entity(&mut self, frame: &Frame, entity: &Entity) {
+        // Props are in ascending order and this one comes after those that change all the time
+        let mut value = None;
+        for prop in frame.own_props(entity).iter().rev() {
+            if prop.index < self.interp_index {
+                break;
+            }
+            if self.codes.get(prop) == INTERP_FRAME {
+                self.interp_index = prop.index;
+                value = prop.value.int();
+                break;
+            }
+        }
+        let first = entity.is_enter() || !frame.is_delta;
+        if !first && value.is_none() {
+            return;
+        }
+        let Some(current) = self.interp_frames.get_mut(entity.index as usize) else {
+            return;
+        };
+        let value = value.unwrap_or(0);
+        if !first && *current != value {
+            self.teleported.push(entity.id());
+        }
+        *current = value;
+    }
+
+    fn minigun_entity(&mut self, frame: &Frame, entity: &Entity) {
+        let mut props = frame.props(entity).iter();
+        let value = props.find(|prop| self.codes.get(prop) == MINIGUN_STATE).and_then(|prop| prop.value.int());
+        let minigun = self.miniguns.iter_mut().find(|minigun| minigun.entity == entity.index);
+        if entity.is_enter() {
+            let state = value.unwrap_or(0);
+            match minigun {
+                Some(minigun) => (minigun.state, minigun.known) = (state, true),
+                None => {
+                    self.miniguns.push(Minigun { entity: entity.index, state, known: true, firing: VecDeque::new() });
+                }
+            }
+        } else if let (Some(minigun), Some(state)) = (minigun.filter(|minigun| minigun.known), value) {
+            minigun.state = state;
+        }
+    }
+
+    /// A new projectile is a shot of its owner, unless it was deflected or already lies around.
+    fn projectile_entity(&mut self, frame: &Frame, entity: &Entity, pipebomb: bool) {
+        if !self.seen_projectiles.insert(entity.index) {
+            return;
+        }
+        let props = frame.props(entity);
+        let get = |code: u8| props.iter().find(|prop| self.codes.get(prop) == code).map(|prop| prop.value);
+        let int = |code: u8| get(code).and_then(PropValue::int);
+        let vector = |code: u8| {
+            let value = get(code)?;
+            value.vector().or_else(|| value.vector_xy().map(|xy| Vector { x: xy.x, y: xy.y, z: 0.0 }))
+        };
+        if pipebomb && int(PIPE_TOUCHED).unwrap_or(0) != 0 {
+            return;
+        }
+        if int(ROCKET_DEFLECTED).or_else(|| int(GRENADE_DEFLECTED)).unwrap_or(0) != 0 {
+            return;
+        }
+        let Some(owner) = int(THROWER).or_else(|| int(OWNER)) else {
+            return;
+        };
+        let origin = vector(ROCKET_ORIGIN).or_else(|| vector(GRENADE_ORIGIN)).or_else(|| vector(BASE_ORIGIN));
+        if origin.is_none() {
+            return;
+        }
+        let shot = PendingShot {
+            entity: handle_to_entid(owner as u32),
+            stream: FireStream::Projectile,
+            origin,
+            proj_subtype: if pipebomb { int(PIPE_TYPE) } else { None },
+        };
+        self.shots.push(shot);
+    }
+
+    /// Notes which miniguns were firing in this snapshot.
+    fn update_miniguns(&mut self, now: Now) {
+        self.miniguns.retain(|minigun| minigun.known);
+        for minigun in &mut self.miniguns {
+            if minigun.state == MINIGUN_FIRING_STATE {
+                minigun.firing.push_back((now.srv, now.srv_step.max(1)));
+            }
+            while minigun.firing.front().is_some_and(|(t, _)| now.srv.saturating_sub(*t) > MINIGUN_WINDOW_TICKS + 4) {
+                minigun.firing.pop_front();
+            }
+        }
+    }
+
+    /// Lists the players to look at (`watched`) and those in sight before this update (`seen`), for the
+    /// concurrent freeze check. True when the server (or the recorder) skipped time, which looks like a
+    /// jump of most players.
+    #[inline(always)]
+    fn is_server_hitch(&mut self, state: &CheatAnalyserState, srv: u32, recorder_sid: u64) -> bool {
+        let mut active_players_with_sim = 0usize;
+        let mut simultaneous_jumps = 0usize;
+        self.seen.clear();
+        self.watched.clear();
+        for (index, (player, fast)) in state.fast_players().enumerate() {
+            let pid = usize::from(fast.pid);
+            if !is_in_sight(player) {
+                // Two entities can have the same SteamID: one out of sight stops the track of the other
+                if self.started.get(pid).is_some_and(|started| *started) && fast.sid != recorder_sid {
+                    self.started[pid] = false;
+                    self.watched.push(index as u16);
+                }
+                continue;
+            }
+            if fast.pid == NO_PID || fast.sid == recorder_sid {
+                continue;
+            }
+            self.watched.push(index as u16);
+            self.started[pid] = true;
+            let Some(track) = self.tracks.get(pid).filter(|track| track.initialized) else {
+                continue;
+            };
+            self.seen.push(Seen { pid: fast.pid, last_srv: track.last_srv, enter_srv: track.pvs_enter_srv });
+            let dsim = state.fast_sim_tick(player, fast) - track.last_sim;
+            if dsim != 0 {
+                active_players_with_sim += 1;
+                if srv.saturating_sub(track.last_srv) >= 5 || dsim >= 6 {
+                    simultaneous_jumps += 1;
+                }
+            }
+        }
+        simultaneous_jumps >= 4 || (active_players_with_sim >= 4 && simultaneous_jumps * 2 > active_players_with_sim)
+    }
+}
+
+#[inline(always)]
+fn is_in_sight(player: &Player) -> bool {
+    player.in_pvs && player.state == PlayerState::Alive
 }
 
 impl<'a> CheatAlgorithm<'a> for MlTickbase {
@@ -1368,27 +2346,12 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.enabled = None;
         Some(&mut self.params)
     }
 
     fn init(&mut self) -> Result<(), Error> {
-        self.tracks.clear();
-        self.last_spawn_tick.clear();
-        self.last_teleport_tick.clear();
-        self.pending_shots.clear();
-        self.seen_projectiles.clear();
-        self.minigun_state.clear();
-        self.firing_hist.clear();
-        self.last_interp_frame.clear();
-        self.interp_teleport_ents.clear();
-        self.last_server_tick = 0;
-        self.recorder_sid = None;
-        self.is_mvm_map = false;
-        self.map_checked = false;
-        self.warps.clear();
-        self.charges.clear();
-        self.dts.clear();
-        self.units.clear();
+        *self = Self { params: std::mem::take(&mut self.params), ..Self::new() };
         Ok(())
     }
 
@@ -1400,261 +2363,154 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
         ])
     }
 
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        if !get_parameter_value::<bool>(&self.params, "enabled") {
+            return Some(vec![]);
+        }
+        Some(vec![
+            PropInterest { class: |name| matches!(Kind::new(name), Kind::FireBullets | Kind::AnimEvent), props: FIRE_PROPS },
+            PropInterest { class: |name| Kind::new(name) == Kind::Player, props: PLAYER_PROPS },
+            PropInterest { class: |name| Kind::new(name) == Kind::Minigun, props: MINIGUN_PROPS },
+            PropInterest { class: |name| matches!(Kind::new(name), Kind::Pipebomb | Kind::Projectile), props: PROJECTILE_PROPS },
+        ])
+    }
+
     fn on_message(
         &mut self,
         message: &Message,
         state: &CheatAnalyserState,
-        parser_state: &ParserState,
+        _: &ParserState,
         tick: DemoTick,
     ) -> Result<Vec<Detection>, Error> {
+        crate::fast::expect_frames(message);
+        let Message::GameEvent(GameEventMessage { event, .. }) = message else {
+            return Ok(vec![]);
+        };
         let ticknum = u32::from(tick);
-
-        match message {
-            Message::GameEvent(GameEventMessage { event, .. }) => match event {
-                GameEvent::PlayerSpawn(e) => {
-                    if let Some(sid) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.last_spawn_tick.insert(sid, ticknum);
-                        self.reset_player(sid);
+        let (user_id, teleported) = match event {
+            GameEvent::PlayerSpawn(e) => (e.user_id, false),
+            GameEvent::PostInventoryApplication(e) => (e.user_id, false),
+            GameEvent::PlayerTeleported(e) => (e.user_id, true),
+            GameEvent::PlayerHurt(e) => {
+                if e.attacker != e.user_id {
+                    if let Some(pid) = state.fast.pid_of_userid(e.attacker) {
+                        self.track(pid).last_combat_srv = Some(state.server_tick);
                     }
                 }
-                GameEvent::PostInventoryApplication(e) => {
-                    if let Some(sid) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.last_spawn_tick.insert(sid, ticknum);
-                        self.reset_player(sid);
-                    }
-                }
-                GameEvent::PlayerTeleported(e) => {
-                    if let Some(sid) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.last_teleport_tick.insert(sid, ticknum);
-                        self.reset_player(sid);
-                    }
-                }
-                GameEvent::PlayerHurt(e) => {
-                    if e.attacker != e.user_id {
-                        if let Some(sid) = state.get_id64_from_userid(e.attacker.into()) {
-                            self.tracks.entry(sid).or_default().last_combat_srv =
-                                Some(state.server_tick);
-                        }
-                    }
-                }
-                GameEvent::RoundStart(_)
-                | GameEvent::TeamPlayRoundStart(_)
-                | GameEvent::TeamPlayRoundWin(_) => {
-                    let sids: Vec<u64> = self.tracks.keys().copied().collect();
-                    for sid in sids {
-                        self.reset_player(sid);
-                    }
-                    self.seen_projectiles.clear();
-                }
-                _ => {}
-            },
-            Message::TempEntities(msg) => {
-                const BULLETS_PLAYER: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TEFireBullets", "m_iPlayer");
-                const ANIM_PLAYER: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_hPlayer");
-                const ANIM_EVENT: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_iEvent");
-
-                let mut prev_class_id = None;
-                let mut te_bullets_player: i64 = 0;
-                let mut te_anim_handle: u32 = 0;
-                let mut te_anim_event: i64 = 0;
-
-                for ev in &msg.events {
-                    if prev_class_id != Some(ev.class_id) {
-                        prev_class_id = Some(ev.class_id);
-                        te_bullets_player = 0;
-                        te_anim_handle = 0;
-                        te_anim_event = 0;
-                    }
-                    let Some(cls) = parser_state.server_classes.get(usize::from(ev.class_id))
-                    else {
-                        continue;
-                    };
-                    match cls.name.as_str() {
-                        "CTEFireBullets" => {
-                            if let Some(v) = Self::prop_int(&ev.props, BULLETS_PLAYER) {
-                                te_bullets_player = v;
-                            }
-                            if (0..101).contains(&te_bullets_player) {
-                                let ent = EntityId::from((te_bullets_player as u32) + 1);
-                                self.pending_shots.push(PendingShot {
-                                    entity: ent,
-                                    stream: FireStream::FireBullets,
-                                    origin: None,
-                                    proj_subtype: None,
-                                });
-                            }
-                        }
-                        "CTEPlayerAnimEvent" => {
-                            if let Some(h) = Self::prop_int(&ev.props, ANIM_PLAYER) {
-                                te_anim_handle = h as u32;
-                            }
-                            if let Some(aev) = Self::prop_int(&ev.props, ANIM_EVENT) {
-                                te_anim_event = aev;
-                            }
-                            if te_anim_event == 0 && te_anim_handle != 0 {
-                                let ent = handle_to_entid(te_anim_handle);
-                                self.pending_shots.push(PendingShot {
-                                    entity: ent,
-                                    stream: FireStream::AnimAttack,
-                                    origin: None,
-                                    proj_subtype: None,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                return Ok(vec![]);
             }
-            Message::PacketEntities(msg) => {
-                const INTERP_FRAME: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_BaseEntity", "m_ubInterpolationFrame");
-                const THROWER: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_BaseGrenade", "m_hThrower");
-                const OWNER: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_BaseEntity", "m_hOwnerEntity");
-                const PIPE_TYPE: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_iType");
-                const PIPE_TOUCHED: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_bTouched");
-                const ROCKET_ORIGIN: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFBaseRocket", "m_vecOrigin");
-                const GRENADE_ORIGIN: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFWeaponBaseGrenadeProj", "m_vecOrigin");
-                const BASE_ORIGIN: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_BaseEntity", "m_vecOrigin");
-                const ROCKET_DEFLECTED: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFBaseRocket", "m_iDeflected");
-                const GRENADE_DEFLECTED: SendPropIdentifier =
-                    SendPropIdentifier::new("DT_TFWeaponBaseGrenadeProj", "m_iDeflected");
-
-                for removed in &msg.removed_entities {
-                    self.seen_projectiles.remove(removed);
-                    self.last_interp_frame.remove(removed);
-                    self.minigun_state.remove(removed);
+            GameEvent::RoundStart(_) | GameEvent::TeamPlayRoundStart(_) | GameEvent::TeamPlayRoundWin(_) => {
+                for track in &mut self.tracks {
+                    track.reset();
                 }
-
-                for e in &msg.entities {
-                    if e.update_type == UpdateType::Delete {
-                        self.seen_projectiles.remove(&e.entity_index);
-                        self.last_interp_frame.remove(&e.entity_index);
-                        self.minigun_state.remove(&e.entity_index);
-                        continue;
-                    }
-                    if e.update_type == UpdateType::Leave {
-                        self.last_interp_frame.remove(&e.entity_index);
-                        self.minigun_state.remove(&e.entity_index);
-                        continue;
-                    }
-                    let Some(cls) = parser_state.server_classes.get(usize::from(e.server_class))
-                    else {
-                        continue;
-                    };
-                    let cname = cls.name.as_str();
-                    if cname == "CTFPlayer" {
-                        let interp_val = Self::prop_int(&e.props, INTERP_FRAME);
-                        if e.update_type == UpdateType::Enter || msg.delta.is_none() {
-                            self.last_interp_frame
-                                .insert(e.entity_index, interp_val.unwrap_or(0));
-                        } else if let Some(val) = interp_val {
-                            let prev = self.last_interp_frame.insert(e.entity_index, val);
-                            if prev != Some(val) {
-                                self.interp_teleport_ents.insert(e.entity_index);
-                            }
-                        }
-                        continue;
-                    }
-                    if cname == "CTFMinigun" {
-                        if e.update_type == UpdateType::Enter {
-                            let props: Vec<SendProp> = e.props(parser_state).collect();
-                            let v = Self::prop_int(&props, MINIGUN_STATE_PROP).unwrap_or(0);
-                            self.minigun_state.insert(e.entity_index, v);
-                        } else if self.minigun_state.contains_key(&e.entity_index) {
-                            if let Some(v) = Self::prop_int(&e.props, MINIGUN_STATE_PROP) {
-                                self.minigun_state.insert(e.entity_index, v);
-                            }
-                        }
-                        continue;
-                    }
-                    if e.update_type != UpdateType::Enter {
-                        continue;
-                    }
-                    let is_tracked_proj = matches!(
-                        cname,
-                        "CTFGrenadePipebombProjectile"
-                            | "CTFProjectile_Rocket"
-                            | "CTFProjectile_Flare"
-                            | "CTFProjectile_Syringe"
-                            | "CTFProjectile_HealingBolt"
-                    );
-                    if !is_tracked_proj {
-                        continue;
-                    }
-                    if !self.seen_projectiles.insert(e.entity_index) {
-                        continue;
-                    }
-                    let props: Vec<SendProp> = e.props(parser_state).collect();
-                    if cname == "CTFGrenadePipebombProjectile"
-                        && Self::prop_int(&props, PIPE_TOUCHED).unwrap_or(0) != 0
-                    {
-                        continue;
-                    }
-                    if Self::prop_int(&props, ROCKET_DEFLECTED)
-                        .or_else(|| Self::prop_int(&props, GRENADE_DEFLECTED))
-                        .unwrap_or(0)
-                        != 0
-                    {
-                        continue;
-                    }
-                    let owner_ent = Self::prop_int(&props, THROWER)
-                        .or_else(|| Self::prop_int(&props, OWNER))
-                        .map(|h| handle_to_entid(h as u32));
-                    let Some(owner_ent) = owner_ent else {
-                        continue;
-                    };
-                    let origin = Self::prop_vec(&props, ROCKET_ORIGIN)
-                        .or_else(|| Self::prop_vec(&props, GRENADE_ORIGIN))
-                        .or_else(|| Self::prop_vec(&props, BASE_ORIGIN));
-                    let Some(origin) = origin else {
-                        continue;
-                    };
-                    let proj_subtype = if cname == "CTFGrenadePipebombProjectile" {
-                        Self::prop_int(&props, PIPE_TYPE)
-                    } else {
-                        None
-                    };
-                    self.pending_shots.push(PendingShot {
-                        entity: owner_ent,
-                        stream: FireStream::Projectile,
-                        origin: Some(origin),
-                        proj_subtype,
-                    });
-                }
+                self.seen_projectiles = EntitySet::default();
+                return Ok(vec![]);
             }
-            _ => {}
+            _ => return Ok(vec![]),
+        };
+        if let Some(pid) = state.fast.pid_of_userid(user_id) {
+            let track = self.track(pid);
+            if teleported {
+                track.last_teleport = ticknum;
+            } else {
+                track.last_spawn = ticknum;
+            }
+            track.guard_tick = track.last_spawn.max(track.last_teleport);
+            track.reset();
         }
-
         Ok(vec![])
     }
 
-    fn on_tick(
-        &mut self,
-        state: &CheatAnalyserState,
-        _: &ParserState,
-    ) -> Result<Vec<Detection>, Error> {
-        let enabled: bool = get_parameter_value(&self.params, "enabled");
-        let pending_shots = std::mem::take(&mut self.pending_shots);
-        let interp_teleport_ents = std::mem::take(&mut self.interp_teleport_ents);
-        if !enabled {
+    fn on_entities(&mut self, frame: &Frame, _: &CheatAnalyserState, _: DemoTick) -> Result<Vec<Detection>, Error> {
+        if !self.enabled() {
             return Ok(vec![]);
         }
+        self.codes.sync(frame.tables, PROPS);
+        self.kinds.sync(frame.tables, Kind::new);
+        if self.tables_generation != frame.tables.generation {
+            self.tables_generation = frame.tables.generation;
+            self.interp_index = 0;
+        }
+        for &removed in frame.removed {
+            self.entity_gone(removed);
+            self.seen_projectiles.remove(removed);
+        }
+        for entity in frame.entities {
+            let kind = self.kinds.get(entity.class);
+            match entity.update {
+                UpdateType::Preserve | UpdateType::Enter if kind == Kind::Other => {}
+                UpdateType::Delete => {
+                    self.entity_gone(entity.index);
+                    self.seen_projectiles.remove(entity.index);
+                }
+                UpdateType::Leave => self.entity_gone(entity.index),
+                UpdateType::Enter | UpdateType::Preserve => match kind {
+                    Kind::Player => self.player_entity(frame, entity),
+                    Kind::Minigun => self.minigun_entity(frame, entity),
+                    Kind::Pipebomb | Kind::Projectile if entity.is_enter() => {
+                        self.projectile_entity(frame, entity, kind == Kind::Pipebomb);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Ok(vec![])
+    }
 
+    /// Every event of a message is delta encoded against the previous event of the same class (zero for
+    /// the first one), so a prop that is missing from an event keeps the value of the previous event.
+    fn on_temp_entities(&mut self, frame: &TempFrame, _: &CheatAnalyserState, _: DemoTick) -> Result<Vec<Detection>, Error> {
+        if !self.enabled() {
+            return Ok(vec![]);
+        }
+        self.codes.sync(frame.tables, PROPS);
+        self.kinds.sync(frame.tables, Kind::new);
+        let mut prev_class = None;
+        let (mut bullets_player, mut anim_handle, mut anim_event) = (0i64, 0u32, 0i64);
+        for event in frame.events {
+            if prev_class != Some(event.class) {
+                prev_class = Some(event.class);
+                (bullets_player, anim_handle, anim_event) = (0, 0, 0);
+            }
+            let kind = self.kinds.get(event.class);
+            if kind != Kind::FireBullets && kind != Kind::AnimEvent {
+                continue;
+            }
+            for prop in frame.props(event) {
+                let Some(value) = prop.value.int() else {
+                    continue;
+                };
+                match self.codes.get(prop) {
+                    BULLETS_PLAYER => bullets_player = value,
+                    ANIM_PLAYER => anim_handle = value as u32,
+                    ANIM_EVENT => anim_event = value,
+                    _ => {}
+                }
+            }
+            let (entity, stream) = if kind == Kind::FireBullets {
+                if !(0..101).contains(&bullets_player) {
+                    continue;
+                }
+                (EntityId::from(bullets_player as u32 + 1), FireStream::FireBullets)
+            } else {
+                if anim_event != 0 || anim_handle == 0 {
+                    continue;
+                }
+                (handle_to_entid(anim_handle), FireStream::AnimAttack)
+            };
+            self.shots.push(PendingShot { entity, stream, origin: None, proj_subtype: None });
+        }
+        Ok(vec![])
+    }
+
+    fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
+        if !self.enabled() {
+            self.shots.clear();
+            return Ok(vec![]);
+        }
         if self.recorder_sid.is_none() {
             self.recorder_sid = resolve_recorder_sid(state);
         }
-
         if !self.map_checked {
             self.map_checked = true;
             if let Some(header) = &state.header {
@@ -1663,884 +2519,149 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
             }
         }
         if self.is_mvm_map {
+            self.shots.clear();
+            self.teleported.clear();
             return Ok(vec![]);
         }
 
-        let ticknum = u32::from(state.tick);
         let srv = state.server_tick;
         let srv_step = if self.last_server_tick > 0 && srv >= self.last_server_tick {
             srv - self.last_server_tick
         } else {
             1
         };
-        let recorder_gap =
-            self.last_server_tick > 0 && (srv < self.last_server_tick || srv_step > 3);
+        let recorder_gap = self.last_server_tick > 0 && (srv < self.last_server_tick || srv_step > 3);
         self.last_server_tick = srv;
+        let now = Now { demo: u32::from(state.tick), srv, srv_step };
 
-        // Update minigun firing history
-        self.firing_hist
-            .retain(|ent, _| self.minigun_state.contains_key(ent));
-        for (&ent, &st) in &self.minigun_state {
-            let hist = self.firing_hist.entry(ent).or_default();
-            if st == MINIGUN_FIRING_STATE {
-                hist.push_back((srv, srv_step.max(1)));
-            }
-            while hist
-                .front()
-                .is_some_and(|(t, _)| srv.saturating_sub(*t) > MINIGUN_WINDOW_TICKS + 4)
-            {
-                hist.pop_front();
-            }
+        if !self.miniguns.is_empty() {
+            self.update_miniguns(now);
         }
-
-        // Snapshot of tracked players before this update for concurrent freeze check + server hitch check.
-        let mut active_players_with_sim = 0usize;
-        let mut simultaneous_jumps = 0usize;
-        let mut pre_snapshot: Vec<(u64, u32, u32)> = Vec::new();
-        for player in &state.players {
-            let Some(info) = &player.info else { continue };
-            if info.steam_id == "BOT" || !player.in_pvs || player.state != PlayerState::Alive {
-                continue;
-            }
-            let Ok(sid) = SteamID::from_steam3(&info.steam_id).map(u64::from) else {
-                continue;
-            };
-            if self.recorder_sid == Some(sid) {
-                continue;
-            }
-            if let Some(tr) = self.tracks.get(&sid) {
-                if tr.initialized {
-                    pre_snapshot.push((sid, tr.last_srv, tr.pvs_enter_srv));
-                    let sim = state.sim_tick(player);
-                    if sim != tr.last_sim {
-                        active_players_with_sim += 1;
-                        let dsrv = srv.saturating_sub(tr.last_srv);
-                        let dsim = sim - tr.last_sim;
-                        if dsrv >= 5 || dsim >= 6 {
-                            simultaneous_jumps += 1;
-                        }
-                    }
-                }
-            }
+        if self.tracks.len() < state.fast.sids.len() {
+            self.tracks.resize_with(state.fast.sids.len(), Track::default);
         }
-        let is_server_hitch = recorder_gap
-            || simultaneous_jumps >= 4
-            || (active_players_with_sim >= 4 && simultaneous_jumps * 2 > active_players_with_sim);
-
-        let mut shots_by_ent: FxHashMap<EntityId, Vec<PendingShot>> = FxHashMap::default();
-        for s in pending_shots {
-            shots_by_ent.entry(s.entity).or_default().push(s);
+        if self.started.len() < self.tracks.len() {
+            self.started.resize(self.tracks.len(), false);
         }
+        // 0 is the SteamID of players without a valid one, who are skipped anyway
+        let recorder_sid = self.recorder_sid.unwrap_or(0);
+        let is_server_hitch = self.is_server_hitch(state, srv, recorder_sid) || recorder_gap;
 
-        for player in &state.players {
-            let Some(info) = &player.info else { continue };
-            if info.steam_id == "BOT" {
+        let Self { tracks, watched, shots, miniguns, teleported, timings, seen, .. } = self;
+        for &index in watched.iter() {
+            let player = &state.players[usize::from(index)];
+            let fast = &state.fast.players[usize::from(index)];
+            let track = &mut tracks[usize::from(fast.pid)];
+            let spawned = track.guard_tick > 0 && now.demo.saturating_sub(track.guard_tick) < SPAWN_GRACE_TICKS;
+            if !is_in_sight(player) || spawned {
+                if track.initialized {
+                    track.reset();
+                }
                 continue;
             }
-            let Ok(sid) = SteamID::from_steam3(&info.steam_id).map(u64::from) else {
-                continue;
-            };
-            if self.recorder_sid == Some(sid) {
-                continue;
+            if has_cond(player, MOVEMENT_CONDS) {
+                track.last_movement_cond_tick = srv;
+                // Not a warp, however it continues
+                track.pending_warp = None;
+                track.pending = track.pending_charge.is_some();
             }
 
-            let class_name = player.class_name();
-            let wep_name = state.get_player_weapon(player);
-            let tr = self.tracks.entry(sid).or_default();
-
-            if !player.in_pvs || player.state != PlayerState::Alive {
-                if let Some(pw) = tr.pending_warp.take() {
-                    Self::finalize_warp(sid, pw, tr);
-                }
-                if let Some(pc) = tr.pending_charge.take() {
-                    Self::finalize_charge(sid, pc, tr);
-                }
-                tr.reset_pvs();
-                continue;
-            }
-
-            let last_spawn = self.last_spawn_tick.get(&sid).copied().unwrap_or(0);
-            let last_tele = self.last_teleport_tick.get(&sid).copied().unwrap_or(0);
-            if last_spawn.max(last_tele) > 0
-                && ticknum.saturating_sub(last_spawn.max(last_tele)) < 60
-            {
-                if let Some(pw) = tr.pending_warp.take() {
-                    Self::finalize_warp(sid, pw, tr);
-                }
-                if let Some(pc) = tr.pending_charge.take() {
-                    Self::finalize_charge(sid, pc, tr);
-                }
-                tr.reset_pvs();
-                continue;
-            }
-
-            if Self::has_warp_excluding_cond(player) {
-                tr.last_movement_cond_tick = srv;
-                if let Some(mut pw) = tr.pending_warp.take() {
-                    pw.in_movement_cond = true;
-                }
-            }
-            let in_movement_cond = tr.last_movement_cond_tick > 0
-                && srv.saturating_sub(tr.last_movement_cond_tick) <= MOVEMENT_COND_GRACE_TICKS;
-
-            let sim = state.sim_tick(player);
-            let offset = sim - srv as i64;
-            let pos = player.position;
-            let class_base_hu = Self::class_base_hu(player.class);
-            let had_interp_teleport = interp_teleport_ents.contains(&player.entity);
-
-            if !tr.initialized
+            let sim = state.fast_sim_tick(player, fast);
+            if !track.initialized
                 || is_server_hitch
-                || tr.last_class != player.class
-                || had_interp_teleport
+                || track.last_class != player.class
+                || (!teleported.is_empty() && teleported.contains(&player.entity))
             {
-                if let Some(pw) = tr.pending_warp.take() {
-                    Self::finalize_warp(sid, pw, tr);
-                }
-                if let Some(pc) = tr.pending_charge.take() {
-                    Self::finalize_charge(sid, pc, tr);
-                }
-                tr.reset_pvs();
-                tr.initialized = true;
-                tr.pvs_updates = 1;
-                tr.pvs_enter_srv = srv;
-                tr.last_class = player.class;
-                tr.last_health = player.health;
-                tr.last_srv = srv;
-                tr.last_snap_srv = srv;
-                tr.last_demo = ticknum;
-                tr.last_sim = sim;
-                tr.last_pos = pos;
-                tr.last_offset = offset;
-                tr.last_class_name = class_name;
-                tr.last_weapon_name = wep_name;
-                tr.sim_hist.push_back((srv, sim));
+                track.restart(fast.sid, player, sim, now);
                 continue;
             }
 
-            let dx = pos.x - tr.last_pos.x;
-            let dy = pos.y - tr.last_pos.y;
-            let dz = pos.z - tr.last_pos.z;
+            let pos = player.position;
+            let dx = pos.x - track.last_pos.x;
+            let dy = pos.y - track.last_pos.y;
+            let dz = pos.z - track.last_pos.z;
             let d2d = (dx * dx + dy * dy).sqrt();
-            let d3d = (dx * dx + dy * dy + dz * dz).sqrt();
-            let dsrv = srv.saturating_sub(tr.last_srv);
-            let ddemo = ticknum.saturating_sub(tr.last_demo);
-            let dsim = sim - tr.last_sim;
-
-            let health_reset_teleport =
-                d2d > 40.0 && player.health >= tr.last_health.saturating_add(40);
-            let max_warp_2d = (tr
-                .max_recent_hu()
-                .max(Self::class_max_buffed_hu(player.class))
-                * 26.0)
-                .min(220.0);
-            if d3d > MAX_WARP_DIST_3D || d2d > max_warp_2d || health_reset_teleport {
-                if let Some(pw) = tr.pending_warp.take() {
-                    Self::finalize_warp(sid, pw, tr);
+            let d3d_squared = dx * dx + dy * dy + dz * dz;
+            // Nothing below is possible for a small step
+            if d2d > 40.0 || d3d_squared > 200.0 * 200.0 {
+                let health_reset_teleport = d2d > 40.0 && player.health >= track.last_health.saturating_add(40);
+                let max_warp_2d = (track.max_recent_hu().max(class_max_buffed_hu(player.class)) * 26.0).min(220.0);
+                if d3d_squared.sqrt() > MAX_WARP_DIST_3D || d2d > max_warp_2d || health_reset_teleport {
+                    track.restart(fast.sid, player, sim, now);
+                    continue;
                 }
-                if let Some(pc) = tr.pending_charge.take() {
-                    Self::finalize_charge(sid, pc, tr);
-                }
-                tr.reset_pvs();
-                tr.initialized = true;
-                tr.pvs_updates = 1;
-                tr.pvs_enter_srv = srv;
-                tr.last_class = player.class;
-                tr.last_health = player.health;
-                tr.last_srv = srv;
-                tr.last_snap_srv = srv;
-                tr.last_demo = ticknum;
-                tr.last_sim = sim;
-                tr.last_pos = pos;
-                tr.last_offset = offset;
-                tr.last_class_name = class_name;
-                tr.last_weapon_name = wep_name;
-                tr.sim_hist.push_back((srv, sim));
-                continue;
             }
-            tr.last_health = player.health;
-            tr.last_class_name = class_name;
-            tr.last_weapon_name = wep_name.clone();
+            track.last_health = player.health;
 
             // Count alive in-PVS server ticks and combat-window baseline.
-            if srv > tr.last_snap_srv && srv_step <= 3 {
-                tr.observed_srv_ticks += srv_step;
-                if tr
-                    .last_combat_srv
-                    .is_some_and(|c| srv.saturating_sub(c) <= POST_COMBAT_WINDOW_TICKS)
-                {
-                    tr.post_combat_alive_ticks += srv_step;
+            if srv > track.last_snap_srv && srv_step <= 3 {
+                track.observed_srv_ticks += srv_step;
+                if track.last_combat_srv.is_some_and(|c| srv.saturating_sub(c) <= POST_COMBAT_WINDOW_TICKS) {
+                    track.post_combat_alive_ticks += srv_step;
                 }
-                if tr.observed_srv_ticks % 16 == 0 && player.ping > 0 {
-                    tr.pings.push(player.ping as f32);
+                if track.observed_srv_ticks % 16 == 0 && player.ping > 0 {
+                    track.pings.push(player.ping);
                 }
             }
 
-            let sim_before = tr.last_sim;
-            let dsrv_this_update = dsrv.max(1);
-            let pvs_updates_before = tr.pvs_updates;
-            let dt_history_clean = !tr.had_recent_dt_lag_event(srv, 6)
-                && dsrv_this_update <= 3
-                && dsim <= 4
-                && offset >= 0;
+            let dsim = sim - track.last_sim;
+            let step = Step {
+                player,
+                weapon_name: state.weapon_name(fast),
+                sim,
+                offset: sim - srv as i64,
+                dx,
+                dy,
+                dz,
+                d2d,
+                dsrv: srv.saturating_sub(track.last_srv).max(1),
+                dsim,
+            };
+            let before = (!shots.is_empty()
+                && shots.iter().any(|shot| shot.entity == player.entity)
+                && !has_cond(player, FIRERATE_CONDS))
+            .then(|| BeforeUpdate {
+                sim: track.last_sim,
+                pvs_updates: track.pvs_updates,
+                clean_history: !track.had_recent_dt_lag_event(srv, 6)
+                    && step.dsrv <= 3
+                    && dsim <= 4
+                    && step.offset >= 0,
+            });
 
-            let sim_changed = dsim != 0;
-            let pos_jumped_same_sim = !sim_changed && d2d >= 14.0;
-
-            if !sim_changed && !pos_jumped_same_sim {
-                if srv > tr.last_snap_srv {
-                    tr.frozen_snaps = tr.frozen_snaps.saturating_add(1);
-                }
-                if let Some(pw) = &mut tr.pending_warp {
-                    pw.ticks_waited += srv_step;
-                    if pw.ticks_waited >= WARP_LOOKAHEAD_TICKS {
-                        let pw = tr.pending_warp.take().unwrap();
-                        Self::finalize_warp(sid, pw, tr);
-                    }
-                }
-                if let Some(pc) = &mut tr.pending_charge {
-                    pc.ticks_waited += srv_step;
-                    if pc.ticks_waited >= CHARGE_LOOKAHEAD_TICKS {
-                        let pc = tr.pending_charge.take().unwrap();
-                        Self::finalize_charge(sid, pc, tr);
-                    }
-                }
-                tr.last_snap_srv = srv;
-            } else {
-                let frozen_snaps = tr.frozen_snaps;
-                let prev_offset = tr.last_offset;
-                let doff = offset - prev_offset;
-                let prev_avg_hu = tr.avg_recent_hu();
-                let prev_max_hu = tr.max_recent_hu();
-
-                let eff_sim = dsim.max(1) as f32;
-                let eff_srv = dsrv_this_update as f32;
-                let hu_per_sim = d2d / eff_sim;
-                let hu_per_srv = d2d / eff_srv;
-
-                // Update whole-demo baseline network counters
-                tr.update_count += 1;
-                if dsrv_this_update == 1 && dsim == 1 {
-                    tr.single_step_updates += 1;
-                }
-                if PlayerTrack::is_clock_drift_update(dsrv_this_update, dsim, offset) {
-                    tr.bg_drift_updates += 1;
-                }
-                if offset < 0 {
-                    tr.bg_neg_offset_updates += 1;
-                }
-                if let Some(prev_h) = tr.history.back() {
-                    if srv.saturating_sub(prev_h.srv) == 1
-                        && prev_h.dsrv == 1
-                        && prev_h.dsim == 1
-                        && dsrv_this_update == 1
-                        && dsim == 1
-                        && PlayerTrack::is_impossible_tick_bounce(
-                            prev_h.dx, prev_h.dy, prev_h.d2d, dx, dy, d2d,
-                        )
-                    {
-                        tr.bg_bounces += 1;
-                    }
-                }
-
-                // Track freezes and distance-conserving lag catch-ups
-                let freeze_len = dsrv_this_update.saturating_sub(1);
-                let mut others_frozen_frac = 0.0f32;
-                if freeze_len >= 4 {
-                    let freeze_start = tr.last_srv;
-                    let mut tracked_others = 0usize;
-                    let mut frozen_others = 0usize;
-                    for &(osid, o_last_srv, o_since) in &pre_snapshot {
-                        if osid != sid && o_since <= freeze_start {
-                            tracked_others += 1;
-                            if o_last_srv <= freeze_start + 1 {
-                                frozen_others += 1;
-                            }
-                        }
-                    }
-                    if tracked_others > 0 {
-                        others_frozen_frac = frozen_others as f32 / tracked_others as f32;
-                    }
-                    if others_frozen_frac < 0.25 && freeze_len <= 120 {
-                        tr.freeze_lengths.push(freeze_len as u16);
-                    }
-                }
-
-                // Distance-conserving lag catchup / fakelag burst counter
-                if dsrv_this_update >= 4 && prev_avg_hu >= 1.2 {
-                    let expected = prev_avg_hu * dsrv_this_update as f32;
-                    if d2d / expected >= 0.55 {
-                        tr.lag_catchup_bursts += 1;
-                    }
-                } else if (hu_per_sim >= class_base_hu * 2.2 || dsim >= 5)
-                    && tr.had_recent_lag_event(srv, 8)
-                    && d2d >= 3.0 * dsim.max(1) as f32
-                {
-                    tr.lag_catchup_bursts += 1;
-                }
-
-                // Passive sawtooth recharge detection (drop 1 cmd periodically -> offset drifts <= 1 -> clock snap +4..+8 with ~1 tick of movement)
-                let passive_drop_steps = tr
-                    .history
-                    .iter()
-                    .rev()
-                    .take_while(|h| srv.saturating_sub(h.srv) <= 30)
-                    .filter(|h| h.dsrv <= 2 && h.dsim < h.dsrv as i64)
-                    .count();
-                if dsrv_this_update <= 2
-                    && (4..=8).contains(&dsim)
-                    && (2..=6).contains(&offset)
-                    && prev_offset <= 1
-                    && doff >= 3
-                    && passive_drop_steps >= 2
-                    && d2d <= (prev_avg_hu * 1.8 + 2.0).max(12.0)
-                    && !in_movement_cond
-                    && !tr.had_recent_passive_lag_event(srv, 10)
-                {
-                    tr.passive_snaps += 1;
-                    if tr.passive_snap_events.len() < 32 {
-                        tr.passive_snap_events.push((
-                            ticknum,
-                            srv,
-                            class_name,
-                            wep_name.clone(),
-                        ));
-                    }
-                }
-
-                // 1) Update/merge or advance PendingWarp
-                let is_warp_step = !in_movement_cond
-                    && tr.pvs_updates >= 5
-                    && dsrv_this_update <= 4
-                    && dsim <= 8
-                    && d2d >= 14.0
-                    && hu_per_sim >= (class_base_hu * 2.2).max(10.5)
-                    && hu_per_srv >= (class_base_hu * 1.8).max(9.0);
-
-                let mut merged_into_warp = false;
-                if let Some(pw) = &mut tr.pending_warp {
-                    let gap_from_burst = srv.saturating_sub(pw.end_srv);
-                    let same_dir = (dx * pw.jump_dx + dy * pw.jump_dy) > 0.0;
-                    if is_warp_step && gap_from_burst <= 3 && same_dir && pw.after_samples == 0 {
-                        pw.end_srv = srv;
-                        pw.end_pos = pos;
-                        pw.total_d2d += d2d;
-                        pw.total_dz_abs += dz.abs();
-                        pw.jump_dx += dx;
-                        pw.jump_dy += dy;
-                        pw.total_dsrv += dsrv_this_update;
-                        pw.total_dsim += dsim;
-                        pw.burst_ticks += 1;
-                        pw.sim_rollback |= dsim <= 0;
-                        pw.offset_after = offset;
-                        pw.ticks_waited = 0;
-                        merged_into_warp = true;
-                    }
-                }
-
-                if !merged_into_warp {
-                    if let Some(mut pw) = tr.pending_warp.take() {
-                        pw.ticks_waited += srv_step;
-                        pw.after_samples += 1;
-                        pw.after_sum_d2d += d2d;
-                        pw.after_ticks_observed += dsrv_this_update;
-                        pw.min_after_hu = pw.min_after_hu.min(hu_per_sim);
-                        pw.after_max_dsrv = pw.after_max_dsrv.max(dsrv_this_update);
-                        if offset < 0 {
-                            pw.after_neg_offset += 1;
-                        }
-                        if PlayerTrack::is_clock_drift_update(dsrv_this_update, dsim, offset) {
-                            pw.after_drift_samples += 1;
-                        }
-                        let cur_unit_tick = dsrv_this_update == 1 && dsim == 1;
-                        if pw.last_after_unit_tick
-                            && cur_unit_tick
-                            && srv.saturating_sub(pw.last_after_srv) == 1
-                            && PlayerTrack::is_impossible_tick_bounce(
-                                pw.last_after_dx,
-                                pw.last_after_dy,
-                                pw.last_after_d2d,
-                                dx,
-                                dy,
-                                d2d,
-                            )
-                        {
-                            pw.after_bounce_samples += 1;
-                        }
-                        pw.last_after_dx = dx;
-                        pw.last_after_dy = dy;
-                        pw.last_after_d2d = d2d;
-                        pw.last_after_srv = srv;
-                        pw.last_after_unit_tick = cur_unit_tick;
-
-                        if !pw.has_first_after {
-                            pw.has_first_after = true;
-                            pw.first_after_dx = dx;
-                            pw.first_after_dy = dy;
-                            pw.first_after_d2d = d2d;
-                            if d2d >= 2.0 && pw.total_d2d > 0.0 {
-                                let jump_mag = (pw.jump_dx * pw.jump_dx + pw.jump_dy * pw.jump_dy).sqrt();
-                                if jump_mag > 0.0 {
-                                    pw.rubberband_cos_1 =
-                                        (dx * pw.jump_dx + dy * pw.jump_dy) / (d2d * jump_mag);
-                                }
-                            }
-                        }
-                        if pw.ticks_waited <= 4 {
-                            let net_dx = pos.x - pw.end_pos.x;
-                            let net_dy = pos.y - pw.end_pos.y;
-                            let net_d = (net_dx * net_dx + net_dy * net_dy).sqrt();
-                            let jump_mag = (pw.jump_dx * pw.jump_dx + pw.jump_dy * pw.jump_dy).sqrt();
-                            if net_d >= 4.0 && jump_mag > 0.0 {
-                                let cos4 =
-                                    (net_dx * pw.jump_dx + net_dy * pw.jump_dy) / (net_d * jump_mag);
-                                pw.rubberband_cos_4 = pw.rubberband_cos_4.min(cos4);
-                            }
-                        }
-
-                        if pw.ticks_waited >= WARP_LOOKAHEAD_TICKS {
-                            // Push current history entry first so surplus_40/post_drift includes it
-                            tr.push_history(HistEntry {
-                                srv,
-                                dx,
-                                dy,
-                                d2d,
-                                dsrv: dsrv_this_update,
-                                dsim,
-                                offset,
-                            });
-                            Self::finalize_warp(sid, pw, tr);
-                            // Also avoid pushing duplicate HistEntry below by continuing after updates
-                            if (1..=4).contains(&dsim) && dsrv_this_update <= 4 && hu_per_sim < 60.0 {
-                                tr.push_recent_hu(hu_per_sim);
-                                tr.last_hu_per_sim = hu_per_sim;
-                            } else if dsim >= 1 && dsrv_this_update <= 4 {
-                                tr.last_hu_per_sim = hu_per_sim;
-                            }
-                            tr.sim_hist.push_back((srv, sim));
-                            while tr.sim_hist.front().is_some_and(|(t, _)| srv.saturating_sub(*t) > 45) {
-                                tr.sim_hist.pop_front();
-                            }
-                            tr.pvs_updates = tr.pvs_updates.saturating_add(1);
-                            tr.last_srv = srv;
-                            tr.last_snap_srv = srv;
-                            tr.last_demo = ticknum;
-                            tr.last_sim = sim;
-                            tr.last_pos = pos;
-                            tr.last_offset = offset;
-                            tr.frozen_snaps = 0;
-                            continue;
-                        } else {
-                            tr.pending_warp = Some(pw);
-                        }
-                    }
-                }
-
-                // 2) Advance PendingCharge
-                if let Some(mut pc) = tr.pending_charge.take() {
-                    pc.ticks_waited += srv_step;
-                    pc.after_samples += 1;
-                    pc.total_after_dist += d2d;
-                    pc.max_after_hu_per_sim = pc.max_after_hu_per_sim.max(hu_per_sim);
-                    pc.after_max_dsrv = pc.after_max_dsrv.max(dsrv_this_update);
-
-                    let delayed_snap = !pc.clock_corrected
-                        && pc.fell_behind
-                        && pc.ticks_waited <= 2
-                        && dsim >= (pc.dsrv as i64 - 4).max(4)
-                        && (2..=6).contains(&offset)
-                        && d2d <= (pc.prev_avg_hu * 1.8 + 3.0).min(16.0);
-                    if delayed_snap {
-                        pc.clock_corrected = true;
-                        pc.correction_delay = pc.ticks_waited as i64;
-                        pc.dsim_snap += dsim;
-                        pc.offset_after = offset;
-                    } else if PlayerTrack::is_clock_drift_update(dsrv_this_update, dsim, offset) {
-                        pc.after_drift_samples += 1;
-                    }
-
-                    if pc.ticks_waited >= CHARGE_LOOKAHEAD_TICKS {
-                        Self::finalize_charge(sid, pc, tr);
-                    } else {
-                        tr.pending_charge = Some(pc);
-                    }
-                }
-
-                // 3) Check new Warp candidate
-                if !merged_into_warp && is_warp_step && tr.pending_warp.is_none() {
-                    let baseline_hu = prev_max_hu.max(prev_avg_hu).max(class_base_hu);
-                    tr.pending_warp = Some(PendingWarp {
-                        demo_tick: ticknum,
-                        start_srv: srv,
-                        end_srv: srv,
-                        end_pos: pos,
-                        total_d2d: d2d,
-                        total_dz_abs: dz.abs(),
-                        jump_dx: dx,
-                        jump_dy: dy,
-                        total_dsrv: dsrv_this_update,
-                        total_dsim: dsim,
-                        burst_ticks: 1,
-                        sim_rollback: dsim <= 0,
-                        offset_before: prev_offset,
-                        offset_after: offset,
-                        prev_hu_per_tick: prev_max_hu.max(prev_avg_hu),
-                        baseline_hu,
-                        class_base_hu,
-                        class_name,
-                        weapon_name: wep_name.clone(),
-                        on_ground: player.is_on_ground(),
-                        first_after_dx: 0.0,
-                        first_after_dy: 0.0,
-                        first_after_d2d: 0.0,
-                        has_first_after: false,
-                        after_sum_d2d: 0.0,
-                        after_ticks_observed: 0,
-                        min_after_hu: f32::MAX,
-                        after_drift_samples: 0,
-                        after_samples: 0,
-                        after_max_dsrv: 0,
-                        after_neg_offset: 0,
-                        after_bounce_samples: 0,
-                        last_after_dx: 0.0,
-                        last_after_dy: 0.0,
-                        last_after_d2d: 0.0,
-                        last_after_srv: 0,
-                        last_after_unit_tick: false,
-                        rubberband_cos_1: 0.0,
-                        rubberband_cos_4: 0.0,
-                        ticks_waited: 0,
-                        in_movement_cond: false,
-                    });
-                }
-
-                // 4) Check new Charge candidate (loose recall gate: 6..=32 frozen ticks, low move ratio)
-                if tr.pending_charge.is_none()
-                    && tr.pvs_updates >= 5
-                    && !in_movement_cond
-                    && ddemo * 2 >= dsrv_this_update
-                    && (6..=32).contains(&dsrv_this_update.saturating_sub(1))
-                    && frozen_snaps >= 4
-                    && prev_offset <= 6
-                    && tr.last_history_dsim() <= 5
-                {
-                    let expected_dist = prev_avg_hu * dsrv_this_update as f32;
-                    let move_ratio = if expected_dist > 1.0 {
-                        d2d / expected_dist
-                    } else {
-                        1.0
-                    };
-                    let fell_behind = dsim <= 2 && doff <= -4 && offset <= 1;
-                    let immediate_corr =
-                        dsim >= (dsrv_this_update as i64 - 3).max(4) && (2..=6).contains(&offset);
-                    // The first packet after a recharge can carry a few choked commands, so allow up
-                    // to ~4 ticks of resume movement; move_ratio still rejects distance-conserving lag.
-                    if prev_avg_hu >= 1.0
-                        && prev_max_hu <= 11.0
-                        && move_ratio <= 0.50
-                        && d2d <= (prev_max_hu * 4.0 + 4.0).min(36.0)
-                        && (fell_behind || immediate_corr)
-                    {
-                        let freeze_start = tr.last_srv;
-                        let (pre_drift_frac_30, _, _) = tr.drift_stats(
-                            freeze_start.saturating_sub(30),
-                            freeze_start.saturating_sub(1),
-                        );
-                        let pre_isolated_ticks = tr
-                            .last_solo_freeze_srv
-                            .map_or(200.0, |prev| freeze_start.saturating_sub(prev).min(200) as f32);
-                        if others_frozen_frac < 0.25 {
-                            tr.last_solo_freeze_srv = Some(srv);
-                        }
-                        let after_own_combat = tr.last_combat_srv.is_some_and(|c| {
-                            freeze_start >= c && freeze_start - c <= POST_COMBAT_WINDOW_TICKS
-                        });
-                        tr.pending_charge = Some(PendingCharge {
-                            demo_tick: ticknum,
-                            start_srv: freeze_start,
-                            resume_srv: srv,
-                            dsrv: dsrv_this_update,
-                            dsim_snap: dsim,
-                            frozen_snaps,
-                            offset_before: prev_offset,
-                            offset_after: offset,
-                            fell_behind,
-                            clock_corrected: immediate_corr,
-                            correction_delay: if immediate_corr { 0 } else { -1 },
-                            d2d_resume: d2d,
-                            prev_avg_hu,
-                            class_base_hu,
-                            pre_drift_frac_30,
-                            pre_isolated_ticks,
-                            others_frozen_frac,
-                            after_own_combat,
-                            max_after_hu_per_sim: 0.0,
-                            total_after_dist: 0.0,
-                            after_drift_samples: 0,
-                            after_samples: 0,
-                            after_max_dsrv: 0,
-                            ticks_waited: 0,
-                            class_name,
-                            weapon_name: wep_name.clone(),
-                        });
-                    }
-                } else if freeze_len >= 6 && others_frozen_frac < 0.25 {
-                    tr.last_solo_freeze_srv = Some(srv);
-                }
-
-                // Update history & speed baseline
-                tr.push_history(HistEntry {
-                    srv,
-                    dx,
-                    dy,
-                    d2d,
-                    dsrv: dsrv_this_update,
-                    dsim,
-                    offset,
-                });
-                if (1..=4).contains(&dsim) && dsrv_this_update <= 4 && hu_per_sim < 60.0 {
-                    tr.push_recent_hu(hu_per_sim);
-                    tr.last_hu_per_sim = hu_per_sim;
-                } else if dsim >= 1 && dsrv_this_update <= 4 {
-                    tr.last_hu_per_sim = hu_per_sim;
-                }
-                tr.sim_hist.push_back((srv, sim));
-                while tr
-                    .sim_hist
-                    .front()
-                    .is_some_and(|(t, _)| srv.saturating_sub(*t) > 45)
-                {
-                    tr.sim_hist.pop_front();
-                }
-
-                tr.pvs_updates = tr.pvs_updates.saturating_add(1);
-                tr.last_srv = srv;
-                tr.last_snap_srv = srv;
-                tr.last_demo = ticknum;
-                tr.last_sim = sim;
-                tr.last_pos = pos;
-                tr.last_offset = offset;
-                tr.frozen_snaps = 0;
+            if dsim == 0 && d2d < MIN_WARP_STEP {
+                track.no_update(now);
+            } else if (1..=3).contains(&dsim) && step.dsrv <= 3 && d2d < MIN_WARP_STEP && !track.pending {
+                track.regular_update(&step, now);
+            } else if !track.irregular_update(&step, now, fast.pid, seen) {
+                continue;
             }
 
-            // 5) Doubletap candidate evaluation (synchronized on server tick)
-            if !Self::has_firerate_modifying_cond(player) {
-                if let Some(shots) = shots_by_ent.get(&player.entity) {
-                    tr.last_combat_srv = Some(srv);
-                    if let Some(we) = player.active_weapon {
-                        let (item_def, wep_class, active_wep_name) = match state.weapons.get(&we) {
-                            Some(w) => (
-                                w.item_def_index,
-                                w.class_name.as_str(),
-                                w.name(player.class),
-                            ),
-                            None => (None, "", "unknown".to_string()),
-                        };
-
-                        // Check Minigun burst stream (counts CTEFireBullets / AnimAttack deliveries)
-                        if wep_class == "CTFMinigun" {
-                            let fb_count = shots
-                                .iter()
-                                .filter(|s| s.stream == FireStream::FireBullets)
-                                .count() as u32;
-                            if fb_count > 0 && pvs_updates_before >= 6 {
-                                let dq = tr.deliveries.entry(we).or_default();
-                                while dq
-                                    .front()
-                                    .is_some_and(|(t, _)| srv.saturating_sub(*t) > MINIGUN_WINDOW_TICKS)
-                                {
-                                    dq.pop_front();
-                                }
-                                let (excess, win_ticks, _win_total) = Self::minigun_best_window(
-                                    dq,
-                                    srv,
-                                    fb_count,
-                                    srv_step.max(1),
-                                    MINIGUN_WINDOW_TICKS,
-                                    self.firing_hist.get(&we),
-                                );
-                                dq.push_back((srv, fb_count));
-                                if excess >= 3 {
-                                    let max_sim_30 = tr.max_sim_step_30(srv) as f32;
-                                    let (pre_drift_20, _, pre_max_dsrv_10) = (
-                                        tr.drift_stats(srv.saturating_sub(20), srv).0,
-                                        0.0f32,
-                                        tr.drift_stats(srv.saturating_sub(10), srv).2 as f32,
-                                    );
-                                    let lag_excuse_ratio = max_sim_30 / (excess as f32).max(1.0);
-                                    let is_clean = excess >= 5
-                                        && lag_excuse_ratio < 0.6
-                                        && pre_max_dsrv_10 < 4.0
-                                        && dt_history_clean;
-                                    let features = [
-                                        excess as f32,
-                                        excess as f32 / 7.0,
-                                        win_ticks as f32,
-                                        srv_step as f32,
-                                        dsim.max(0) as f32,
-                                        if srv_step == 0 { 1.0 } else { 0.0 },
-                                        if dsim <= 0 { 1.0 } else { 0.0 },
-                                        max_sim_30,
-                                        lag_excuse_ratio,
-                                        pre_drift_20,
-                                        pre_max_dsrv_10,
-                                        offset as f32,
-                                        0.0,
-                                        1.0,
-                                    ];
-                                    tr.dts.push(DtRecord {
-                                        demo_tick: ticknum,
-                                        srv_tick: srv,
-                                        player: sid,
-                                        class_name,
-                                        weapon_name: active_wep_name.clone(),
-                                        stream: "minigun_burst",
-                                        is_clean,
-                                        score: f32::NAN,
-                                        features,
-                                    });
-                                }
-                            }
-                        }
-
-                        for shot in shots {
-                            if shot.stream == FireStream::Projectile {
-                                let Some(proj_origin) = shot.origin else {
-                                    continue;
-                                };
-                                let pdx = proj_origin.x - pos.x;
-                                let pdy = proj_origin.y - pos.y;
-                                let pdz = proj_origin.z - (pos.z + 56.0);
-                                if pdx * pdx + pdy * pdy + pdz * pdz > 80.0 * 80.0 {
-                                    continue;
-                                }
-                            }
-
-                            let Some((min_fire_ticks, _is_fast)) = Self::weapon_min_fire_ticks(
-                                item_def,
-                                wep_class,
-                                shot.stream,
-                                shot.proj_subtype,
-                            ) else {
-                                continue;
-                            };
-
-                            let rec = ShotRecord {
-                                srv_tick: srv,
-                                sim_before,
-                                sim_after: sim,
-                                dsrv_at_shot: dsrv_this_update,
-                                dsim_at_shot: dsim,
-                                weapon_ent: we,
-                                item_def,
-                                pvs_updates_at_shot: pvs_updates_before,
-                                clean_history: dt_history_clean,
-                            };
-
-                            let prev_opt = match shot.stream {
-                                FireStream::FireBullets => tr.last_fire_bullets,
-                                FireStream::AnimAttack => tr.last_anim_attack,
-                                FireStream::Projectile => tr.last_projectile,
-                            };
-
-                            if let Some(prev) = prev_opt {
-                                let req_pvs = if shot.stream == FireStream::Projectile {
-                                    10
-                                } else {
-                                    5
-                                };
-                                let min_possible_dt_gap =
-                                    if shot.stream == FireStream::Projectile && min_fire_ticks >= 30
-                                    {
-                                        (min_fire_ticks - 26).max(6)
-                                    } else {
-                                        0
-                                    };
-                                if prev.pvs_updates_at_shot >= req_pvs
-                                    && prev.weapon_ent == rec.weapon_ent
-                                    && prev.item_def == rec.item_def
-                                    && rec.srv_tick >= prev.srv_tick
-                                    && rec.srv_tick - prev.srv_tick < 200
-                                {
-                                    let srv_delta = (rec.srv_tick - prev.srv_tick) as i64;
-                                    let sim_gap = (rec.sim_after - (prev.sim_before + 1)).max(0);
-                                    let srv_gap = srv_delta
-                                        + (prev.dsrv_at_shot.saturating_sub(1)) as i64;
-                                    let effective_gap = sim_gap.max(srv_gap);
-                                    let deficit = min_fire_ticks - effective_gap;
-
-                                    if effective_gap >= min_possible_dt_gap && deficit >= 3 {
-                                        let max_sim_30 = tr.max_sim_step_30(srv) as f32;
-                                        let (pre_drift_20, _, _) =
-                                            tr.drift_stats(srv.saturating_sub(20), srv);
-                                        let (_, _, pre_max_dsrv_10) =
-                                            tr.drift_stats(srv.saturating_sub(10), srv);
-                                        let lag_excuse_ratio =
-                                            max_sim_30 / (deficit as f32).max(1.0);
-                                        let rollback =
-                                            prev.dsim_at_shot <= 0 || rec.dsim_at_shot <= 0;
-                                        let is_clean = prev.clean_history
-                                            && rec.clean_history
-                                            && deficit >= 5
-                                            && lag_excuse_ratio < 0.5
-                                            && pre_max_dsrv_10 < 4;
-
-                                        let stream_name = match shot.stream {
-                                            FireStream::FireBullets => "fire_bullets",
-                                            FireStream::AnimAttack => "anim_attack",
-                                            FireStream::Projectile => "projectile",
-                                        };
-                                        let features = [
-                                            deficit as f32,
-                                            deficit as f32 / (min_fire_ticks as f32).max(1.0),
-                                            effective_gap as f32,
-                                            srv_delta as f32,
-                                            sim_gap as f32,
-                                            if srv_delta == 0 { 1.0 } else { 0.0 },
-                                            if rollback { 1.0 } else { 0.0 },
-                                            max_sim_30,
-                                            lag_excuse_ratio,
-                                            pre_drift_20,
-                                            pre_max_dsrv_10 as f32,
-                                            offset as f32,
-                                            if shot.stream == FireStream::Projectile {
-                                                1.0
-                                            } else {
-                                                0.0
-                                            },
-                                            0.0,
-                                        ];
-                                        tr.dts.push(DtRecord {
-                                            demo_tick: ticknum,
-                                            srv_tick: srv,
-                                            player: sid,
-                                            class_name,
-                                            weapon_name: active_wep_name.clone(),
-                                            stream: stream_name,
-                                            is_clean,
-                                            score: f32::NAN,
-                                            features,
-                                        });
-                                    }
-                                }
-                            }
-                            match shot.stream {
-                                FireStream::FireBullets => tr.last_fire_bullets = Some(rec),
-                                FireStream::AnimAttack => tr.last_anim_attack = Some(rec),
-                                FireStream::Projectile => tr.last_projectile = Some(rec),
-                            }
-                        }
-                    }
-                }
+            // Doubletap candidates
+            if let Some(before) = before {
+                track.last_combat_srv = Some(srv);
+                let Some(entity) = player.active_weapon else {
+                    continue;
+                };
+                let weapon = state.fast.weapon(entity);
+                let item_def = weapon.and_then(|weapon| weapon.item_def_index);
+                let new_timing = || WeaponTiming::new(item_def, state.weapons.get(&entity).map_or("", |w| w.class_name.as_str()));
+                let timing = match weapon {
+                    Some(weapon) => *timings.entry((weapon.class, item_def)).or_insert_with(new_timing),
+                    None => new_timing(),
+                };
+                let minigun = miniguns.iter().find(|minigun| minigun.entity == u32::from(entity));
+                let firing = minigun.map(|minigun| &minigun.firing);
+                track.judge_shots(&step, now, shots, &ActiveWeapon { entity, item_def, timing, firing }, &before);
             }
         }
-
+        shots.clear();
+        teleported.clear();
         Ok(vec![])
     }
 
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
-        let enabled: bool = get_parameter_value(&self.params, "enabled");
-        if !enabled {
+        if !self.enabled() {
             return Ok(vec![]);
         }
 
@@ -2553,21 +2674,13 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
         let loaded_model = model();
 
         let mut detections = Vec::new();
-        let mut sids: Vec<u64> = self.tracks.keys().copied().collect();
-        sids.sort_unstable();
+        let mut tracks = std::mem::take(&mut self.tracks);
+        tracks.retain(|track| track.observed_srv_ticks >= min_observed_ticks);
+        tracks.sort_unstable_by_key(|track| track.sid);
 
-        for sid in sids {
-            let mut tr = self.tracks.remove(&sid).unwrap();
-            if let Some(pw) = tr.pending_warp.take() {
-                Self::finalize_warp(sid, pw, &mut tr);
-            }
-            if let Some(pc) = tr.pending_charge.take() {
-                Self::finalize_charge(sid, pc, &mut tr);
-            }
-
-            if tr.observed_srv_ticks < min_observed_ticks {
-                continue;
-            }
+        for mut tr in tracks {
+            let sid = tr.sid;
+            tr.finalize_pending();
 
             // Score individual candidate events with event boosters if loaded
             for w in &mut tr.warps {
@@ -2670,7 +2783,7 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
             let total_freezes = tr.freeze_lengths.len() as f32;
             let charge_cluster_conc = charge_cluster_max / total_freezes.max(1.0);
             let charge_ticks: Vec<u32> = clean_charges.iter().map(|c| c.srv_tick).collect();
-            let charge_periodic_frac = Self::periodic_fraction(&charge_ticks, 6);
+            let charge_periodic_frac = periodic_fraction(&charge_ticks, 6);
 
             let post_combat_alive_baseline =
                 tr.post_combat_alive_ticks as f32 / obs_f.max(1.0);
@@ -2773,7 +2886,8 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
 
             // Diagnostic-only features
             let single_step_share = tr.single_step_updates as f32 / upd;
-            let ping_med = median(&mut tr.pings);
+            let mut pings: Vec<f32> = tr.pings.iter().map(|&ping| ping as f32).collect();
+            let ping_med = median(&mut pings);
             let n_warp_raw = tr.warps.len() as f32;
             let n_charge_raw = tr.charges.len() as f32;
             let n_dt_raw = tr.dts.len() as f32;
@@ -2967,7 +3081,7 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
 
                 // Fallback: if player scored >= min_score solely via passive recharge snaps
                 if !emitted_any && !tr.passive_snap_events.is_empty() {
-                    for &(tick, _srv, cls, ref wep) in tr.passive_snap_events.iter().take(max_detections) {
+                    for &(tick, cls, ref wep) in tr.passive_snap_events.iter().take(max_detections) {
                         detections.push(Detection {
                             tick,
                             algorithm: ALGORITHM_NAME.to_string(),
@@ -3009,6 +3123,7 @@ pub fn create() -> Box<dyn CheatAlgorithm<'static> + Send> {
 mod tests {
     use super::*;
     use crate::base::cheat_analyser_base::WeaponEntity;
+    use steamid_ng::SteamID;
     use tf_demo_parser::demo::parser::analyser::{Class, Team, UserId, UserInfo};
 
     const STEAM_ID: &str = "[U:1:12345678]";
@@ -3087,6 +3202,7 @@ mod tests {
         state.server_tick = srv;
         state.players = vec![make_player(1, class, pos, sim, Some(EntityId::from(100u32)))];
         state.sim_ticks.insert(EntityId::from(1u32), sim);
+        state.refresh_fast();
         algo.on_tick(state, &test_ps()).unwrap();
     }
 
@@ -3224,13 +3340,13 @@ mod tests {
         for srv in 100..112 {
             step(&mut algo, &mut state, Class::Scout, srv, srv as i64 + 4, Vector { x: 0.0, y: 0.0, z: 0.0 });
         }
-        algo.pending_shots.push(PendingShot {
+        algo.shots.push(PendingShot {
             entity: EntityId::from(1u32),
             stream: FireStream::FireBullets,
             origin: None,
             proj_subtype: None,
         });
-        algo.pending_shots.push(PendingShot {
+        algo.shots.push(PendingShot {
             entity: EntityId::from(1u32),
             stream: FireStream::FireBullets,
             origin: None,
@@ -3249,13 +3365,13 @@ mod tests {
         for srv in 110..131 {
             step(&mut algo2, &mut state2, Class::Scout, srv, 113, Vector { x: 0.0, y: 0.0, z: 0.0 });
         }
-        algo2.pending_shots.push(PendingShot {
+        algo2.shots.push(PendingShot {
             entity: EntityId::from(1u32),
             stream: FireStream::FireBullets,
             origin: None,
             proj_subtype: None,
         });
-        algo2.pending_shots.push(PendingShot {
+        algo2.shots.push(PendingShot {
             entity: EntityId::from(1u32),
             stream: FireStream::FireBullets,
             origin: None,
@@ -3329,12 +3445,52 @@ mod tests {
     #[test]
     fn test_model_feature_name_mismatch_returns_none() {
         let bad_json = r#"{"unit":{"features":["wrong"],"trees":[]},"warp":{"features":[],"trees":[]},"charge":{"features":[],"trees":[]},"dt":{"features":[],"trees":[]}}"#;
-        let parsed: Option<Model> = serde_json::from_str::<Model>(bad_json).ok().filter(|m| {
-            m.unit.features == unit_feature_names()
-                && m.warp.features == warp_feature_names()
-                && m.charge.features == charge_feature_names()
-                && m.dt.features == dt_feature_names()
-        });
-        assert!(parsed.is_none());
+        assert!(Model::new(bad_json).is_none());
+        assert!(model().is_some());
+    }
+
+    /// With two entities of the same SteamID, the one out of sight resets the track in every tick: the
+    /// next sample starts over, and only an entity in sight that comes last leaves the track initialized.
+    #[test]
+    fn entities_with_the_same_steamid_share_a_track() {
+        for visible_last in [true, false] {
+            let (mut algo, mut state, _) = setup(Some(45), "CTFScatterGun");
+            for srv in 100..120u32 {
+                state.tick = srv.into();
+                state.server_tick = srv;
+                let pos = Vector { x: srv as f32 * 6.0, y: 0.0, z: 0.0 };
+                let visible = make_player(1, Class::Scout, pos, srv as i64 + 4, None);
+                let hidden = Player { in_pvs: false, ..make_player(2, Class::Scout, pos, 50, None) };
+                state.players = if visible_last { vec![hidden, visible] } else { vec![visible, hidden] };
+                for entity in 1..=2u32 {
+                    state.sim_ticks.insert(EntityId::from(entity), srv as i64 + 4);
+                }
+                state.refresh_fast();
+                algo.on_tick(&state, &test_ps()).unwrap();
+                let track = &algo.tracks[usize::from(state.fast.players[0].pid)];
+                assert_eq!(track.initialized, visible_last, "tick {srv}");
+                assert_eq!(track.update_count, 0, "tick {srv}");
+            }
+        }
+    }
+
+    #[test]
+    fn movement_conds_include_the_player_helpers() {
+        for bit in 0..128u32 {
+            let mut player = Player::default();
+            let word = 1 << (bit % 32);
+            match bit / 32 {
+                0 => player.cond = word,
+                1 => player.cond_ex = word,
+                2 => player.cond_ex2 = word,
+                _ => player.cond_ex3 = word,
+            }
+            let others = [6, 7, 17, 91, 95, 96, 97, 98, 99, 120, 121, 127];
+            let expected = player.is_blastjumping()
+                || player.is_knocked_into_air()
+                || player.has_special_movement_cond()
+                || others.contains(&bit);
+            assert_eq!(has_cond(&player, MOVEMENT_CONDS), expected, "{bit}");
+        }
     }
 }

@@ -158,7 +158,7 @@ impl<'a, T: DemoHandlerAnalyser> CheatDemoHandler<'a, T> {
         Ok(())
     }
 
-    fn handle_string_table(&mut self, table: StringTable<'a>) {
+    pub(crate) fn handle_string_table(&mut self, table: StringTable<'a>) {
         self.state_handler
             .handle_string_table_meta(table.get_table_meta());
         for (entry_index, entry) in table.entries.into_iter() {
@@ -176,7 +176,7 @@ impl<'a, T: DemoHandlerAnalyser> CheatDemoHandler<'a, T> {
         self.string_table_names.push(table.name);
     }
 
-    fn handle_table_update(&mut self, table_id: u8, entries: Vec<(u16, StringTableEntry<'a>)>) {
+    pub(crate) fn handle_table_update(&mut self, table_id: u8, entries: Vec<(u16, StringTableEntry<'a>)>) {
         if let Some(table_name) = self.string_table_names.get(table_id as usize) {
             for (index, entry) in entries {
                 let index = index as usize;

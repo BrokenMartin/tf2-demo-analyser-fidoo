@@ -8,26 +8,27 @@
 //! model (`assets/ml_aimbot_model.json`, trained with LightGBM on the demo database). Players at or
 //! above `min_score` are reported at their highest scoring hits (a second, per-hit model).
 //!
+//! Per tick only the raw samples of the players are stored; everything else is computed when the window
+//! after a hit has passed. fidoo/plain_aimbot embeds an instance for its `hit` detections.
+//!
 //! `examples/dump_ml_aimbot_features.rs` dumps the same features for training.
 
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
+use tf_demo_parser::demo::parser::analyser::Class;
 use tf_demo_parser::{MessageType, ParserState};
 
-use crate::util::helpers::resolve_recorder_sid;
-use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
+use crate::fast::{BoosterJson, Compare, Forest, Memo, PerPlayer, PropInterest, WeaponMap, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
-use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::FxHashMap;
-use crate::util::nocrex::jankguard::JankGuard;
+use crate::lib::parameters::{get_parameter_value, keeps_training_data, Parameter, Parameters};
+use crate::util::helpers::resolve_recorder_sid;
 
 /// Attacker samples kept before / after the hit tick
 const WINDOW_BEFORE: u32 = 66;
@@ -58,8 +59,6 @@ const BODY_TOP_DUCKING: f32 = 60.0;
 /// Floor for step sizes in ratios (about half the yaw quantization)
 const MIN_STEP: f32 = 0.18;
 const FL_DUCKING: u32 = 1 << 1;
-
-static MODEL: OnceLock<Option<Model>> = OnceLock::new();
 
 /// Per-hit features, in the order of `HIT_FEATURES`
 pub const HIT_FEATURES: [&str; 38] = [
@@ -96,20 +95,123 @@ pub fn unit_feature_names() -> Vec<String> {
     names
 }
 
-#[derive(Clone, Copy)]
+static MODEL: OnceLock<Option<Model>> = OnceLock::new();
+
+/// Position and view of a player at one simulation time update
+#[derive(Clone, Copy, Default)]
 struct Sample {
     tick: u32,
     pos: [f32; 3],
-    eye: [f32; 3],
     yaw: f32,
     pitch: f32,
-    ducking: bool,
+    /// Height of the eye above the origin (`view_height`)
+    eye_height: u8,
+}
+
+impl Sample {
+    #[inline(always)]
+    fn eye(&self) -> V3 {
+        [f64::from(self.pos[0]), f64::from(self.pos[1]), f64::from(self.pos[2] + f32::from(self.eye_height))]
+    }
+
+    #[inline(always)]
+    fn ducking(&self) -> bool {
+        self.eye_height == DUCKING_EYE_HEIGHT
+    }
+}
+
+/// The samples of one player of the last `HISTORY_TICKS`, usually one every few ticks but more than one per tick when
+/// the recorder stalled.
+///
+/// Older samples go away when the player gets a new one. Nothing reads them in between, so they are only dropped when
+/// their slot is needed or the history is read (`trim`); that saves touching the oldest sample every tick.
+#[derive(Default)]
+struct History {
+    /// Ring buffer, a power of two long once used
+    slots: Vec<Sample>,
+    /// Number of samples ever pushed; the newest one is in slot `end - 1`
+    end: usize,
+    len: usize,
+    newest_tick: u32,
+    /// The demo tick ran backwards: from then on samples have to be dropped at every push
+    unordered: bool,
+}
+
+impl History {
+    #[inline(always)]
+    fn push(&mut self, sample: Sample) {
+        if sample.tick < self.newest_tick {
+            self.trim();
+            self.unordered = true;
+        }
+        self.newest_tick = sample.tick;
+        if self.unordered {
+            self.trim();
+        }
+        if self.len == self.slots.len() {
+            self.make_room();
+        }
+        let mask = self.slots.len() - 1;
+        self.slots[self.end & mask] = sample;
+        self.end += 1;
+        self.len += 1;
+    }
+
+    /// The ring is full: drops the oldest sample, or grows when it isn't old enough yet.
+    #[inline]
+    fn make_room(&mut self) {
+        let mask = self.slots.len().wrapping_sub(1);
+        if self.len > 0 && self.slots[self.end.wrapping_sub(self.len) & mask].tick + HISTORY_TICKS < self.newest_tick {
+            self.len -= 1;
+        } else {
+            let (older, newer) = self.parts();
+            let mut slots = Vec::with_capacity((self.len * 2).max(256));
+            slots.extend_from_slice(older);
+            slots.extend_from_slice(newer);
+            self.end = self.len;
+            slots.resize(slots.capacity().next_power_of_two(), Sample::default());
+            self.slots = slots;
+        }
+    }
+
+    /// Drops the samples that are too old at the newest one
+    fn trim(&mut self) {
+        let mask = self.slots.len().wrapping_sub(1);
+        while self.len > 0 && self.slots[self.end.wrapping_sub(self.len) & mask].tick + HISTORY_TICKS < self.newest_tick {
+            self.len -= 1;
+        }
+    }
+
+    /// The samples in order, as two slices
+    fn parts(&self) -> (&[Sample], &[Sample]) {
+        if self.len == 0 {
+            return (&[], &[]);
+        }
+        let mask = self.slots.len() - 1;
+        let from = (self.end - self.len) & mask;
+        let until = from + self.len;
+        match until <= self.slots.len() {
+            true => (&self.slots[from..until], &[]),
+            false => (&self.slots[from..], &self.slots[..until - self.slots.len()]),
+        }
+    }
+
+    /// Copies the samples with `from <= tick <= to`
+    fn copy_window(&self, from: u32, to: u32, window: &mut Vec<Sample>) {
+        window.clear();
+        let (older, newer) = self.parts();
+        for part in [older, newer] {
+            window.extend(part.iter().filter(|s| s.tick >= from && s.tick <= to));
+        }
+    }
 }
 
 struct PendingHit {
     tick: u32,
-    attacker: u64,
-    victim: u64,
+    attacker: u16,
+    victim: u16,
+    attacker_sid: u64,
+    victim_sid: u64,
     weapon: String,
     since_spawn: u32,
 }
@@ -132,66 +234,22 @@ pub struct UnitRecord {
     pub score: f32,
 }
 
-/// One LightGBM tree, flattened. Child index >= 0 is a node, < 0 is leaf `!index`.
 #[derive(Deserialize)]
-struct Tree {
-    feature: Vec<u16>,
-    threshold: Vec<f64>,
-    left: Vec<i32>,
-    right: Vec<i32>,
-    default_left: Vec<bool>,
-    /// 0 none (NaN -> 0), 1 zero, 2 NaN
-    missing: Vec<u8>,
-    leaf: Vec<f64>,
-}
-
-impl Tree {
-    fn predict(&self, x: &[f32]) -> f64 {
-        if self.feature.is_empty() {
-            return self.leaf.first().copied().unwrap_or(0.0);
-        }
-        let mut node = 0i32;
-        while node >= 0 {
-            let n = node as usize;
-            let mut v = f64::from(x[usize::from(self.feature[n])]);
-            let missing = self.missing[n];
-            let go_default = match missing {
-                2 => v.is_nan(),
-                1 => v.is_nan() || v.abs() <= 1e-35,
-                _ => false,
-            };
-            if missing != 2 && v.is_nan() {
-                v = 0.0;
-            }
-            let left = if go_default { self.default_left[n] } else { v <= self.threshold[n] };
-            node = if left { self.left[n] } else { self.right[n] };
-        }
-        self.leaf[!node as usize]
-    }
-}
-
-#[derive(Deserialize)]
-struct Booster {
-    features: Vec<String>,
-    trees: Vec<Tree>,
-}
-
-impl Booster {
-    fn probability(&self, x: &[f32]) -> f32 {
-        let raw: f64 = self.trees.iter().map(|t| t.predict(x)).sum();
-        (1.0 / (1.0 + (-raw).exp())) as f32
-    }
-}
-
-#[derive(Deserialize)]
-struct Model {
-    unit: Booster,
-    hit: Booster,
-    /// Evidence weighting (scripts/ml_aimbot_train.py `shrink`): the player score is pulled towards `prior` on the
-    /// logit scale by min(1, hits / full_hits), so a few aimbot-like hits cannot give a high score
+struct ModelJson {
+    unit: BoosterJson,
+    hit: BoosterJson,
     #[serde(default)]
     prior: Option<f64>,
     #[serde(default)]
+    full_hits: Option<f64>,
+}
+
+struct Model {
+    unit: Forest,
+    hit: Forest,
+    /// Evidence weighting (scripts/ml_aimbot_train.py `shrink`): the player score is pulled towards `prior` on the
+    /// logit scale by min(1, hits / full_hits), so a few aimbot-like hits cannot give a high score
+    prior: Option<f64>,
     full_hits: Option<f64>,
 }
 
@@ -212,9 +270,16 @@ impl Model {
 fn model() -> Option<&'static Model> {
     MODEL
         .get_or_init(|| {
-            let model: Model = serde_json::from_str(include_str!("../../../assets/ml_aimbot_model.json")).ok()?;
-            let hit_names: Vec<String> = HIT_FEATURES.iter().map(|s| s.to_string()).collect();
-            (model.unit.features == unit_feature_names() && model.hit.features == hit_names).then_some(model)
+            let json: ModelJson = serde_json::from_str(include_str!("../../../assets/ml_aimbot_model.json")).ok()?;
+            if json.unit.features != unit_feature_names() || json.hit.features != HIT_FEATURES {
+                return None;
+            }
+            Some(Model {
+                unit: Forest::new(&json.unit.trees, json.unit.features.len(), Compare::F64)?,
+                hit: Forest::new(&json.hit.trees, HIT_FEATURES.len(), Compare::F64)?,
+                prior: json.prior,
+                full_hits: json.full_hits,
+            })
         })
         .as_ref()
 }
@@ -255,211 +320,373 @@ pub fn is_hitscan(name: &str) -> bool {
     .any(|w| lw.contains(w))
 }
 
-fn view_height(player: &Player, ducking: bool) -> f32 {
+/// No standing class has this eye height
+const DUCKING_EYE_HEIGHT: u8 = 45;
+
+#[inline(always)]
+fn view_height(class: Class, ducking: bool) -> u8 {
     if ducking {
-        return 45.0;
+        return DUCKING_EYE_HEIGHT;
     }
-    match player.class_name() {
-        "scout" => 65.0,
-        "sniper" | "medic" | "heavy" | "spy" => 75.0,
-        _ => 68.0,
+    match class {
+        Class::Scout => 65,
+        Class::Sniper | Class::Medic | Class::Heavy | Class::Spy => 75,
+        _ => 68,
     }
 }
 
-fn player_sid(player: &Player) -> Option<u64> {
-    let info = player.info.as_ref()?;
-    SteamID::from_steam3(&info.steam_id).ok().map(u64::from)
+/// `resolve_recorder_sid` without parsing a SteamID every tick until the recorder is known
+fn recorder_sid(state: &CheatAnalyserState) -> Option<u64> {
+    if state.is_stv {
+        return None;
+    }
+    match state.local_entity {
+        Some(entity) => state
+            .fast
+            .player_index(entity)
+            .and_then(|index| state.fast.players.get(index))
+            .map(|fast| fast.sid)
+            .filter(|&sid| sid >= 76561197960265728),
+        None => resolve_recorder_sid(state),
+    }
 }
 
 type V3 = [f64; 3];
 
+#[inline(always)]
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+#[inline(always)]
 fn norm(a: V3) -> f64 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
 
+#[inline(always)]
+fn unit_vector(t: V3) -> V3 {
+    let l = norm(t).max(1e-9);
+    [t[0] / l, t[1] / l, t[2] / l]
+}
+
 /// Angle between two vectors in degrees, precise for tiny angles
+#[inline(always)]
 fn angle_between(a: V3, b: V3) -> f64 {
     let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     norm(c).atan2(d).to_degrees()
 }
 
-fn view_dir(yaw: f32, pitch: f32) -> V3 {
-    let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
-    [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
+/// Sine and cosine by angle in degrees. Networked angles repeat all the time.
+type Trig = Memo<(f64, f64)>;
+
+#[inline(always)]
+fn view_dir(yaw: f32, pitch: f32, trig: &mut Trig) -> V3 {
+    let sin_cos = |degrees: f32| {
+        let radians = f64::from(degrees).to_radians();
+        (radians.sin(), radians.cos())
+    };
+    let (yaw_sin, yaw_cos) = trig.get(yaw, sin_cos);
+    let (pitch_sin, pitch_cos) = trig.get(pitch, sin_cos);
+    [pitch_cos * yaw_cos, pitch_cos * yaw_sin, -pitch_sin]
 }
 
-/// Linear interpolation quantile of the non-NaN values (pandas' default), NaN when there are none
-fn quantile(values: &mut Vec<f64>, q: f64) -> f64 {
-    values.retain(|v| !v.is_nan());
+/// Linear interpolation quantile (pandas' default) of sorted values without NaN, NaN when there are none
+fn sorted_quantile(values: &[f64], q: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pos = q * (values.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     values[lo] + (values[hi] - values[lo]) * (pos - lo as f64)
 }
 
-fn median(values: &[f64]) -> f64 {
-    quantile(&mut values.to_vec(), 0.5)
+/// Sorts the non-NaN values into `sorted`
+fn sort_values(values: impl Iterator<Item = f64>, sorted: &mut Vec<f64>) {
+    sorted.clear();
+    sorted.extend(values.filter(|v| !v.is_nan()));
+    sorted.sort_unstable_by(f64::total_cmp);
+}
+
+fn median(values: &[f64], sorted: &mut Vec<f64>) -> f64 {
+    sort_values(values.iter().copied(), sorted);
+    sorted_quantile(sorted, 0.5)
 }
 
 /// Aim error (degrees) from `eye` along `d` to the victim's body column at `v`, and the aimed point relative to the eye
+#[inline(always)]
 fn column_error(eye: V3, d: V3, v: &Sample) -> (f64, V3) {
     let vpos = v.pos.map(f64::from);
-    let top = if v.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING } as f64;
+    let top = f64::from(if v.ducking() { BODY_TOP_DUCKING } else { BODY_TOP_STANDING });
     let rel = sub(vpos, eye);
     let dh = (rel[0] * rel[0] + rel[1] * rel[1]).sqrt();
     let dxy = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-6);
     let aim_z = eye[2] + d[2] / dxy * dh;
-    let tz = aim_z.clamp(vpos[2] + f64::from(BODY_BOTTOM), vpos[2] + top);
-    let t = [vpos[0] - eye[0], vpos[1] - eye[1], tz - eye[2]];
+    // like `clamp`, which panics when the position is NaN
+    let (lowest, highest) = (vpos[2] + f64::from(BODY_BOTTOM), vpos[2] + top);
+    let tz = if aim_z < lowest {
+        lowest
+    } else if aim_z > highest {
+        highest
+    } else {
+        aim_z
+    };
+    let t = [rel[0], rel[1], tz - eye[2]];
     (angle_between(d, t), t)
 }
 
-/// The victim sample at `q` ticks relative to the hit (the last one at or before it)
-fn victim_at<'v>(vic: &'v [Sample], vdt: &[i64], q: i64) -> &'v Sample {
-    &vic[vdt.partition_point(|&t| t <= q).saturating_sub(1)]
+/// Finds the victim sample at a tick (the last one at or before it). Consecutive lookups are close together, so each
+/// starts at the previous one.
+struct VictimCursor<'v> {
+    samples: &'v [Sample],
+    /// False when the demo tick ran backwards within the window
+    sorted: bool,
+    index: usize,
+}
+
+impl<'v> VictimCursor<'v> {
+    /// `samples` must not be empty
+    fn new(samples: &'v [Sample]) -> Self {
+        VictimCursor { samples, sorted: samples.is_sorted_by_key(|s| s.tick), index: samples.len() - 1 }
+    }
+
+    #[inline(always)]
+    fn seek(&mut self, tick: i64) -> usize {
+        if self.sorted {
+            while self.index > 0 && i64::from(self.samples[self.index].tick) > tick {
+                self.index -= 1;
+            }
+            while self.index + 1 < self.samples.len() && i64::from(self.samples[self.index + 1].tick) <= tick {
+                self.index += 1;
+            }
+        } else {
+            self.index = self.samples.partition_point(|s| i64::from(s.tick) <= tick).saturating_sub(1);
+        }
+        self.index
+    }
+}
+
+/// Reused buffers of the feature code
+struct Scratch {
+    /// Attacker and victim samples of the window that is evaluated
+    att: Vec<Sample>,
+    vic: Vec<Sample>,
+    dirs: Vec<V3>,
+    err: Vec<f64>,
+    tgt: Vec<V3>,
+    values: Vec<f64>,
+    sorted: Vec<f64>,
+    trig: Trig,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Scratch {
+            att: Vec::new(),
+            vic: Vec::new(),
+            dirs: Vec::new(),
+            err: Vec::new(),
+            tgt: Vec::new(),
+            values: Vec::new(),
+            sorted: Vec::new(),
+            trig: Memo::new(11),
+        }
+    }
+}
+
+/// Ticks from sample `i` to the next one
+#[inline(always)]
+fn gap(samples: &[Sample], i: usize) -> f64 {
+    (i64::from(samples[i + 1].tick) - i64::from(samples[i].tick)).max(1) as f64
+}
+
+/// Whether the median tick gap between the (at least two) samples is above `MAX_SAMPLE_GAP`. The gaps are whole
+/// numbers, so they are counted instead of sorted; how long the longest ones are makes no difference.
+fn too_sparse(samples: &[Sample]) -> bool {
+    let mut counts = [0usize; 16];
+    for i in 0..samples.len() - 1 {
+        counts[(gap(samples, i) as usize).min(15)] += 1;
+    }
+    let total = samples.len() - 1;
+    let nth = |n: usize| {
+        let mut seen = 0;
+        counts.iter().position(|&count| {
+            seen += count;
+            seen > n
+        })
+    };
+    match (nth((total - 1) / 2), nth(total / 2)) {
+        (Some(a), Some(b)) => (a + b) as f32 / 2.0 > MAX_SAMPLE_GAP,
+        _ => true,
+    }
 }
 
 /// Near-hit features of one hit (the first `NEAR` of `HIT_FEATURES`, then `dist` and `lag`) from the attacker's eye
-/// samples and the victim's position samples, or `None` when the window is unusable. The attacker samples are ordered
-/// by tick, `hit_tick` is the hurt tick.
-fn hit_features(att: &[Sample], vic: &[Sample], hit_tick: u32) -> Option<[f32; NEAR + 2]> {
-    let n = att.len();
-    let adt: Vec<i64> = att.iter().map(|s| i64::from(s.tick) - i64::from(hit_tick)).collect();
-    let h = adt.iter().rposition(|&t| t <= 0)?;
-    if h < 4 || vic.len() < 4 {
+/// samples and the victim's position samples (`scratch.att`, `scratch.vic`), or `None` when the window is unusable.
+/// The attacker samples are ordered by tick, `hit_tick` is the hurt tick.
+fn hit_features(scratch: &mut Scratch, hit_tick: u32) -> Option<[f32; NEAR + 2]> {
+    let Scratch { att, vic, dirs, err, tgt, values, sorted, trig } = scratch;
+    let h = att.iter().rposition(|s| s.tick <= hit_tick)?;
+    if h < 4 || vic.len() < 4 || too_sparse(att) {
         return None;
     }
-    let vdt: Vec<i64> = vic.iter().map(|s| i64::from(s.tick) - i64::from(hit_tick)).collect();
-    let dirs: Vec<V3> = att.iter().map(|s| view_dir(s.yaw, s.pitch)).collect();
-    let eyes: Vec<V3> = att.iter().map(|s| s.eye.map(f64::from)).collect();
+    // no feature looks further than 3 samples after the hit
+    let n = att.len().min(h + 4);
+    dirs.clear();
+    dirs.extend(att[..n].iter().map(|s| view_dir(s.yaw, s.pitch, trig)));
+    let rel = |i: usize| i64::from(att[i].tick) - i64::from(hit_tick);
 
-    // aim error to the victim's body column for every lag and sample
-    let mut err = vec![vec![0.0f64; n]; MAX_LAG + 1];
-    let mut tgt = vec![vec![[0.0f64; 3]; n]; MAX_LAG + 1];
-    for lag in 0..=MAX_LAG {
-        for i in 0..n {
-            let (e, t) = column_error(eyes[i], dirs[i], victim_at(vic, &vdt, adt[i] - lag as i64));
-            err[lag][i] = e;
-            tgt[lag][i] = t;
+    // best lag: smallest mean aim error over the samples leading into the hit
+    let mut cursor = VictimCursor::new(vic);
+    let mut means = [0.0f64; MAX_LAG + 1];
+    let lo = h.saturating_sub(3);
+    for i in lo..=h {
+        let eye = att[i].eye();
+        let (mut last_index, mut last_error) = (usize::MAX, 0.0);
+        for (lag, mean) in means.iter_mut().enumerate() {
+            let index = cursor.seek(i64::from(att[i].tick) - lag as i64);
+            // the same victim sample covers several lags
+            if index != last_index {
+                last_index = index;
+                last_error = column_error(eye, dirs[i], &vic[index]).0;
+            }
+            *mean += last_error;
         }
     }
-    // best lag: smallest mean error over the samples leading into the hit
-    let lo = h.saturating_sub(3);
-    let means: Vec<f64> = err.iter().map(|e| e[lo..=h].iter().sum::<f64>() / (h + 1 - lo) as f64).collect();
-    let k = (0..=MAX_LAG).min_by(|&a, &b| means[a].partial_cmp(&means[b]).unwrap()).unwrap();
-    let best_lag_gain = means.iter().cloned().fold(f64::MIN, f64::max) - means[k];
-    let e = &err[k];
-    let dist = norm(tgt[k][h]);
-    if dist < 1.0 {
+    for mean in &mut means {
+        *mean /= (h + 1 - lo) as f64;
+    }
+    let k = (1..=MAX_LAG).fold(0, |best, lag| if means[lag] < means[best] { lag } else { best });
+    let best_lag_gain = means.iter().copied().fold(f64::MIN, f64::max) - means[k];
+
+    // aim error to the victim's body column for every sample at that lag
+    err.clear();
+    tgt.clear();
+    for i in 0..n {
+        let index = cursor.seek(i64::from(att[i].tick) - k as i64);
+        let (e, t) = column_error(att[i].eye(), dirs[i], &vic[index]);
+        err.push(e);
+        tgt.push(t);
+    }
+    let e = &err[..];
+    let dist = norm(tgt[h]);
+    if dist < 1.0 || dist < f64::from(MIN_DISTANCE) {
         return None;
     }
     let ang_size = f64::from(BODY_HALF_WIDTH).atan2(dist).to_degrees();
 
-    let gaps: Vec<f64> = adt.windows(2).map(|w| (w[1] - w[0]).max(1) as f64).collect();
-    let rate: Vec<f64> = (0..n - 1).map(|i| angle_between(dirs[i + 1], dirs[i]) / gaps[i]).collect();
-    let tdir: Vec<V3> = tgt[k].iter().map(|t| {
-        let l = norm(*t).max(1e-9);
-        [t[0] / l, t[1] / l, t[2] / l]
-    }).collect();
-    let tsteps: Vec<f64> = (0..n - 1).map(|i| angle_between(tdir[i + 1], tdir[i]) / gaps[i]).collect();
-    // view motion not explained by the target's motion
-    let resid: Vec<f64> = (0..n - 1)
-        .map(|i| {
-            let dv = sub(dirs[i + 1], dirs[i]);
-            let dt = sub(tdir[i + 1], tdir[i]);
-            norm(sub(dv, dt)).to_degrees() / gaps[i]
-        })
-        .collect();
-
-    let at = |arr: &[f64], i: isize| if i >= 0 && (i as usize) < arr.len() { arr[i as usize] } else { f64::NAN };
-    let hi = h as isize;
-    let pre = &rate[h.saturating_sub(12)..h - 1];
-    let pre_med = if pre.is_empty() { f64::NAN } else { median(pre) };
-    let step_hit = rate[h - 1];
-    let max_step_10 = rate[h.saturating_sub(10)..h].iter().cloned().fold(f64::MIN, f64::max);
-    let post = &rate[h.min(rate.len())..(h + 3).min(rate.len())];
-    let post_step = if post.is_empty() { f64::NAN } else { post.iter().cloned().fold(f64::MIN, f64::max) };
-    // time on target before the hit
-    let on_limit = ang_size.max(1.0);
-    let mut i = hi;
-    while i >= 0 && e[i as usize] <= on_limit {
-        i -= 1;
+    // view steps around the hit in degrees per tick, `rates[0]` is the step after sample `first`
+    let first = h.saturating_sub(12);
+    let mut rates = [0.0f64; 15];
+    for i in first..n - 1 {
+        rates[i - first] = angle_between(dirs[i + 1], dirs[i]) / gap(att, i);
     }
-    let t_on = if i < hi { (adt[h] - adt[(i + 1) as usize]) as f64 } else { 0.0 };
-    let pre_err_max = e[..((i + 1).max(1) as usize)].iter().cloned().fold(f64::MIN, f64::max);
+    let steps = |from: usize, to: usize| &rates[from - first..to - first];
+    let largest = |values: &[f64]| values.iter().copied().fold(f64::MIN, f64::max);
+    let before = |offset: usize| if h >= offset { e[h - offset] } else { f64::NAN };
+    let after = |offset: usize| e.get(h + offset).copied().unwrap_or(f64::NAN);
+
+    let pre_med = median(steps(first, h - 1), sorted);
+    let step_hit = rates[h - 1 - first];
+    let max_step_10 = largest(steps(h.saturating_sub(10), h));
+    let post = steps(h, n - 1);
+    let post_step = if post.is_empty() { f64::NAN } else { largest(post) };
+    // time on target before the hit: `on` is the first sample of the run on it, `h + 1` when the hit is off target
+    let on_limit = ang_size.max(1.0);
+    let mut on = h + 1;
+    while on > 0 && e[on - 1] <= on_limit {
+        on -= 1;
+    }
+    let t_on = if on <= h { (rel(h) - rel(on)) as f64 } else { 0.0 };
+    let pre_err_max = largest(&e[..on.max(1)]);
     // second difference of the view around the hit
-    let w = &dirs[h.saturating_sub(8)..(h + 4).min(n)];
+    let w = &dirs[h.saturating_sub(8)..];
     let jerk = if w.len() >= 3 {
-        (0..w.len() - 2)
-            .map(|j| norm([w[j + 2][0] - 2.0 * w[j + 1][0] + w[j][0], w[j + 2][1] - 2.0 * w[j + 1][1] + w[j][1],
-                w[j + 2][2] - 2.0 * w[j + 1][2] + w[j][2]]).to_degrees())
+        w.windows(3)
+            .map(|w| {
+                norm([
+                    w[2][0] - 2.0 * w[1][0] + w[0][0],
+                    w[2][1] - 2.0 * w[1][1] + w[0][1],
+                    w[2][2] - 2.0 * w[1][2] + w[0][2],
+                ])
+                .to_degrees()
+            })
             .fold(f64::MIN, f64::max)
     } else {
         f64::NAN
     };
-    let tw = h.saturating_sub(10)..h;
-    let trk_resid = median(&resid[tw.clone()]);
-    let trk_tgt = median(&tsteps[tw]);
+    // target motion and the view motion not explained by it
+    let tracked = h.saturating_sub(10);
+    let (mut resid, mut tsteps) = ([0.0f64; 10], [0.0f64; 10]);
+    let mut from = unit_vector(tgt[tracked]);
+    for i in tracked..h {
+        let to = unit_vector(tgt[i + 1]);
+        let g = gap(att, i);
+        tsteps[i - tracked] = angle_between(to, from) / g;
+        resid[i - tracked] = norm(sub(sub(dirs[i + 1], dirs[i]), sub(to, from))).to_degrees() / g;
+        from = to;
+    }
+    let trk_resid = median(&resid[..h - tracked], sorted);
+    let trk_tgt = median(&tsteps[..h - tracked], sorted);
 
     // approach shape: from the largest error in the ~30 ticks before acquisition down to it
-    let acq = ((i + 1) as usize).min(h);
-    let a0 = adt.partition_point(|&t| t < adt[acq] - 30);
-    let seg_lo = if acq > a0 {
+    let acq = on.min(h);
+    let approach_from = rel(acq) - 30;
+    let a0 = att.partition_point(|s| i64::from(s.tick) - i64::from(hit_tick) < approach_from);
+    let mut seg_lo = acq;
+    if acq > a0 {
         // first index of the largest error
-        (a0..=acq).max_by(|&x, &y| e[x].partial_cmp(&e[y]).unwrap().then(y.cmp(&x))).unwrap()
-    } else {
-        acq
-    };
+        seg_lo = a0;
+        for i in a0 + 1..=acq {
+            if e[i] > e[seg_lo] {
+                seg_lo = i;
+            }
+        }
+    }
     let es = &e[seg_lo..=acq];
-    let ts = &adt[seg_lo..=acq];
-    let appr_len = (ts[ts.len() - 1] - ts[0]) as f64;
+    let appr_len = (rel(acq) - rel(seg_lo)) as f64;
     let appr_drop = es[0] - es[es.len() - 1];
     let (mut ratio_med, mut ratio_mad, mut mono, mut step_cv) = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     if es.len() >= 4 && es[0] >= 2.0 {
-        let dts: Vec<f64> = ts.windows(2).map(|w| (w[1] - w[0]).max(1) as f64).collect();
-        let r: Vec<f64> = (0..es.len() - 1)
-            .filter(|&j| es[j] > 0.5)
-            .map(|j| (es[j + 1].max(1e-3) / es[j].max(1e-3)).powf(1.0 / dts[j]))
-            .collect();
-        if r.len() >= 3 {
-            let dsteps: Vec<f64> = (0..es.len() - 1).map(|j| -(es[j + 1] - es[j]) / dts[j]).collect();
-            ratio_med = median(&r);
-            let dev: Vec<f64> = r.iter().map(|x| (x - ratio_med).abs()).collect();
-            ratio_mad = median(&dev);
-            mono = (0..es.len() - 1).filter(|&j| es[j + 1] < es[j]).count() as f64 / (es.len() - 1) as f64;
-            let mean = dsteps.iter().sum::<f64>() / dsteps.len() as f64;
-            let std = (dsteps.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / dsteps.len() as f64).sqrt();
+        let count = es.len() - 1;
+        values.clear();
+        values.extend(
+            (0..count)
+                .filter(|&j| es[j] > 0.5)
+                .map(|j| (es[j + 1].max(1e-3) / es[j].max(1e-3)).powf(1.0 / gap(att, seg_lo + j))),
+        );
+        if values.len() >= 3 {
+            ratio_med = median(values, sorted);
+            for r in values.iter_mut() {
+                *r = (*r - ratio_med).abs();
+            }
+            ratio_mad = median(values, sorted);
+            mono = (0..count).filter(|&j| es[j + 1] < es[j]).count() as f64 / count as f64;
+            values.clear();
+            values.extend((0..count).map(|j| -(es[j + 1] - es[j]) / gap(att, seg_lo + j)));
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let std = (values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt();
             step_cv = std / mean.abs().max(0.05);
         }
     }
     let stillness = if pre_med.is_nan() { f64::NAN } else { step_hit / pre_med.max(f64::from(MIN_STEP)) };
     let post_ratio = post_step / step_hit.max(f64::from(MIN_STEP));
     let trk_ratio = trk_resid / trk_tgt.max(0.05);
-    if gaps.is_empty() || median(&gaps) > f64::from(MAX_SAMPLE_GAP) || dist < f64::from(MIN_DISTANCE) {
-        return None;
-    }
     let f = [
-        e[h], e[h] / ang_size, e[h].to_radians() * dist, at(e, hi - 1), at(e, hi - 2), at(e, hi - 4), at(e, hi - 8),
-        at(e, hi + 1), at(e, hi + 2), at(e, hi + 3), best_lag_gain, step_hit, pre_med, stillness, max_step_10,
+        e[h], e[h] / ang_size, e[h].to_radians() * dist, before(1), before(2), before(4), before(8),
+        after(1), after(2), after(3), best_lag_gain, step_hit, pre_med, stillness, max_step_10,
         post_step, post_ratio, t_on, pre_err_max, jerk, trk_resid, trk_tgt, trk_ratio, appr_len, appr_drop,
         ratio_med, ratio_mad, mono, step_cv, dist, k as f64,
     ];
     Some(f.map(|x| x as f32))
 }
 
-/// How the aim got onto the target, in the order of `HIT_FEATURES[NEAR..AGGREGATED]`, on the long window at the hit's
-/// lag `k`. The hold is the last run of samples within `ACQ_EXIT` times the on-target limit (`max(ang_size, 1°)`) that
-/// lasts until the hit; the acquisition is its first sample on the target, the acquiring update the step into it. All
-/// NaN when the aim is not on target at the hit, or already held at the start of the window.
+/// How the aim got onto the target, in the order of `HIT_FEATURES[NEAR..AGGREGATED]`, on the long window
+/// (`scratch.att`, `scratch.vic`) at the hit's lag `k`. The hold is the last run of samples within `ACQ_EXIT` times the
+/// on-target limit (`max(ang_size, 1°)`) that lasts until the hit; the acquisition is its first sample on the target,
+/// the acquiring update the step into it. All NaN when the aim is not on target at the hit, or already held at the
+/// start of the window.
 /// - `acq_from`: the largest error in the `ACQ_FROM_TICKS` before the acquisition (the approach starts there)
 /// - `acq_step`: the largest view step of one update in the approach, degrees per tick
 /// - `acq_frac`: the largest share of `acq_from` that one update of the approach removed (an aimbot snap: ~1)
@@ -467,62 +694,75 @@ fn hit_features(att: &[Sample], vic: &[Sample], hit_tick: u32) -> Option<[f32; N
 /// - `acq_t`: ticks from the acquisition to the hit
 /// - `hold_err_rel`: median error from the acquisition to the hit, in units of the target's angular size
 /// - `hold_resid`: median view motion not explained by the target's motion during the hold, degrees per tick
-fn acquisition_features(att: &[Sample], vic: &[Sample], hit_tick: u32, k: usize, ang_size: f64) -> [f32; ACQ] {
+fn acquisition_features(scratch: &mut Scratch, hit_tick: u32, k: usize, ang_size: f64) -> [f32; ACQ] {
     let nan = [f32::NAN; ACQ];
-    let adt: Vec<i64> = att.iter().map(|s| i64::from(s.tick) - i64::from(hit_tick)).collect();
-    let Some(h) = adt.iter().rposition(|&t| t <= 0) else { return nan };
+    let Scratch { att, vic, dirs, err, tgt, values, sorted, trig } = scratch;
+    let Some(h) = att.iter().rposition(|s| s.tick <= hit_tick) else { return nan };
     if vic.is_empty() {
         return nan;
     }
-    let vdt: Vec<i64> = vic.iter().map(|s| i64::from(s.tick) - i64::from(hit_tick)).collect();
-    let dirs: Vec<V3> = att.iter().map(|s| view_dir(s.yaw, s.pitch)).collect();
-    let (e, tgt): (Vec<f64>, Vec<V3>) =
-        (0..=h).map(|i| column_error(att[i].eye.map(f64::from), dirs[i], victim_at(vic, &vdt, adt[i] - k as i64))).unzip();
+    // filled from the hit backwards and only as far as needed: most holds are short
+    for buffer in [&mut *dirs, &mut *tgt] {
+        buffer.clear();
+        buffer.resize(h + 1, [0.0; 3]);
+    }
+    err.clear();
+    err.resize(h + 1, 0.0);
+    let mut cursor = VictimCursor::new(vic);
+    let mut compute = |i: usize, err: &mut [f64]| {
+        dirs[i] = view_dir(att[i].yaw, att[i].pitch, trig);
+        let index = cursor.seek(i64::from(att[i].tick) - k as i64);
+        (err[i], tgt[i]) = column_error(att[i].eye(), dirs[i], &vic[index]);
+        err[i]
+    };
     let on_limit = ang_size.max(1.0);
-    if e[h] > on_limit {
+    if compute(h, err) > on_limit {
         return nan;
     }
-    let Some(left) = (0..h).rev().find(|&i| e[i] > ACQ_EXIT * on_limit) else { return nan };
-    let Some(acq) = (left + 1..=h).find(|&i| e[i] <= on_limit) else { return nan };
+    let Some(left) = (0..h).rev().find(|&i| compute(i, err) > ACQ_EXIT * on_limit) else { return nan };
+    let Some(acq) = (left + 1..=h).find(|&i| err[i] <= on_limit) else { return nan };
     // the approach: from the (first) largest error in the ticks before the acquisition to it
-    let a0 = (0..acq).find(|&i| adt[i] >= adt[acq] - ACQ_FROM_TICKS).unwrap_or(acq - 1);
+    let from_tick = i64::from(att[acq].tick) - ACQ_FROM_TICKS;
+    let a0 = (0..acq).find(|&i| i64::from(att[i].tick) >= from_tick).unwrap_or(acq - 1);
+    for i in (a0..left).rev() {
+        compute(i, err);
+    }
+    let e = &err[..];
     let j = (a0..acq).fold(acq - 1, |b, i| if e[i] > e[b] || (e[i] == e[b] && i < b) { i } else { b });
     let from = e[j];
     let (mut step, mut frac) = (0.0f64, 0.0f64);
     for i in j..acq {
-        let gap = (adt[i + 1] - adt[i]).max(1) as f64;
-        step = step.max(angle_between(dirs[i + 1], dirs[i]) / gap);
+        step = step.max(angle_between(dirs[i + 1], dirs[i]) / gap(att, i));
         frac = frac.max((e[i] - e[i + 1]) / from.max(1e-6));
     }
-    let unit = |t: V3| {
-        let l = norm(t).max(1e-9);
-        [t[0] / l, t[1] / l, t[2] / l]
-    };
-    let resid: Vec<f64> = (acq..h)
-        .map(|i| {
-            let g = (adt[i + 1] - adt[i]).max(1) as f64;
-            norm(sub(sub(dirs[i + 1], dirs[i]), sub(unit(tgt[i + 1]), unit(tgt[i])))).to_degrees() / g
-        })
-        .collect();
+    // view motion not explained by the target's motion
+    values.clear();
+    let mut previous = unit_vector(tgt[acq]);
+    for i in acq..h {
+        let next = unit_vector(tgt[i + 1]);
+        values.push(norm(sub(sub(dirs[i + 1], dirs[i]), sub(next, previous))).to_degrees() / gap(att, i));
+        previous = next;
+    }
     let f = [
         from,
         step,
         frac,
         e[acq] / ang_size,
-        (adt[h] - adt[acq]) as f64,
-        median(&e[acq..=h]) / ang_size,
-        if resid.is_empty() { f64::NAN } else { median(&resid) },
+        (i64::from(att[h].tick) - i64::from(att[acq].tick)) as f64,
+        median(&e[acq..=h], sorted) / ang_size,
+        // NaN when the acquisition is the hit itself
+        median(values, sorted),
     ];
     f.map(|x| x as f32)
 }
 
 /// Player features from the player's hit features (see `unit_feature_names`)
-fn unit_features(hits: &[&HitRecord]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(AGGREGATED * 3 + 2);
-    for q in [0.5, 0.1, 0.9] {
-        for f in 0..AGGREGATED {
-            let mut col: Vec<f64> = hits.iter().map(|h| f64::from(h.features[f])).collect();
-            out.push(quantile(&mut col, q) as f32);
+fn unit_features(hits: &[&HitRecord], sorted: &mut Vec<f64>) -> Vec<f32> {
+    let mut out = vec![0.0; AGGREGATED * 3];
+    for f in 0..AGGREGATED {
+        sort_values(hits.iter().map(|h| f64::from(h.features[f])), sorted);
+        for (i, q) in [0.5, 0.1, 0.9].into_iter().enumerate() {
+            out[i * AGGREGATED + f] = sorted_quantile(sorted, q) as f32;
         }
     }
     let n = hits.len() as f32;
@@ -535,14 +775,21 @@ fn unit_features(hits: &[&HitRecord]) -> Vec<f32> {
     out
 }
 
+/// What is kept of every player
+#[derive(Default)]
+struct Track {
+    last_sim: Option<i64>,
+    last_hit: Option<u32>,
+    history: History,
+}
+
 pub struct MlAimbot {
     params: Parameters,
-    jg: JankGuard,
-    history: FxHashMap<u64, VecDeque<Sample>>,
-    last_sim: FxHashMap<u64, i64>,
-    last_hit: FxHashMap<u64, u32>,
+    tracks: PerPlayer<Track>,
     pending: Vec<PendingHit>,
     recorder: Option<u64>,
+    hitscan: WeaponMap<bool>,
+    scratch: Scratch,
     /// Usable hits of the demo, in hit order
     pub hits: Vec<HitRecord>,
     /// Players with enough hits, filled by `finish`
@@ -564,12 +811,11 @@ impl MlAimbot {
                 ("min_hits".to_string(), Parameter::Int(5)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),
-            jg: JankGuard::default(),
-            history: FxHashMap::default(),
-            last_sim: FxHashMap::default(),
-            last_hit: FxHashMap::default(),
+            tracks: PerPlayer::default(),
             pending: Vec::new(),
             recorder: None,
+            hitscan: WeaponMap::default(),
+            scratch: Scratch::default(),
             hits: Vec::new(),
             units: Vec::new(),
         }
@@ -589,38 +835,49 @@ impl MlAimbot {
                 continue;
             }
             let hit = self.pending.swap_remove(i);
-            let (Some(a), Some(v)) = (self.history.get(&hit.attacker), self.history.get(&hit.victim)) else { continue };
-            let lo = hit.tick.saturating_sub(WINDOW_BEFORE);
-            let hi = hit.tick + WINDOW_AFTER;
-            let att: Vec<Sample> = a.iter().filter(|s| s.tick >= lo && s.tick <= hi).copied().collect();
-            if att.len() < MIN_WINDOW_SAMPLES || hit.since_spawn < MIN_SINCE_SPAWN {
-                continue;
-            }
-            let vic: Vec<Sample> = v.iter().filter(|s| s.tick + MAX_LAG as u32 >= lo && s.tick <= hi).copied().collect();
-            if let Some(near) = hit_features(&att, &vic, hit.tick) {
-                // the acquisition window starts after the attacker's spawn or teleport
-                let acq_lo = hit.tick.saturating_sub(ACQ_WINDOW_BEFORE.min(hit.since_spawn));
-                let att_long: Vec<Sample> = a.iter().filter(|s| s.tick >= acq_lo && s.tick <= hi).copied().collect();
-                let vic_long: Vec<Sample> =
-                    v.iter().filter(|s| s.tick + MAX_LAG as u32 >= acq_lo && s.tick <= hi).copied().collect();
-                let k = near[NEAR + 1] as usize;
-                let ang_size = f64::from(BODY_HALF_WIDTH).atan2(f64::from(near[NEAR])).to_degrees();
-                let acq = acquisition_features(&att_long, &vic_long, hit.tick, k, ang_size);
-                let mut features = [f32::NAN; HIT_FEATURES.len()];
-                features[..NEAR].copy_from_slice(&near[..NEAR]);
-                features[NEAR..AGGREGATED].copy_from_slice(&acq);
-                features[IDX_DIST] = near[NEAR];
-                features[IDX_LAG] = near[NEAR + 1];
+            if let Some(features) = self.features(&hit) {
                 self.hits.push(HitRecord {
                     tick: hit.tick,
-                    attacker: hit.attacker,
-                    victim: hit.victim,
+                    attacker: hit.attacker_sid,
+                    victim: hit.victim_sid,
                     weapon: hit.weapon,
                     features,
                     score: f32::NAN,
                 });
             }
         }
+    }
+
+    /// `HIT_FEATURES` of a hit, `None` when its window is unusable
+    fn features(&mut self, hit: &PendingHit) -> Option<[f32; HIT_FEATURES.len()]> {
+        if hit.since_spawn < MIN_SINCE_SPAWN {
+            return None;
+        }
+        self.tracks.entry(hit.attacker).history.trim();
+        self.tracks.entry(hit.victim).history.trim();
+        let (a, v) = (&self.tracks.get(hit.attacker)?.history, &self.tracks.get(hit.victim)?.history);
+        let scratch = &mut self.scratch;
+        let lo = hit.tick.saturating_sub(WINDOW_BEFORE);
+        let hi = hit.tick + WINDOW_AFTER;
+        a.copy_window(lo, hi, &mut scratch.att);
+        if scratch.att.len() < MIN_WINDOW_SAMPLES {
+            return None;
+        }
+        v.copy_window(lo.saturating_sub(MAX_LAG as u32), hi, &mut scratch.vic);
+        let near = hit_features(scratch, hit.tick)?;
+        // the acquisition window starts after the attacker's spawn or teleport
+        let acq_lo = hit.tick.saturating_sub(ACQ_WINDOW_BEFORE.min(hit.since_spawn));
+        a.copy_window(acq_lo, hi, &mut scratch.att);
+        v.copy_window(acq_lo.saturating_sub(MAX_LAG as u32), hi, &mut scratch.vic);
+        let k = near[NEAR + 1] as usize;
+        let ang_size = f64::from(BODY_HALF_WIDTH).atan2(f64::from(near[NEAR])).to_degrees();
+        let acq = acquisition_features(scratch, hit.tick, k, ang_size);
+        let mut features = [f32::NAN; HIT_FEATURES.len()];
+        features[..NEAR].copy_from_slice(&near[..NEAR]);
+        features[NEAR..AGGREGATED].copy_from_slice(&acq);
+        features[IDX_DIST] = near[NEAR];
+        features[IDX_LAG] = near[NEAR + 1];
+        Some(features)
     }
 }
 
@@ -648,11 +905,11 @@ impl<'a> CheatAlgorithm<'a> for MlAimbot {
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        let mut m = self.jg.handled_messages()?;
-        if !m.contains(&MessageType::GameEvent) {
-            m.push(MessageType::GameEvent);
-        }
-        Ok(m)
+        Ok(vec![MessageType::GameEvent])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(Vec::new())
     }
 
     fn init(&mut self) -> Result<(), Error> {
@@ -662,54 +919,64 @@ impl<'a> CheatAlgorithm<'a> for MlAimbot {
         Ok(())
     }
 
-    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, parser_state: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
+    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, _: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
         let Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(h), .. }) = message else { return Ok(vec![]) };
         let tick = u32::from(tick);
-        let (Some(a), Some(v)) = (state.get_id64_from_userid(h.attacker.into()), state.get_id64_from_userid(h.user_id.into())) else {
+        let (Some(a), Some(v)) = (state.fast.pid_of_userid(h.attacker), state.fast.pid_of_userid(h.user_id)) else {
             return Ok(vec![]);
         };
-        if a == v || a == 0 || Some(a) == self.recorder {
+        let (attacker_sid, victim_sid) = (state.fast.sid(a), state.fast.sid(v));
+        if a == v || attacker_sid == 0 || Some(attacker_sid) == self.recorder {
             return Ok(vec![]);
         }
-        let Some(ap) = state.players.iter().find(|p| player_sid(p) == Some(a) && p.state == PlayerState::Alive) else { return Ok(vec![]) };
-        let Some(vp) = state.players.iter().find(|p| player_sid(p) == Some(v)) else { return Ok(vec![]) };
-        if ap.team == vp.team || !ap.in_pvs {
+        let Some((ap, ap_fast)) = state.fast_players().find(|(p, fast)| fast.pid == a && p.state == PlayerState::Alive) else {
+            return Ok(vec![]);
+        };
+        let Some((vp, _)) = state.fast_players().find(|(_, fast)| fast.pid == v) else { return Ok(vec![]) };
+        if ap.team == vp.team || !ap.in_pvs || !self.hitscan.get(state, ap_fast.weapon, is_hitscan) {
             return Ok(vec![]);
         }
-        let weapon = state.get_player_weapon(ap);
-        if !is_hitscan(&weapon) || self.last_hit.get(&a).is_some_and(|&t| tick < t + MIN_HIT_SPACING) {
+        let last_hit = &mut self.tracks.entry(a).last_hit;
+        if last_hit.is_some_and(|t| tick < t + MIN_HIT_SPACING) {
             return Ok(vec![]);
         }
-        self.last_hit.insert(a, tick);
-        let since_spawn = self.jg.spawned(&a, tick).min(self.jg.teleported(&a, tick));
-        self.pending.push(PendingHit { tick, attacker: a, victim: v, weapon, since_spawn });
+        *last_hit = Some(tick);
+        let guard = &state.fast.guard;
+        self.pending.push(PendingHit {
+            tick,
+            attacker: a,
+            victim: v,
+            attacker_sid,
+            victim_sid,
+            weapon: state.weapon_name(ap_fast).to_string(),
+            since_spawn: guard.spawned(a, tick).min(guard.teleported(a, tick)),
+        });
         Ok(vec![])
     }
 
-    fn on_tick(&mut self, state: &CheatAnalyserState, _parser_state: &ParserState) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
+    fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
         if self.recorder.is_none() {
-            self.recorder = resolve_recorder_sid(state);
+            self.recorder = recorder_sid(state);
         }
         let tick = u32::from(state.tick);
-        for p in &state.players {
-            if !p.in_pvs || p.state != PlayerState::Alive {
+        for (p, fast) in state.fast_players() {
+            if !p.in_pvs || p.state != PlayerState::Alive || fast.pid == NO_PID {
                 continue;
             }
-            let Some(sid) = player_sid(p) else { continue };
-            let sim = state.sim_tick(p);
-            if self.last_sim.insert(sid, sim) == Some(sim) {
+            let sim = state.fast_sim_tick(p, fast);
+            let track = self.tracks.entry(fast.pid);
+            if track.last_sim == Some(sim) {
                 continue;
             }
+            track.last_sim = Some(sim);
             let ducking = p.flags & FL_DUCKING != 0;
-            let pos = [p.position.x, p.position.y, p.position.z];
-            let eye = [pos[0], pos[1], pos[2] + view_height(p, ducking)];
-            let h = self.history.entry(sid).or_default();
-            h.push_back(Sample { tick, pos, eye, yaw: p.view_angle, pitch: p.pitch_angle, ducking });
-            while h.front().is_some_and(|s| s.tick + HISTORY_TICKS < tick) {
-                h.pop_front();
-            }
+            track.history.push(Sample {
+                tick,
+                pos: [p.position.x, p.position.y, p.position.z],
+                yaw: p.view_angle,
+                pitch: p.pitch_angle,
+                eye_height: view_height(p.class, ducking),
+            });
         }
         if !self.pending.is_empty() {
             self.flush(tick, false);
@@ -723,27 +990,29 @@ impl<'a> CheatAlgorithm<'a> for MlAimbot {
         let min_hits = get_parameter_value::<i32>(&self.params, "min_hits").max(1) as usize;
         let max_detections = get_parameter_value::<i32>(&self.params, "max_detections").max(1) as usize;
         let model = model();
-        if let Some(m) = model {
-            for hit in &mut self.hits {
-                hit.score = m.hit.probability(&hit.features);
-            }
-        }
+        // Otherwise only the hits of reported players get a score
+        let score_all = keeps_training_data(&self.params);
         let mut players: Vec<u64> = self.hits.iter().map(|h| h.attacker).collect();
         players.sort_unstable();
         players.dedup();
         let mut detections = Vec::new();
         for player in players {
             let hits: Vec<&HitRecord> = self.hits.iter().filter(|h| h.attacker == player).collect();
-            if hits.len() < min_hits {
-                continue;
+            let hit_count = hits.len();
+            let mut reported = None;
+            if hit_count >= min_hits {
+                let features = unit_features(&hits, &mut self.scratch.sorted);
+                let score = model.map_or(f32::NAN, |m| m.player_score(&features, hit_count));
+                self.units.push(UnitRecord { player, n_hits: hit_count, features, score });
+                reported = (score >= min_score).then_some(score);
             }
-            let features = unit_features(&hits);
-            let score = model.map_or(f32::NAN, |m| m.player_score(&features, hits.len()));
-            self.units.push(UnitRecord { player, n_hits: hits.len(), features, score });
-            if !(score >= min_score) {
-                continue;
+            if let Some(m) = model.filter(|_| score_all || reported.is_some()) {
+                for hit in self.hits.iter_mut().filter(|h| h.attacker == player) {
+                    hit.score = m.hit.probability(&hit.features);
+                }
             }
-            let mut top = hits.clone();
+            let Some(score) = reported else { continue };
+            let mut top: Vec<&HitRecord> = self.hits.iter().filter(|h| h.attacker == player).collect();
             top.sort_by(|a, b| b.score.total_cmp(&a.score));
             for h in top.into_iter().take(max_detections) {
                 let f = &h.features;
@@ -754,7 +1023,7 @@ impl<'a> CheatAlgorithm<'a> for MlAimbot {
                     data: json!({
                         "score": score,
                         "hit_score": h.score,
-                        "hits": hits.len(),
+                        "hits": hit_count,
                         "weapon": h.weapon,
                         "target": h.victim,
                         "distance": f[IDX_DIST].round(),
@@ -778,20 +1047,24 @@ mod tests {
     use super::*;
 
     fn sample(tick: u32, yaw: f32) -> Sample {
-        Sample { tick, pos: [0.0, 0.0, 0.0], eye: [0.0, 0.0, 68.0], yaw, pitch: 0.0, ducking: false }
+        Sample { tick, pos: [0.0, 0.0, 0.0], yaw, pitch: 0.0, eye_height: 68 }
     }
 
     fn victim(tick: u32) -> Sample {
-        Sample { tick, pos: [1000.0, 0.0, 0.0], eye: [1000.0, 0.0, 68.0], yaw: 0.0, pitch: 0.0, ducking: false }
+        Sample { tick, pos: [1000.0, 0.0, 0.0], yaw: 0.0, pitch: 0.0, eye_height: 68 }
+    }
+
+    fn acquisition(att: Vec<Sample>, ang_size: f64) -> [f32; ACQ] {
+        let mut scratch = Scratch { att, vic: (0..=100).map(victim).collect(), ..Default::default() };
+        acquisition_features(&mut scratch, 100, 0, ang_size)
     }
 
     #[test]
     fn snap_and_hold_is_one_acquiring_update() {
         // 10 deg off a still target, one-update snap onto it at tick 60, held until the hit at tick 100
         let att: Vec<Sample> = (0..=100).map(|t| sample(t, if t < 60 { 10.0 } else { 0.0 })).collect();
-        let vic: Vec<Sample> = (0..=100).map(victim).collect();
         let ang = f64::from(BODY_HALF_WIDTH).atan2(1000.0).to_degrees();
-        let f = acquisition_features(&att, &vic, 100, 0, ang);
+        let f = acquisition(att, ang);
         assert!((f[0] - 10.0).abs() < 0.01, "{f:?}");
         assert!((f[1] - 10.0).abs() < 0.01, "{f:?}");
         assert!(f[2] > 0.99, "{f:?}");
@@ -802,7 +1075,7 @@ mod tests {
 
     #[test]
     fn few_hits_pull_the_score_towards_the_prior() {
-        let empty = || Booster { features: Vec::new(), trees: Vec::new() };
+        let empty = || Forest::new(&[], 0, Compare::F64).unwrap();
         let m = Model { unit: empty(), hit: empty(), prior: Some(0.1), full_hits: Some(15.0) };
         assert!((m.player_score(&[], 15) - 0.5).abs() < 1e-6);
         assert!((m.player_score(&[], 40) - 0.5).abs() < 1e-6);
@@ -817,16 +1090,70 @@ mod tests {
     #[test]
     fn already_held_target_has_no_acquisition() {
         let att: Vec<Sample> = (0..=100).map(|t| sample(t, 0.2)).collect();
-        let vic: Vec<Sample> = (0..=100).map(victim).collect();
-        assert!(acquisition_features(&att, &vic, 100, 0, 1.37).iter().all(|v| v.is_nan()));
+        assert!(acquisition(att, 1.37).iter().all(|v| v.is_nan()));
     }
 
     #[test]
     fn wobble_just_outside_the_target_does_not_end_the_hold() {
         // snap at tick 30, then one sample 1.5x the limit off at tick 70: the hold continues
         let att: Vec<Sample> = (0..=100).map(|t| sample(t, if t < 30 { 12.0 } else if t == 70 { 2.0 } else { 0.0 })).collect();
-        let vic: Vec<Sample> = (0..=100).map(victim).collect();
         let ang = f64::from(BODY_HALF_WIDTH).atan2(1000.0).to_degrees();
-        assert_eq!(acquisition_features(&att, &vic, 100, 0, ang)[4], 70.0);
+        assert_eq!(acquisition(att, ang)[4], 70.0);
+    }
+
+    #[test]
+    fn the_embedded_model_fits_the_features() {
+        assert!(model().is_some());
+    }
+
+    #[test]
+    fn sparse_windows_by_their_median_gap() {
+        let window = |gaps: &[u32]| {
+            let mut tick = 0;
+            let mut samples = vec![sample(0, 0.0)];
+            for gap in gaps {
+                tick += gap;
+                samples.push(sample(tick, 0.0));
+            }
+            samples
+        };
+        assert!(!too_sparse(&window(&[3, 3, 3, 90])));
+        assert!(!too_sparse(&window(&[2, 2, 4, 90])));
+        assert!(too_sparse(&window(&[2, 3, 4, 4])));
+        assert!(too_sparse(&window(&[1, 1, 90, 90])));
+        assert!(!too_sparse(&window(&[1, 1, 1, 90, 90])));
+    }
+
+    /// The lazily trimmed ring against the plain deque, also with stalls and a tick that runs backwards
+    #[test]
+    fn history_keeps_the_same_samples_as_a_deque() {
+        let mut seed = 7u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for backwards in [false, true] {
+            let (mut history, mut deque) = (History::default(), std::collections::VecDeque::new());
+            let mut tick = 500;
+            for i in 0..5000 {
+                tick = match random(400) {
+                    0 => tick + random(700),
+                    1 if backwards => tick - random(tick.min(400)),
+                    _ if (i / 600) % 3 == 1 => tick + u32::from(random(10) == 0),
+                    _ => tick + random(5),
+                };
+                history.push(sample(tick, i as f32));
+                deque.push_back(sample(tick, i as f32));
+                while deque.front().is_some_and(|s| s.tick + HISTORY_TICKS < tick) {
+                    deque.pop_front();
+                }
+                if random(20) == 0 {
+                    history.trim();
+                    let mut window = Vec::new();
+                    history.copy_window(0, u32::MAX, &mut window);
+                    assert!(window.iter().map(|s| s.yaw).eq(deque.iter().map(|s| s.yaw)), "{i}");
+                }
+            }
+        }
     }
 }

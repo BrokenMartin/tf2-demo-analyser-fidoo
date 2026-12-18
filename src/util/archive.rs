@@ -465,6 +465,23 @@ pub fn list_demos_in_archive(archive_path: &Path) -> Result<Vec<ArchiveDemoEntry
     Ok(entries)
 }
 
+/// File name of a demo without its `.dem` and archive extensions. The training scripts use it as the demo's id.
+pub fn demo_stem(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    if !is_archive_path(path) {
+        return stem.into_owned();
+    }
+    stem.strip_suffix(".dem").or_else(|| stem.strip_suffix(".DEM")).unwrap_or(&stem).to_string()
+}
+
+/// Reads a demo on the calling thread, plain or compressed (the first demo of an archive).
+/// Anything that isn't a demo is an error, so a tool can't mistake it for a demo without players.
+pub fn read_demo_bytes(path: &Path) -> Result<Vec<u8>> {
+    let bytes = if is_archive_path(path) { extract_demo_bytes_st(path, 0)?.1 } else { fs::read(path)? };
+    anyhow::ensure!(bytes.starts_with(b"HL2DEMO\0"), "not a demo file");
+    Ok(bytes)
+}
+
 /// Extracts a single `.dem` entry at 0-based `demo_index` from `archive_path` into memory.
 pub fn extract_demo_bytes(
     archive_path: &Path,

@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::cmp::min;
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(bound(deserialize = "'a: 'static"))]
 pub struct CreateStringTableMessage<'a> {
     pub table: StringTable<'a>,
@@ -26,6 +26,19 @@ pub struct CreateStringTableMessage<'a> {
     /// compressor that produced it can be fingerprinted.
     #[serde(skip)]
     pub snappy_data: Option<Vec<u8>>,
+    /// Original decoded bitstream and number of bits left after the last entry.
+    /// A stream clone shares its backing storage, including any final byte padding.
+    #[serde(skip)]
+    pub decoded: Option<(Stream<'a>, usize)>,
+}
+
+// Keep the cached parse view out of message equality.
+impl PartialEq for CreateStringTableMessage<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.table == other.table
+            && self.data_bits == other.data_bits
+            && self.snappy_data == other.snappy_data
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -131,6 +144,7 @@ impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
             fixed_userdata_size,
         };
 
+        let decoded = table_data.clone();
         let entries = parse_string_table_update(&mut table_data, &table_meta, entity_count)?;
 
         let table = StringTable {
@@ -145,6 +159,7 @@ impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
             table,
             data_bits: length,
             snappy_data,
+            decoded: Some((decoded, table_data.bits_left())),
         })
     }
 }
@@ -219,6 +234,7 @@ fn test_create_string_table_roundtrip() {
             },
             data_bits: 0,
             snappy_data: None,
+            decoded: None,
         },
         &state,
     );
@@ -249,6 +265,7 @@ fn test_create_string_table_roundtrip() {
             },
             data_bits: 0,
             snappy_data: None,
+            decoded: None,
         },
         &state,
     );

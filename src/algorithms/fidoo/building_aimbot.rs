@@ -13,20 +13,21 @@
 //!   angular box from range (coarse eye angles).
 //! - **snap_yaw**: with a sapper out, one step of several degrees onto the centre bearing where the
 //!   view then stays (snapping between buildings without holding a lock or returning).
+//!
+//! All but the silent kinds need the view yaw to be near the bearing to the building at the newest sample. That is
+//! tested first, without trigonometry (`Settings::faces`); few samples get any further.
 
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
-use tf_demo_parser::demo::data::DemoTick;
-use tf_demo_parser::demo::message::Message;
+use tf_demo_parser::demo::parser::analyser::{Class, Team};
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::algorithms::fidoo::ml_aimbot::is_hitscan;
-use crate::base::cheat_analyser_base::{Building, CheatAnalyserState, Player, PlayerState};
+use crate::base::cheat_analyser_base::{Building, CheatAnalyserState, PlayerState};
+use crate::fast::{wrap_360, PerPlayer, PropInterest, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
 use crate::util::helpers::FxHashMap;
-use crate::util::nocrex::jankguard::JankGuard;
 
 const ALGORITHM_NAME: &str = "fidoo/building_aimbot";
 const FL_DUCKING: u32 = 1 << 1;
@@ -67,6 +68,109 @@ struct Sample {
     eye: [f32; 3],
     yaw: f32,
     pitch: f32,
+    /// View direction
+    dir: [f32; 3],
+}
+
+/// What the checks need of a building, once per tick
+struct Target {
+    ent: u32,
+    /// Blueprint, carried or destroyed
+    gone: bool,
+    /// Centre of the collision box, and its half width / half height
+    centre: [f32; 3],
+    half_w: f32,
+    half_h: f32,
+    ty: &'static str,
+    team: Team,
+    builder: u32,
+}
+
+/// The parameters
+struct Settings {
+    enabled: bool,
+    yaw_tol: f32,
+    silent_tol: f32,
+    min_flick: f32,
+    min_snap_step: f32,
+    lock: LockSettings,
+    min_silent: usize,
+    min_silent_yaw: usize,
+    min_snap_yaw: usize,
+    min_silent_box: usize,
+    max_detections: usize,
+    /// Squared sine of the largest yaw error that matters at the newest sample, `None`: too large for `faces`
+    facing_sin_sq: Option<f32>,
+    /// Squared distance between the view vectors of the smallest flick
+    flick_chord_sq: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LockSettings {
+    min_samples: u32,
+    min_sweep: f32,
+    min_yaw_sweep: f32,
+    pitch_tol: f32,
+}
+
+impl From<&Parameters> for Settings {
+    fn from(params: &Parameters) -> Self {
+        let f = |name: &str| get_parameter_value::<f32>(params, name);
+        let count = |name: &str| get_parameter_value::<i32>(params, name).max(1);
+        let yaw_tol = f("lock_yaw_tolerance");
+        let min_flick = f("min_silent_flick");
+        // The margins are far above the rounding errors of f32
+        let facing = yaw_tol.max(SNAP_STAY) + 0.05;
+        let flick_half_sin = (min_flick.clamp(0.0, 180.0) * 0.5).to_radians().sin();
+        Self {
+            enabled: get_parameter_value::<bool>(params, "enabled"),
+            yaw_tol,
+            silent_tol: f("silent_tolerance"),
+            min_flick,
+            min_snap_step: f("min_snap_step"),
+            lock: LockSettings {
+                min_samples: count("min_lock_samples") as u32,
+                min_sweep: f("min_lock_sweep"),
+                min_yaw_sweep: f("min_yaw_lock_sweep"),
+                pitch_tol: f("lock_pitch_tolerance"),
+            },
+            min_silent: count("min_silent") as usize,
+            min_silent_yaw: count("min_silent_yaw") as usize,
+            min_snap_yaw: count("min_snap_yaw") as usize,
+            min_silent_box: count("min_silent_box") as usize,
+            max_detections: count("max_detections") as usize,
+            facing_sin_sq: (facing < 80.0).then(|| facing.to_radians().sin().powi(2)),
+            flick_chord_sq: 4.0 * flick_half_sin * flick_half_sin * 0.98,
+        }
+    }
+}
+
+impl Settings {
+    /// False when the yaw of the sample is further from the bearing to the target than any check at the newest sample
+    /// allows (`lock_yaw_tolerance`, `SNAP_STAY`).
+    #[inline(always)]
+    fn faces(&self, sample: &Sample, target: &Target) -> bool {
+        // Looking straight up or down, `dir` has no usable horizontal part
+        let (Some(sin_sq), true) = (self.facing_sin_sq, sample.pitch.abs() < 89.4) else { return true };
+        let (dx, dy) = (target.centre[0] - sample.eye[0], target.centre[1] - sample.eye[1]);
+        let [x, y, _] = sample.dir;
+        let (cross, dot) = (x * dy - y * dx, x * dx + y * dy);
+        dot >= 0.0 && cross * cross <= sin_sq * ((x * x + y * y) * (dx * dx + dy * dy))
+    }
+
+    /// False when the view did not go out and back over the three samples by at least the smallest flick.
+    ///
+    /// The angle from `a` to `c` has to be below half of the smaller one of the others. For vectors that are up to 180
+    /// degrees apart this means at most 0.5 times the squared distance.
+    #[inline(always)]
+    fn out_and_back(&self, a: &Sample, b: &Sample, c: &Sample) -> bool {
+        let chord_sq = |a: &Sample, b: &Sample| {
+            let d = [b.dir[0] - a.dir[0], b.dir[1] - a.dir[1], b.dir[2] - a.dir[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        };
+        let flick = chord_sq(a, b).min(chord_sq(b, c));
+        !(flick < self.flick_chord_sq || chord_sq(a, c) > 0.52 * flick)
+    }
 }
 
 /// An open lock on one building
@@ -99,16 +203,20 @@ struct Event {
 
 #[derive(Default)]
 struct PlayerData {
+    sid: u64,
     last_sim: Option<i64>,
     prev: [Option<Sample>; 2],
+    /// By entity of the building
     runs: FxHashMap<u32, Run>,
     events: Vec<Event>,
 }
 
 pub struct BuildingAimbot {
     params: Parameters,
-    jg: JankGuard,
-    players: FxHashMap<u64, PlayerData>,
+    /// Read from `params` when needed first; `params()` can change them
+    settings: Option<Settings>,
+    players: PerPlayer<PlayerData>,
+    targets: Vec<Target>,
 }
 
 impl Default for BuildingAimbot {
@@ -118,16 +226,16 @@ impl Default for BuildingAimbot {
 }
 
 fn wrap(a: f32) -> f32 {
-    (a + 180.0).rem_euclid(360.0) - 180.0
+    wrap_360(a + 180.0) - 180.0
 }
 
-fn view_height(player: &Player, ducking: bool) -> f32 {
+fn view_height(class: Class, ducking: bool) -> f32 {
     if ducking {
         return 45.0;
     }
-    match player.class_name() {
-        "scout" => 65.0,
-        "sniper" | "medic" | "heavy" | "spy" => 75.0,
+    match class {
+        Class::Scout => 65.0,
+        Class::Sniper | Class::Medic | Class::Heavy | Class::Spy => 75.0,
         _ => 68.0,
     }
 }
@@ -140,11 +248,6 @@ fn building_box(b: &Building) -> (&'static str, f32, f32, f32) {
         Building::Dispenser(_) => ("dispenser", 27.5, 20.0, 27.5),
         Building::Teleporter(_) => ("teleporter", 6.0, 24.0, 6.0),
     }
-}
-
-fn dir(yaw: f32, pitch: f32) -> [f32; 3] {
-    let (y, p) = (yaw.to_radians(), pitch.to_radians());
-    [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
 }
 
 fn angle(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -172,13 +275,14 @@ impl BuildingAimbot {
                 ("min_silent_box".to_string(), Parameter::Int(4)),
                 ("max_detections".to_string(), Parameter::Int(5)),
             ]),
-            jg: JankGuard::default(),
-            players: FxHashMap::default(),
+            settings: None,
+            players: PerPlayer::default(),
+            targets: Vec::new(),
         }
     }
 
-    fn close_run(run: Run, ent: u32, cfg: (u32, f32, f32, f32), events: &mut Vec<Event>) {
-        let (min_samples, min_sweep, min_yaw_sweep, pitch_tol) = cfg;
+    fn close_run(run: Run, ent: u32, cfg: LockSettings, events: &mut Vec<Event>) {
+        let LockSettings { min_samples, min_sweep, min_yaw_sweep, pitch_tol } = cfg;
         if run.samples < min_samples || run.sweep < min_sweep {
             return;
         }
@@ -222,6 +326,7 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.settings = None;
         Some(&mut self.params)
     }
 
@@ -236,7 +341,11 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        self.jg.handled_messages()
+        Ok(vec![])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(Vec::new())
     }
 
     fn init(&mut self) -> Result<(), Error> {
@@ -246,69 +355,75 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
         Ok(())
     }
 
-    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, parser_state: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        Ok(vec![])
-    }
-
     fn on_tick(&mut self, state: &CheatAnalyserState, _parser_state: &ParserState) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
-        if !get_parameter_value::<bool>(&self.params, "enabled") {
+        let cfg = self.settings.get_or_insert_with(|| Settings::from(&self.params));
+        if !cfg.enabled || state.buildings.is_empty() {
             return Ok(vec![]);
         }
-        let yaw_tol = get_parameter_value::<f32>(&self.params, "lock_yaw_tolerance");
-        let min_samples = get_parameter_value::<i32>(&self.params, "min_lock_samples").max(1) as u32;
-        let min_sweep = get_parameter_value::<f32>(&self.params, "min_lock_sweep");
-        let silent_tol = get_parameter_value::<f32>(&self.params, "silent_tolerance");
-        let min_flick = get_parameter_value::<f32>(&self.params, "min_silent_flick");
-        let min_snap_step = get_parameter_value::<f32>(&self.params, "min_snap_step");
-        let lock_cfg = (min_samples, min_sweep, get_parameter_value::<f32>(&self.params, "min_yaw_lock_sweep"), get_parameter_value::<f32>(&self.params, "lock_pitch_tolerance"));
+        let (yaw_tol, silent_tol, min_flick, min_snap_step) = (cfg.yaw_tol, cfg.silent_tol, cfg.min_flick, cfg.min_snap_step);
         let tick = u32::from(state.tick);
-        if state.buildings.is_empty() {
-            return Ok(vec![]);
-        }
+        self.targets.clear();
+        self.targets.extend(state.buildings.values().map(|b| {
+            let (ty, cz, half_w, half_h) = building_box(b);
+            let bp = b.position();
+            Target {
+                ent: u32::from(b.entity_id()),
+                // blueprints and carried buildings move with their engineer's view
+                gone: b.placing_or_carried() || (b.max_health() > 0 && b.health() == 0),
+                centre: [bp.x, bp.y, bp.z + cz],
+                half_w,
+                half_h,
+                ty,
+                team: b.team(),
+                builder: b.builder_entity_index(),
+            }
+        }));
 
-        for p in &state.players {
-            if !p.in_pvs || p.state != PlayerState::Alive {
+        for (p, fast) in state.fast_players() {
+            if !p.in_pvs || p.state != PlayerState::Alive || fast.pid == NO_PID {
                 continue;
             }
-            let Some(info) = p.info.as_ref() else { continue };
-            if info.steam_id == "BOT" {
-                continue;
-            }
-            let Ok(sid) = SteamID::from_steam3(&info.steam_id).map(u64::from) else { continue };
-            let pd = self.players.entry(sid).or_default();
-            let sim = state.sim_tick(p);
+            let pd = self.players.entry(fast.pid);
+            let sim = state.fast_sim_tick(p, fast);
             if pd.last_sim.replace(sim) == Some(sim) {
                 continue;
             }
+            pd.sid = fast.sid;
             let ducking = p.flags & FL_DUCKING != 0;
-            let eye = [p.position.x, p.position.y, p.position.z + view_height(p, ducking)];
-            let cur = Sample { tick, eye, yaw: p.view_angle, pitch: p.pitch_angle };
-            let cur_dir = dir(cur.yaw, cur.pitch);
-            let mut weapon: Option<String> = None;
+            let eye = [p.position.x, p.position.y, p.position.z + view_height(p.class, ducking)];
+            let cur_dir = [fast.eye.2, fast.eye.0, -fast.eye.1];
+            let cur = Sample { tick, eye, yaw: p.view_angle, pitch: p.pitch_angle, dir: cur_dir };
+            let weapon = || state.weapon_name(fast);
 
             // silent: the previous sample on a building centre, its neighbours elsewhere and together
             let silent_ctx = match pd.prev {
-                [Some(b), Some(a)] if cur.tick - b.tick <= SILENT_GAP && b.tick - a.tick <= SILENT_GAP => {
-                    let (da, db) = (dir(a.yaw, a.pitch), dir(b.yaw, b.pitch));
+                [Some(b), Some(a)]
+                    if cur.tick.wrapping_sub(b.tick) <= SILENT_GAP
+                        && b.tick.wrapping_sub(a.tick) <= SILENT_GAP
+                        && cfg.out_and_back(&a, &b, &cur) =>
+                {
+                    let (da, db) = (a.dir, b.dir);
                     let (ab, bc, ac) = (angle(da, db), angle(db, cur_dir), angle(da, cur_dir));
                     (ab >= min_flick && bc >= min_flick && ac < 0.5 * ab.min(bc)).then_some((b, db, ab.min(bc), ac))
                 }
                 _ => None,
             };
 
-            for b in state.buildings.values() {
-                let ent = u32::from(b.entity_id());
-                // blueprints and carried buildings move with their engineer's view
-                if b.placing_or_carried() || (b.max_health() > 0 && b.health() == 0) {
+            for b in &self.targets {
+                let ent = b.ent;
+                // Nothing to do for a building that is neither faced nor locked on
+                if silent_ctx.is_none()
+                    && !cfg.faces(&cur, b)
+                    && (pd.runs.is_empty() || !pd.runs.contains_key(&ent))
+                {
+                    continue;
+                }
+                if b.gone {
                     pd.runs.remove(&ent);
                     continue;
                 }
-                let own = b.builder_entity_index() == u32::from(p.entity);
-                let (ty, cz, half_w, half_h) = building_box(b);
-                let bp = b.position();
-                let c = [bp.x, bp.y, bp.z + cz];
+                let own = b.builder == u32::from(p.entity);
+                let (ty, half_w, half_h, c) = (b.ty, b.half_w, b.half_h, b.centre);
                 let (dx, dy, dz) = (c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]);
                 let hd = dx.hypot(dy);
                 if hd < MIN_HORIZONTAL_DIST || hd > MAX_DIST {
@@ -326,11 +441,11 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                     let to_c = [c[0] - bs.eye[0], c[1] - bs.eye[1], c[2] - bs.eye[2]];
                     let err = angle(db, to_c);
                     let a = pd.prev[1].unwrap();
-                    let a_err = angle(dir(a.yaw, a.pitch), to_c);
+                    let a_err = angle(a.dir, to_c);
                     // yaw only: Amalgam's auto sapper does not aim the pitch
                     let b_yaw_err = wrap(bs.yaw - to_c[1].atan2(to_c[0]).to_degrees()).abs();
                     let a_yaw_err = wrap(a.yaw - to_c[1].atan2(to_c[0]).to_degrees()).abs();
-                    let enemy = b.team() != p.team;
+                    let enemy = b.team != p.team;
                     let dist_b = norm3(to_c);
                     // inside the box's angular extent (plus the networked angle resolution)
                     let in_box = |s: &Sample| {
@@ -349,10 +464,10 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                     } else {
                         None
                     };
-                    let w = kind.map(|_| weapon.get_or_insert_with(|| state.get_player_weapon(p)).clone());
+                    let w = kind.map(|_| weapon());
                     // silent: guns at any range, anything else (melee) only up close; projectile aimbots
                     // aim at the feet / with gravity, not the centre. silent_yaw: the auto sapper.
-                    let kind = match (kind, w.as_deref()) {
+                    let kind = match (kind, w) {
                         (Some("silent"), Some(w)) if dist_b <= MELEE_SILENT_DIST || is_hitscan(w) => Some("silent"),
                         (Some("silent_yaw"), Some(w)) if is_sapper(w) => Some("silent_yaw"),
                         (Some("silent_box"), Some(w)) if is_hitscan(w) => Some("silent_box"),
@@ -361,7 +476,7 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                     // one flick across several samples counts once; box shots follow the fire rate
                     let repeat = kind.is_some_and(|k| {
                         let dedupe = if k == "silent_box" { SNAP_DEDUPE } else { SILENT_DEDUPE };
-                        pd.events.iter().rev().take(8).any(|e| e.kind == k && bs.tick - e.tick <= dedupe)
+                        pd.events.iter().rev().take(8).any(|e| e.kind == k && bs.tick.wrapping_sub(e.tick) <= dedupe)
                     });
                     if let (Some(kind), Some(w), false) = (kind, w, repeat) {
                         pd.events.push(Event {
@@ -388,36 +503,38 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                 // snap_yaw: the previous sample stepped from well off the centre bearing straight onto
                 // it, and the view stays there (a fast turn passing through the bearing does not)
                 let snap = match pd.prev {
-                    [Some(bs), Some(a)] if cur.tick - bs.tick <= SILENT_GAP && bs.tick - a.tick <= SILENT_GAP && b.team() != p.team => {
+                    [Some(bs), Some(a)]
+                        if cur.tick.wrapping_sub(bs.tick) <= SILENT_GAP
+                            && bs.tick.wrapping_sub(a.tick) <= SILENT_GAP
+                            && yaw_err.abs() <= SNAP_STAY
+                            && b.team != p.team =>
+                    {
                         let yaw_to = |s: &Sample| wrap(s.yaw - (c[1] - s.eye[1]).atan2(c[0] - s.eye[0]).to_degrees()).abs();
                         let (step, landed) = (yaw_to(&a), yaw_to(&bs));
-                        (landed <= yaw_tol && step >= min_snap_step && yaw_err.abs() <= SNAP_STAY).then_some((bs, step, landed))
+                        (landed <= yaw_tol && step >= min_snap_step).then_some((bs, step, landed))
                     }
                     _ => None,
                 };
                 if let Some((bs, step, landed)) = snap {
-                    {
-                        let w = weapon.get_or_insert_with(|| state.get_player_weapon(p)).clone();
-                        let repeat = pd.events.iter().rev().take(8).any(|e| e.kind == "snap_yaw" && bs.tick - e.tick <= SNAP_DEDUPE);
-                        if is_sapper(&w) && !repeat {
-                            let yaw_err = landed;
-                            pd.events.push(Event {
-                                tick: bs.tick,
-                                kind: "snap_yaw",
-                                size: step,
-                                data: json!({
-                                    "kind": "snap_yaw",
-                                    "building": ty,
-                                    "entity": ent,
-                                    "own_building": own,
-                                    "enemy_building": true,
-                                    "weapon": w,
-                                    "yaw_error_deg": (yaw_err.abs() * 100.0).round() / 100.0,
-                                    "snap_deg": (step * 100.0).round() / 100.0,
-                                    "distance": (hd * hd + dz * dz).sqrt().round(),
-                                }),
-                            });
-                        }
+                    let w = weapon();
+                    let repeat = pd.events.iter().rev().take(8).any(|e| e.kind == "snap_yaw" && bs.tick.wrapping_sub(e.tick) <= SNAP_DEDUPE);
+                    if is_sapper(w) && !repeat {
+                        pd.events.push(Event {
+                            tick: bs.tick,
+                            kind: "snap_yaw",
+                            size: step,
+                            data: json!({
+                                "kind": "snap_yaw",
+                                "building": ty,
+                                "entity": ent,
+                                "own_building": own,
+                                "enemy_building": true,
+                                "weapon": w,
+                                "yaw_error_deg": (landed.abs() * 100.0).round() / 100.0,
+                                "snap_deg": (step * 100.0).round() / 100.0,
+                                "distance": (hd * hd + dz * dz).sqrt().round(),
+                            }),
+                        });
                     }
                 }
 
@@ -429,7 +546,7 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                 let extend = pd.runs.get(&ent).is_some_and(|r| {
                     let step = wrap(bearing - r.bearing).abs();
                     let moved = ((eye[0] - r.eye[0]).powi(2) + (eye[1] - r.eye[1]).powi(2) + (eye[2] - r.eye[2]).powi(2)).sqrt();
-                    tick - r.last <= LOCK_GAP && step <= MAX_BEARING_STEP && moved <= MAX_EYE_STEP
+                    tick.wrapping_sub(r.last) <= LOCK_GAP && step <= MAX_BEARING_STEP && moved <= MAX_EYE_STEP
                 });
                 if extend {
                     let r = pd.runs.get_mut(&ent).unwrap();
@@ -445,7 +562,6 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                     r.max_dist = r.max_dist.max(dist);
                     continue;
                 }
-                let w = weapon.get_or_insert_with(|| state.get_player_weapon(p)).clone();
                 let run = Run {
                     start: tick,
                     last: tick,
@@ -458,21 +574,25 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
                     pitch_abs_sum: pitch_err.abs(),
                     min_dist: dist,
                     max_dist: dist,
-                    weapon: w,
+                    weapon: weapon().to_string(),
                     building: ty,
                     own,
-                    enemy: b.team() != p.team,
+                    enemy: b.team != p.team,
                 };
                 if let Some(old) = pd.runs.insert(ent, run) {
-                    Self::close_run(old, ent, lock_cfg, &mut pd.events);
+                    Self::close_run(old, ent, cfg.lock, &mut pd.events);
                 }
             }
 
             // close runs that can no longer be extended
-            let stale: Vec<u32> = pd.runs.iter().filter(|(_, r)| tick - r.last > LOCK_GAP).map(|(&e, _)| e).collect();
-            for ent in stale {
-                let run = pd.runs.remove(&ent).unwrap();
-                Self::close_run(run, ent, lock_cfg, &mut pd.events);
+            if !pd.runs.is_empty() {
+                let stale: Vec<u32> =
+                    pd.runs.iter().filter(|(_, r)| tick.wrapping_sub(r.last) > LOCK_GAP).map(|(&e, _)| e).collect();
+                for ent in stale {
+                    if let Some(run) = pd.runs.remove(&ent) {
+                        Self::close_run(run, ent, cfg.lock, &mut pd.events);
+                    }
+                }
             }
             pd.prev = [Some(cur), pd.prev[0]];
         }
@@ -480,21 +600,15 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
     }
 
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
-        let min_samples = get_parameter_value::<i32>(&self.params, "min_lock_samples").max(1) as u32;
-        let min_sweep = get_parameter_value::<f32>(&self.params, "min_lock_sweep");
-        let lock_cfg = (min_samples, min_sweep, get_parameter_value::<f32>(&self.params, "min_yaw_lock_sweep"), get_parameter_value::<f32>(&self.params, "lock_pitch_tolerance"));
-        let min_silent =get_parameter_value::<i32>(&self.params, "min_silent").max(1) as usize;
-        let min_silent_yaw = get_parameter_value::<i32>(&self.params, "min_silent_yaw").max(1) as usize;
-        let min_snap_yaw = get_parameter_value::<i32>(&self.params, "min_snap_yaw").max(1) as usize;
-        let min_silent_box = get_parameter_value::<i32>(&self.params, "min_silent_box").max(1) as usize;
-        let max_detections = get_parameter_value::<i32>(&self.params, "max_detections").max(1) as usize;
+        let cfg = self.settings.get_or_insert_with(|| Settings::from(&self.params));
         let mut detections = Vec::new();
-        let mut sids: Vec<u64> = self.players.keys().copied().collect();
-        sids.sort_unstable();
-        for sid in sids {
-            let pd = self.players.get_mut(&sid).unwrap();
+        let mut players: Vec<&mut PlayerData> =
+            self.players.iter_mut().map(|(_, pd)| pd).filter(|pd| !pd.events.is_empty() || !pd.runs.is_empty()).collect();
+        players.sort_unstable_by_key(|pd| pd.sid);
+        for pd in players {
+            let sid = pd.sid;
             for (ent, run) in std::mem::take(&mut pd.runs) {
-                Self::close_run(run, ent, lock_cfg, &mut pd.events);
+                Self::close_run(run, ent, cfg.lock, &mut pd.events);
             }
             let locks: Vec<&Event> = pd.events.iter().filter(|e| e.kind == "lock").collect();
             let silents: Vec<&Event> = pd.events.iter().filter(|e| e.kind == "silent").collect();
@@ -504,18 +618,18 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
             let total_sweep: f32 = locks.iter().map(|e| e.size).sum();
             let mut report: Vec<&Event> = Vec::new();
             // snap_yaw counts together with silent_yaw: both are the auto sapper's yaw on the centre
-            let sapper_yaw = snaps_yaw.len() + silents_yaw.len() >= min_snap_yaw;
+            let sapper_yaw = snaps_yaw.len() + silents_yaw.len() >= cfg.min_snap_yaw;
             for (events, report_kind) in [
                 (locks.clone(), !locks.is_empty()),
-                (silents.clone(), silents.len() >= min_silent),
-                (silents_yaw.clone(), silents_yaw.len() >= min_silent_yaw || sapper_yaw),
+                (silents.clone(), silents.len() >= cfg.min_silent),
+                (silents_yaw.clone(), silents_yaw.len() >= cfg.min_silent_yaw || sapper_yaw),
                 (snaps_yaw.clone(), sapper_yaw),
-                (silents_box.clone(), silents_box.len() >= min_silent_box),
+                (silents_box.clone(), silents_box.len() >= cfg.min_silent_box),
             ] {
                 if report_kind && !events.is_empty() {
                     let mut e = events;
                     e.sort_by(|a, b| b.size.total_cmp(&a.size));
-                    report.extend(e.into_iter().take(max_detections));
+                    report.extend(e.into_iter().take(cfg.max_detections));
                 }
             }
             for e in report {
@@ -536,4 +650,56 @@ impl<'a> CheatAlgorithm<'a> for BuildingAimbot {
 
 fn norm3(a: [f32; 3]) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(tick: u32, yaw: f32, pitch: f32) -> Sample {
+        let (y, p) = (yaw.to_radians(), pitch.to_radians());
+        Sample { tick, eye: [10.0, -20.0, 75.0], yaw, pitch, dir: [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()] }
+    }
+
+    /// The tests in front of the checks may only rule out what the checks don't accept.
+    #[test]
+    fn shortcuts_keep_every_candidate() {
+        let cfg = Settings::from(&BuildingAimbot::new().params);
+        let (mut faced, mut flicks, mut no_flicks) = (0, 0, 0);
+        for i in 0..200_000u32 {
+            let random = |salt: u32, n: u32| (i.wrapping_mul(2_654_435_761).wrapping_add(salt) ^ (i >> 3)).wrapping_mul(0x9E37_79B1) % n;
+            let pitch = random(1, 17_900) as f32 / 100.0 - 89.5;
+            let a = sample(1, random(2, 36_000) as f32 / 100.0, pitch);
+            let distance = MIN_HORIZONTAL_DIST + random(3, 2400) as f32;
+            let bearing = (a.yaw + random(4, 400) as f32 / 100.0 - 2.0).to_radians();
+            let target = Target {
+                ent: 1,
+                gone: false,
+                centre: [a.eye[0] + distance * bearing.cos(), a.eye[1] + distance * bearing.sin(), 30.0],
+                half_w: 20.0,
+                half_h: 33.0,
+                ty: "sentry",
+                team: Team::Blue,
+                builder: 1,
+            };
+            let (dx, dy) = (target.centre[0] - a.eye[0], target.centre[1] - a.eye[1]);
+            let yaw_err = wrap(a.yaw - dy.atan2(dx).to_degrees()).abs();
+            assert!(cfg.faces(&a, &target) || (yaw_err >= cfg.yaw_tol && yaw_err > SNAP_STAY), "{yaw_err} {}", a.pitch);
+            faced += u32::from(cfg.faces(&a, &target));
+
+            let size = [4.0, 40.0, 180.0][random(7, 3) as usize];
+            let near = |from: &Sample, salt: u32, size: f32| {
+                let step = |salt: u32| (random(salt, 2000) as f32 / 1000.0 - 1.0) * size;
+                sample(2, from.yaw + step(salt), from.pitch + step(salt + 1))
+            };
+            let (b, c) = (near(&a, 10, size), near(&a, 20, size * 0.4));
+            let (ab, bc, ac) = (angle(a.dir, b.dir), angle(b.dir, c.dir), angle(a.dir, c.dir));
+            let back = ab >= cfg.min_flick && bc >= cfg.min_flick && ac < 0.5 * ab.min(bc);
+            assert!(cfg.out_and_back(&a, &b, &c) || !back, "{ab} {bc} {ac}");
+            flicks += u32::from(back);
+            no_flicks += u32::from(!cfg.out_and_back(&a, &b, &c));
+        }
+        assert!((50_000..150_000).contains(&faced), "{faced}");
+        assert!(flicks > 20_000 && no_flicks > 20_000, "{flicks} {no_flicks}");
+    }
 }

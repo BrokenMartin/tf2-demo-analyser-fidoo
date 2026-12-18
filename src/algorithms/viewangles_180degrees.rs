@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
@@ -12,7 +11,7 @@ use tf_demo_parser::{MessageType, ParserState};
 use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{Parameter, Parameters};
-use crate::util::helpers::{viewangle_delta, FxHashMap};
+use crate::fast::{viewangle_delta, PerPlayer, NO_PID};
 
 /// Remote players' `m_angEyeAngles[1]` (yaw) is quantized to 10 bits (0..1023, step = 360/1023 ≈ 0.3519°).
 /// Because 1023 is odd, an exact 180° flip quantizes to 511 steps (+179.82405°) or 512 steps (-179.82405°).
@@ -40,8 +39,8 @@ const ALGO_NAME: &str = "viewangles_180degrees";
 
 pub struct ViewAngles180Degrees {
     prev_tick: Option<u32>,
-    players: FxHashMap<u64, PlayerTrack>,
-    event_resets: FxHashMap<u64, u32>,
+    players: PerPlayer<Option<PlayerTrack>>,
+    event_resets: PerPlayer<u32>,
     last_round_reset_tick: u32,
     params: Parameters,
 }
@@ -62,8 +61,8 @@ impl ViewAngles180Degrees {
     pub fn new() -> Self {
         Self {
             prev_tick: None,
-            players: FxHashMap::default(),
-            event_resets: FxHashMap::default(),
+            players: PerPlayer::default(),
+            event_resets: PerPlayer::default(),
             last_round_reset_tick: 0,
             params: HashMap::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
@@ -96,18 +95,18 @@ impl<'a> CheatAlgorithm<'a> for ViewAngles180Degrees {
             let t = u32::from(tick);
             match event {
                 GameEvent::PlayerSpawn(e) => {
-                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.event_resets.insert(id, t);
+                    if let Some(pid) = state.fast.pid_of_userid(e.user_id) {
+                        *self.event_resets.entry(pid) = t;
                     }
                 }
                 GameEvent::PostInventoryApplication(e) => {
-                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.event_resets.insert(id, t);
+                    if let Some(pid) = state.fast.pid_of_userid(e.user_id) {
+                        *self.event_resets.entry(pid) = t;
                     }
                 }
                 GameEvent::PlayerTeleported(e) => {
-                    if let Some(id) = state.get_id64_from_userid(e.user_id.into()) {
-                        self.event_resets.insert(id, t);
+                    if let Some(pid) = state.fast.pid_of_userid(e.user_id) {
+                        *self.event_resets.entry(pid) = t;
                     }
                 }
                 GameEvent::TeamPlayRoundStart(_) | GameEvent::TeamPlayRestartRound(_) => {
@@ -129,24 +128,22 @@ impl<'a> CheatAlgorithm<'a> for ViewAngles180Degrees {
 
         let mut detections = Vec::new();
 
-        for player in &state.players {
-            let Some(info) = &player.info else { continue };
-            if info.steam_id == "BOT" {
+        for (player, fast) in state.fast_players() {
+            if fast.pid == NO_PID {
                 continue;
             }
-            let Ok(steam_id) = SteamID::from_steam3(&info.steam_id) else { continue };
-            let steam_id64 = u64::from(steam_id);
 
             let is_alive = player.state == PlayerState::Alive;
-            let sim_tick = state.sim_tick(player);
+            let sim_tick = state.fast_sim_tick(player, fast);
             let ev_reset = self
                 .event_resets
-                .get(&steam_id64)
+                .get(fast.pid)
                 .copied()
                 .unwrap_or(0)
                 .max(self.last_round_reset_tick);
 
-            if let Some(prev) = self.players.get_mut(&steam_id64) {
+            let track = self.players.entry(fast.pid);
+            if let Some(prev) = track {
                 let contiguous = prev_tick.is_some_and(|pt| prev.last_seen_tick == pt);
                 let dt_scale = tick_delta.max(1) as f32;
                 let dx = player.position.x - prev.pos.x;
@@ -199,7 +196,7 @@ impl<'a> CheatAlgorithm<'a> for ViewAngles180Degrees {
                             detections.push(Detection {
                                 tick: ticknum,
                                 algorithm: ALGO_NAME.to_string(),
-                                player: steam_id64,
+                                player: fast.sid,
                                 data: json!({
                                     "class": class_name,
                                     "weapon": weapon_name,
@@ -220,20 +217,17 @@ impl<'a> CheatAlgorithm<'a> for ViewAngles180Degrees {
                 prev.alive = is_alive;
                 prev.in_pvs = player.in_pvs;
             } else {
-                self.players.insert(
-                    steam_id64,
-                    PlayerTrack {
-                        last_seen_tick: ticknum,
-                        yaw: player.view_angle,
-                        pitch: player.pitch_angle,
-                        sim_tick,
-                        pos: player.position,
-                        class: player.class,
-                        alive: is_alive,
-                        in_pvs: player.in_pvs,
-                        last_reset_tick: ev_reset,
-                    },
-                );
+                *track = Some(PlayerTrack {
+                    last_seen_tick: ticknum,
+                    yaw: player.view_angle,
+                    pitch: player.pitch_angle,
+                    sim_tick,
+                    pos: player.position,
+                    class: player.class,
+                    alive: is_alive,
+                    in_pvs: player.in_pvs,
+                    last_reset_tick: ev_reset,
+                });
             }
         }
 

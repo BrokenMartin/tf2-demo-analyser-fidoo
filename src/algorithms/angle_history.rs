@@ -1,25 +1,44 @@
 // Written by Tellta
 use std::collections::HashMap;
 
-use crate::{
-    base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState}, util::{helpers::{angle_delta}, nocrex::jankguard::JankGuard}
-};
-
+use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
+use crate::fast::{dot, AngleGate, PerPlayer, PropInterest, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
-use crate::lib::parameters::{Parameter, Parameters, get_parameter_value};
+use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
+use crate::util::helpers::unit_vec_angle_delta;
 
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
-use tf_demo_parser::ParserState;
+use tf_demo_parser::{MessageType, ParserState};
+
+/// Ticks kept at most, whatever `tick_window` says
+const MAX_WINDOW: usize = 1 << 12;
 
 #[derive(Default)]
 pub struct AngleHistory {
-    ticks: Vec<HashMap<u64, Player>>,
-
-    jg: JankGuard,
+    /// Number of the current `on_tick` call, from 1
+    call: u64,
+    /// The last `tick_window` calls of every player, by `call % tick_window`
+    samples: PerPlayer<Vec<Sample>>,
+    config: Option<Config>,
     params: Parameters,
     detections: Vec<Detection>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    /// 0 = empty
+    call: u64,
+    yaw: f32,
+    pitch: f32,
+    eye: (f32, f32, f32),
+}
+
+#[derive(Clone, Copy)]
+struct Config {
+    tick_window: usize,
+    max_delta_first_third: AngleGate,
+    min_delta_second_third: AngleGate,
 }
 
 impl AngleHistory {
@@ -34,6 +53,14 @@ impl AngleHistory {
             ..Default::default()
         }
     }
+
+    fn config(&mut self) -> Config {
+        *self.config.get_or_insert_with(|| Config {
+            tick_window: (get_parameter_value::<i32>(&self.params, "tick_window") as usize).clamp(1, MAX_WINDOW),
+            max_delta_first_third: AngleGate::new(get_parameter_value(&self.params, "max_delta_first_third")),
+            min_delta_second_third: AngleGate::new(get_parameter_value(&self.params, "min_delta_second_third")),
+        })
+    }
 }
 
 impl<'a> CheatAlgorithm<'a> for AngleHistory {
@@ -45,137 +72,89 @@ impl<'a> CheatAlgorithm<'a> for AngleHistory {
         "Detects 1-tick flick-and-return snapbacks."
     }
 
-    fn on_tick(
-        &mut self,
-        state: &CheatAnalyserState,
-        _: &ParserState,
-    ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
+    fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
+        let config = self.config();
+        let window = config.tick_window;
         let ticknum = u32::from(state.tick);
-        let players = &state.players;
-        
-        let tick_window: i32 = get_parameter_value(&self.params, "tick_window");
-        let max_delta_first_third: f32 = get_parameter_value(&self.params, "max_delta_first_third");
-        let min_delta_second_third: f32 = get_parameter_value(&self.params, "min_delta_second_third");
+        self.call += 1;
+        let call = self.call;
 
-        self.ticks.insert(0, HashMap::new());
-        self.ticks.truncate(tick_window as usize);
+        for (player, fast) in state.fast_players() {
+            if !player.in_pvs || player.state != PlayerState::Alive || fast.pid == NO_PID {
+                continue;
+            }
 
-        for player in players.iter().filter(|p| {
-            p.in_pvs
-            && p.state == PlayerState::Alive
-            && p.info.as_ref().is_some_and(|info| info.steam_id != "BOT")
-        }) {
-
-            let info = match &player.info {
-                Some(info) => info,
-                None => continue,
-            };
-
-            let steam_id: u64 = u64::from(SteamID::from_steam3(&info.steam_id).unwrap());
-
-            let ticks_since_event = self
-                .jg
-                .teleported(&steam_id, ticknum)
-                .min(self.jg.spawned(&steam_id, ticknum));
-
+            let guard = &state.fast.guard;
+            let ticks_since_event = guard.teleported(fast.pid, ticknum).min(guard.spawned(fast.pid, ticknum));
             if ticks_since_event < 60 {
                 if ticks_since_event == 0 {
                     self.detections
-                        .retain(|det| det.player != steam_id || (ticknum - det.tick) > 60);
+                        .retain(|det| det.player != fast.sid || ticknum.wrapping_sub(det.tick) > 60);
                 }
                 continue;
             }
 
-            self.ticks
-                .get_mut(0)
-                .unwrap()
-                .insert(steam_id, player.clone());
+            let samples = self.samples.entry(fast.pid);
+            if samples.is_empty() {
+                samples.resize(window, Sample::default());
+            }
+            samples[(call % window as u64) as usize] =
+                Sample { call, yaw: player.view_angle, pitch: player.pitch_angle, eye: fast.eye };
+            // The player's sample `age` calls ago
+            let past = |age: usize| {
+                let wanted = call.checked_sub(age as u64).filter(|&wanted| wanted > 0 && age < window)?;
+                let sample = &samples[(wanted % window as u64) as usize];
+                (sample.call == wanted).then_some(sample)
+            };
 
-            let current_angle = (player.view_angle, player.pitch_angle);
+            let first_match = (1..window.min(call as usize)).find(|&age| {
+                past(age).is_some_and(|sample| {
+                    let dot = dot(fast.eye, sample.eye);
+                    !dot.is_nan() && !config.max_delta_first_third.at_least(dot)
+                })
+            });
+            let Some(i) = first_match else { continue };
 
-            let mut match_index: Option<usize> = None;
-            let mut delta_one = 0.0;
-
-            for i in 1..self.ticks.len() {
-
-                let past_player = match self.ticks.get(i).and_then(|m| m.get(&steam_id)) {
-                    Some(p) => p,
-                    None => continue,
-                };
-
-                if !(past_player.in_pvs && past_player.state == PlayerState::Alive) {
+            let mid = (1 + i) / 2;
+            let mids = if (i - 1) % 2 != 0 { &[mid, mid + 1][..] } else { &[mid][..] };
+            for &m in mids {
+                let Some(middle) = past(m) else { continue };
+                if !config.min_delta_second_third.above(dot(fast.eye, middle.eye))
+                    || guard.fired(fast.pid, ticknum) > i as u32 + 5
+                {
                     continue;
                 }
-
-                let past_angle = (past_player.view_angle, past_player.pitch_angle);
-                let delta = angle_delta(current_angle, past_angle);
-
-                if delta < max_delta_first_third {
-                    delta_one = delta;
-                    match_index = Some(i);
-                    break;
-                }
-            }
-
-            if let Some(i) = match_index {
-
-                let mid = (1 + i) / 2;
-                let mut mids = vec![mid];
-
-                if (i - 1) % 2 != 0 {
-                    mids.push(mid + 1);
-                }
-
-                for m in &mids {
-
-                    if let Some(mid_player) = self.ticks.get(*m).and_then(|map| map.get(&steam_id)) {
-
-                        let mid_angle = (mid_player.view_angle, mid_player.pitch_angle);
-                        let mid_delta = angle_delta(current_angle, mid_angle);
-
-                        if mid_delta > min_delta_second_third 
-                            && self.jg.fired(&steam_id, ticknum) <= (i as u32 + 5) {
-                            let class_name = player.class_name();
-                            let weapon_name = state.get_player_weapon(player);
-                            self.detections.push(Detection {
-                                tick: ticknum,
-                                algorithm: self.algorithm_name().to_string(),
-                                player: steam_id,
-                                data: json!({
-                                    "class": class_name,
-                                    "weapon": weapon_name,
-                                    "angle_current": current_angle,
-                                    "angle_middle": (mid_player.view_angle, mid_player.pitch_angle),
-                                    "angle_trigger": (player.view_angle, player.pitch_angle),
-                                    "delta_1_3": delta_one,
-                                    "delta_2_3": mid_delta,
-                                    "match_index": i,
-                                    "middle_indices": mids,
-                                    "middle_trigger": m,
-                                }),
-                            });
-                        }
-                    }
-                }
+                let delta = |sample: &Sample| unit_vec_angle_delta(fast.eye, sample.eye);
+                let current_angle = (player.view_angle, player.pitch_angle);
+                self.detections.push(Detection {
+                    tick: ticknum,
+                    algorithm: "angle_history".to_string(),
+                    player: fast.sid,
+                    data: json!({
+                        "class": player.class_name(),
+                        "weapon": state.weapon_name(fast),
+                        "angle_current": current_angle,
+                        "angle_middle": (middle.yaw, middle.pitch),
+                        "angle_trigger": current_angle,
+                        "delta_1_3": past(i).map_or(0.0, delta),
+                        "delta_2_3": delta(middle),
+                        "match_index": i,
+                        "middle_indices": mids,
+                        "middle_trigger": m,
+                    }),
+                });
             }
         }
         Ok(vec![])
     }
 
-    fn handled_messages(&self) -> Result<Vec<tf_demo_parser::MessageType>, bool> {
-        self.jg.handled_messages()
+    // Both only for the shared spawn/teleport/shot times in `state.fast.guard`
+    fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
+        Ok(vec![MessageType::GameEvent, MessageType::TempEntities])
     }
 
-    fn on_message(
-        &mut self,
-        message: &tf_demo_parser::demo::message::Message,
-        state: &CheatAnalyserState,
-        parser_state: &ParserState,
-        tick: tf_demo_parser::demo::data::DemoTick,
-    ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        Ok(vec![])
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(Vec::new())
     }
 
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
@@ -183,6 +162,7 @@ impl<'a> CheatAlgorithm<'a> for AngleHistory {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.config = None;
         Some(&mut self.params)
     }
 }

@@ -4,6 +4,10 @@ pub mod base {
     pub mod demo_handler_base;
 }
 
+// Faster parser and base for rewritten algorithms (docs/fast_parser.md)
+#[cfg(not(feature = "legacy"))]
+pub mod fast;
+
 pub mod header_view;
 pub mod playerlist_view;
 pub mod chat_view;

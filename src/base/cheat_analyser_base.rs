@@ -476,6 +476,10 @@ pub struct CheatAnalyserState {
     pub resource_account_ids: HashMap<EntityId, u32>,
     pub user_cmds: Vec<tf_demo_parser::demo::packet::usercmd::UserCmdPacket>,
     pub console_cmds: Vec<tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket>,
+    /// Per-player data shared by the algorithms rewritten for the fast parser.
+    #[cfg(not(feature = "legacy"))]
+    #[serde(skip)]
+    pub fast: crate::fast::FastState,
 }
 
 /// A simulation tick can't run this far ahead of the server tick (the tickbase leads it by a few
@@ -483,7 +487,7 @@ pub struct CheatAnalyserState {
 /// after a network base step the value decodes ~100 ticks ahead; it belongs to the previous base.
 const MAX_SIM_TICK_LEAD: i64 = 50;
 
-fn decode_simtick(server_tick: u32, player: &Player) -> i64 {
+pub(crate) fn decode_simtick(server_tick: u32, player: &Player) -> i64 {
     let server_tick = server_tick as i64;
     let sim = reconstruct_simtick(server_tick, u32::from(player.entity) as i64, player.simtime as i64);
     if sim - server_tick > MAX_SIM_TICK_LEAD {
@@ -496,6 +500,10 @@ fn decode_simtick(server_tick: u32, player: &Player) -> i64 {
 impl CheatAnalyserState {
     /// Full simulation tick of a player, decoded from the 8-bit networked simtime when it was received.
     pub fn sim_tick(&self, player: &Player) -> i64 {
+        #[cfg(not(feature = "legacy"))]
+        if let Some(sim) = self.fast.sim_tick_of(player.entity) {
+            return sim;
+        }
         match self.sim_ticks.get(&player.entity) {
             Some(&sim) => sim,
             None => decode_simtick(self.server_tick, player),
@@ -582,6 +590,11 @@ impl CheatAnalyserState {
     }
 
     pub fn get_or_create_player(&mut self, entity_id: EntityId) -> &mut Player {
+        #[cfg(not(feature = "legacy"))]
+        if let Some(index) = self.fast.player_index(entity_id) {
+            #[allow(clippy::indexing_slicing)]
+            return &mut self.players[index];
+        }
         let index = match self
             .players
             .iter()
@@ -599,6 +612,8 @@ impl CheatAnalyserState {
                 index
             }
         };
+        #[cfg(not(feature = "legacy"))]
+        self.fast.player_added(entity_id, index);
 
         #[allow(clippy::indexing_slicing)]
         &mut self.players[index]
@@ -612,10 +627,14 @@ impl CheatAnalyserState {
     }
 
     pub fn set_entid_to_userid(&mut self, entid: EntityId, userid: UserId) {
+        #[cfg(not(feature = "legacy"))]
+        self.fast.userid_changed(entid, userid.clone());
         self.entid_to_userid.insert(entid, userid);
     }
 
     pub fn set_userid_to_id64(&mut self, userid: UserId, id64: u64) {
+        #[cfg(not(feature = "legacy"))]
+        self.fast.sid_changed(userid.clone(), id64);
         self.userid_to_id64.insert(userid, id64);
     }
 
@@ -657,7 +676,7 @@ fn message_mask(types: &[MessageType]) -> u64 {
     types.iter().fold(0, |mask, message_type| mask | (1u64 << (*message_type as u8)))
 }
 
-fn mask_contains(mask: u64, message_type: MessageType) -> bool {
+pub(crate) fn mask_contains(mask: u64, message_type: MessageType) -> bool {
     (mask >> (message_type as u8)) & 1 != 0
 }
 
@@ -684,7 +703,7 @@ impl Hasher for IdentityHasher {
 
 /// Which class-specific handler an entity's server class uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-enum EntityHandler {
+pub(crate) enum EntityHandler {
     #[default]
     None,
     Player,
@@ -697,13 +716,13 @@ enum EntityHandler {
 
 /// Per-ServerClass information, computed once when the data tables are received.
 #[derive(Debug, Clone, Copy, Default)]
-struct ClassKind {
-    is_weapon: bool,
-    handler: EntityHandler,
+pub(crate) struct ClassKind {
+    pub(crate) is_weapon: bool,
+    pub(crate) handler: EntityHandler,
 }
 
 impl ClassKind {
-    fn new(class_name: &str) -> Self {
+    pub(crate) fn new(class_name: &str) -> Self {
         let handler = match class_name {
             "CTFPlayer" => EntityHandler::Player,
             "CTFPlayerResource" => EntityHandler::PlayerResource,
@@ -772,7 +791,7 @@ enum PlayerPropField {
 
 /// CTFPlayerResource array fields (the table name is the array, the prop name the player index).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum ResourceField {
+pub(crate) enum ResourceField {
     Team,
     MaxHealth,
     Class,
@@ -781,6 +800,21 @@ enum ResourceField {
     UserId,
     AccountId,
     Other,
+}
+
+impl ResourceField {
+    pub(crate) fn new(table_name: &str) -> Self {
+        match table_name {
+            "m_iTeam" => ResourceField::Team,
+            "m_iMaxHealth" => ResourceField::MaxHealth,
+            "m_iPlayerClass" => ResourceField::Class,
+            "m_iChargeLevel" => ResourceField::Charge,
+            "m_iPing" => ResourceField::Ping,
+            "m_iUserID" => ResourceField::UserId,
+            "m_iAccountID" => ResourceField::AccountId,
+            _ => ResourceField::Other,
+        }
+    }
 }
 
 /// What the base analyser does with a send prop, derived from its compile-time names
@@ -809,19 +843,9 @@ impl PropInfo {
             "m_angEyeAngles[0]" => PlayerPropField::EyeAnglesPitch,
             _ => PlayerPropField::None,
         };
-        let resource = u32::from_str(prop_name.as_str()).ok().map(|player_id| {
-            let field = match table_name.as_str() {
-                "m_iTeam" => ResourceField::Team,
-                "m_iMaxHealth" => ResourceField::MaxHealth,
-                "m_iPlayerClass" => ResourceField::Class,
-                "m_iChargeLevel" => ResourceField::Charge,
-                "m_iPing" => ResourceField::Ping,
-                "m_iUserID" => ResourceField::UserId,
-                "m_iAccountID" => ResourceField::AccountId,
-                _ => ResourceField::Other,
-            };
-            (player_id, field)
-        });
+        let resource = u32::from_str(prop_name.as_str())
+            .ok()
+            .map(|player_id| (player_id, ResourceField::new(table_name.as_str())));
         PropInfo {
             item_definition_index: prop_name == "m_iItemDefinitionIndex",
             player_field,
@@ -854,11 +878,11 @@ pub struct CheatAnalyser<'a> {
     class_kinds: Vec<ClassKind>,       // indexed by ClassId
     prop_infos: PropInfoCache,
     handled_message_mask: u64,
-    algorithm_message_masks: Vec<u64>, // indexed like `algorithms`
+    pub(crate) algorithm_message_masks: Vec<u64>, // indexed like `algorithms`
     // Cost learning: algorithms are timed on one out of every SAMPLE_INTERVAL ticks.
-    cost_sampling: bool,
-    cost_sample_ticks: u32,
-    algorithm_sampled_nanos: Vec<u64>, // indexed like `algorithms`
+    pub(crate) cost_sampling: bool,
+    pub(crate) cost_sample_ticks: u32,
+    pub(crate) algorithm_sampled_nanos: Vec<u64>, // indexed like `algorithms`
     algorithm_finish_nanos: Vec<u64>,  // indexed like `algorithms`
     // The live scanner only wants the detections from `analyse_from_tick` on. Each algorithm
     // receives ticks, packets and messages (plus the signon data) from its own start tick: its
@@ -866,12 +890,15 @@ pub struct CheatAnalyser<'a> {
     // algorithms that need the whole demo (`whole_demo`) start at 0. The game state is still built
     // from the whole demo.
     analyse_from_tick: u32,
-    in_signon: bool,
+    pub(crate) in_signon: bool,
     whole_demo: Vec<bool>,  // indexed like `algorithms`
     start_ticks: Vec<u32>,  // indexed like `algorithms`
-    running: Vec<bool>,     // indexed like `algorithms`: the start tick is reached
+    pub(crate) running: Vec<bool>,     // indexed like `algorithms`: the start tick is reached
     next_start_tick: u32,   // earliest start tick of the algorithms that are not running yet
     base_message_mask: u64,
+    /// Algorithms that take the fast parser's frames, indexed like `algorithms`.
+    #[cfg(not(feature = "legacy"))]
+    pub(crate) fast_native: Vec<bool>,
 }
 
 impl<'a> Default for CheatAnalyser<'a> {
@@ -902,6 +929,8 @@ impl<'a> Default for CheatAnalyser<'a> {
             running: Default::default(),
             next_start_tick: u32::MAX,
             base_message_mask: message_mask(&BASE_MESSAGE_TYPES),
+            #[cfg(not(feature = "legacy"))]
+            fast_native: Vec::new(),
         }
     }
 }
@@ -1167,6 +1196,8 @@ impl<'a> CheatAnalyser<'a> {
             running: vec![true; algorithm_count],
             next_start_tick: u32::MAX,
             base_message_mask: message_mask(&BASE_MESSAGE_TYPES),
+            #[cfg(not(feature = "legacy"))]
+            fast_native: Vec::new(),
         };
         analyser.activate_message_filter();
         analyser
@@ -1208,7 +1239,7 @@ impl<'a> CheatAnalyser<'a> {
 
     /// Starts the algorithms whose start tick is reached. Once started they keep running, even if
     /// a broken demo jumps back to lower ticks.
-    fn update_running(&mut self) {
+    pub(crate) fn update_running(&mut self) {
         let tick = u32::from(self.tick);
         if tick < self.next_start_tick {
             return;
@@ -1386,7 +1417,7 @@ impl<'a> CheatAnalyser<'a> {
     // This code doesn't include the very first interval in any averages.
     // I didn't intend for that but it makes sense to exclude the intitial interval since
     // there tends to be a lot of boiler plate stuff which throws off the average anyway.
-    fn check_progress(&mut self) {
+    pub(crate) fn check_progress(&mut self) {
         const PROGRESS_UPDATE_INTERVAL_MS: u128 = 1000;
         const TPS_ROLLING_AVERAGE_WINDOW: u32 = 10;
         let tick: u32 = self.tick.into();
@@ -1999,7 +2030,13 @@ impl<'a> CheatAnalyser<'a> {
                     .user_info_history
                     .insert(id64, user_info.clone().into());
             }
+            #[cfg(not(feature = "legacy"))]
+            let steam_id = user_info.player_info.steam_id.clone();
             self.state.get_or_create_player(ent_id).info = Some(user_info.into());
+            #[cfg(not(feature = "legacy"))]
+            if let Some(index) = self.state.fast.player_index(ent_id) {
+                self.state.fast.info_changed(index, &steam_id);
+            }
         }
 
         Ok(())

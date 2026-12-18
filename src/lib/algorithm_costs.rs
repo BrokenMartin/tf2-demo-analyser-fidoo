@@ -22,7 +22,11 @@ pub const SAMPLE_INTERVAL: u32 = 8;
 /// Weight of a new demo's measurement in the running average.
 const NEW_SAMPLE_WEIGHT: f64 = 0.25;
 
+#[cfg(not(feature = "legacy"))]
 const PROFILE_FILE: &str = "algo_costs.json";
+/// The old parser and algorithms have other costs, so `legacy` builds learn separately.
+#[cfg(feature = "legacy")]
+const PROFILE_FILE: &str = "algo_costs_legacy.json";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct CostProfile {

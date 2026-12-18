@@ -1,6 +1,3 @@
-#[cfg(feature = "rcon")]
-compile_error!("The 'rcon' feature is GUI-only and cannot be enabled for the CLI target.");
-
 use analysis_template::{
     base::cheat_analyser_base::CheatAnalyser,
     chat_view::parse_chat,

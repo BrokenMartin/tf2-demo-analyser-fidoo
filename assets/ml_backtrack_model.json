@@ -1,0 +1,38 @@
+{
+  "features": [
+    "shift_strength",
+    "shift_share",
+    "strong_share",
+    "older_share",
+    "deep_strength",
+    "deep_share",
+    "excess",
+    "time_support",
+    "victim_support",
+    "ping_swing",
+    "update_gaps",
+    "uncertain_shifts"
+  ],
+  "peer_upper": [
+    10,
+    11,
+    11,
+    11,
+    11
+  ],
+  "intercept": -6.108386539658868,
+  "weights": [
+    1.9835319283445765,
+    0.0,
+    0.1210346652222498,
+    0.008522098455199004,
+    0.0,
+    0.08129829396428485,
+    0.5980507933449579,
+    0.0,
+    0.0,
+    -0.12736777920410802,
+    -0.052901215549166124,
+    -0.07700575864963519
+  ]
+}

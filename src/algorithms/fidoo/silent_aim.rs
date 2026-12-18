@@ -2,46 +2,74 @@ use std::collections::{HashMap, VecDeque};
 
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
+use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
 use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::parser::analyser::Class;
-use tf_demo_parser::demo::sendprop::SendPropIdentifier;
 use tf_demo_parser::demo::vector::Vector;
-use tf_demo_parser::ParserState;
+use tf_demo_parser::{MessageType, ParserState};
 
-use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
+use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::{dot, AngleGate, ClassMap, FastPlayer, PerPlayer, PropCodes, PropInterest, PropPattern, TempFrame, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::{angles_to_unit_vec, handle_to_entid, unit_vec_angle_delta, FxHashMap};
-use crate::util::nocrex::jankguard::JankGuard;
+use crate::util::helpers::{handle_to_entid, unit_vec_angle_delta, FxHashMap};
 
+const ALGO_NAME: &str = "fidoo/silent_aim";
 const TELEPORT_DIST_SQ: f32 = 256.0 * 256.0;
 // Frames deflected by at least this fraction of the peak belong to the excursion. Kept above 0.5 so
 // interpolated halfway frames on the way back are not counted as a second excursion angle.
 const EXCURSION_PEAK_FRACTION: f32 = 0.6;
-const ANIM_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_hPlayer");
-const ANIM_EVENT: SendPropIdentifier = SendPropIdentifier::new("DT_TEPlayerAnimEvent", "m_iEvent");
+/// Attack events are forgotten after this many ticks
+const EVENT_TICKS: u32 = 64;
+/// Ticks after a spawn or teleport without snapshots
+const IMMUNE_TICKS: u32 = 60;
 const ANIM_ATTACK_PRIMARY: i64 = 0;
 const ANIM_CUSTOM_GESTURE: i64 = 20;
 const TF_DMG_CUSTOM_BURNING: u16 = 3;
 const TF_DMG_CUSTOM_BLEEDING: u16 = 34;
 
-#[derive(Clone, Debug)]
+/// Props of the temp entities, see `PropCodes`
+const PROPS: &[PropPattern] = &[
+    PropPattern::id("DT_TEFireBullets", "m_iPlayer"),
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_hPlayer"),
+    PropPattern::id("DT_TEPlayerAnimEvent", "m_iEvent"),
+];
+const BULLETS_PLAYER: u8 = 1;
+const ANIM_PLAYER: u8 = 2;
+const ANIM_EVENT: u8 = 3;
+
+/// Temp entities that show an attack
+#[derive(Clone, Copy, Default, PartialEq)]
+enum EventKind {
+    #[default]
+    Other,
+    FireBullets,
+    PlayerAnim,
+}
+
+fn event_kind(class_name: &str) -> EventKind {
+    match class_name {
+        "CTEFireBullets" => EventKind::FireBullets,
+        "CTEPlayerAnimEvent" => EventKind::PlayerAnim,
+        _ => EventKind::Other,
+    }
+}
+
+/// The view of a player on one tick
+#[derive(Clone, Copy, Debug)]
 struct PlayerSnapshot {
     tick: u32,
-    /// Decoded simulation tick
-    sim_tick: i64,
     position: Vector,
     view_angle: f32,
     pitch_angle: f32,
-    /// `angles_to_unit_vec(view_angle, pitch_angle)`, so `angle_delta`s between snapshots don't
-    /// convert the same angles again (`unit_vec_angle_delta` gives the same bits)
+    /// `FastPlayer::eye`
     unit: (f32, f32, f32),
     weapon_category: WeaponCategory,
 }
 
-#[derive(Clone, Debug)]
+/// One update of a player: the ticks with the same simulation tick and view
+#[derive(Clone, Copy, Debug)]
 struct MeleeSnapshot {
     first_tick: u32,
     last_tick: u32,
@@ -50,25 +78,35 @@ struct MeleeSnapshot {
     view_angle: f32,
     pitch_angle: f32,
     unit: (f32, f32, f32),
-    weapon_category: WeaponCategory,
-    rocket_launcher: bool,
-    is_knife: bool,
-    weapon_name: String,
+    weapon: WeaponInfo,
+    /// `FastPlayer::weapon`
+    weapon_name: u16,
 }
 
-#[derive(Default)]
-struct PlayerHistoryState {
-    pvs_ticks: u32,
-    history: VecDeque<PlayerSnapshot>,
-    melee_history: VecDeque<MeleeSnapshot>,
-    last_update_tick: u32,
-    /// Recent attack ticks (JankGuard only keeps the latest one)
-    fire_ticks: VecDeque<u32>,
-    /// Recent direct PlayerHurt ticks (excluding DoT burn/bleed)
-    melee_hurt_ticks: VecDeque<u32>,
-    /// Recent primary melee attack / backstab gesture animation ticks
-    melee_anim_ticks: VecDeque<u32>,
-}
+const NO_SNAPSHOT: PlayerSnapshot = PlayerSnapshot {
+    tick: 0,
+    position: Vector { x: 0.0, y: 0.0, z: 0.0 },
+    view_angle: 0.0,
+    pitch_angle: 0.0,
+    unit: (0.0, 0.0, 0.0),
+    weapon_category: WeaponCategory::Excluded,
+};
+
+const NO_MELEE_SNAPSHOT: MeleeSnapshot = MeleeSnapshot {
+    first_tick: 0,
+    last_tick: 0,
+    sim_tick: 0,
+    position: Vector { x: 0.0, y: 0.0, z: 0.0 },
+    view_angle: 0.0,
+    pitch_angle: 0.0,
+    unit: (0.0, 0.0, 0.0),
+    weapon: NO_WEAPON,
+    weapon_name: 0,
+};
+
+/// Updates kept per player, and the size of their ring buffer
+const MELEE_HISTORY: usize = 10;
+const MELEE_RING: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WeaponCategory {
@@ -77,6 +115,194 @@ enum WeaponCategory {
     Sapper,
     Projectile,
     Excluded,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WeaponInfo {
+    category: WeaponCategory,
+    rocket_launcher: bool,
+    is_knife: bool,
+}
+
+const NO_WEAPON: WeaponInfo = WeaponInfo { category: WeaponCategory::Excluded, rocket_launcher: false, is_knife: false };
+/// Weapon name and server class no weapon has
+const NO_WEAPON_KEY: (u16, u16) = (u16::MAX, u16::MAX);
+
+struct PlayerHistoryState {
+    /// Number of the last `on_tick` with the player in the list, see `SilentAim::track`
+    seen: u32,
+    /// Tick of the latest attack event (0 = none). Survives `forget`.
+    last_fire: u32,
+    /// Latest entry of `fire_ticks`, 0 when that is empty
+    newest_fire: u32,
+    /// No entry of `fire_ticks` is later than this
+    max_fire: u32,
+    /// First tick on which an entry of the event queues is too old
+    next_prune: u32,
+    pvs_ticks: u32,
+    last_update_tick: u32,
+    /// `FastPlayer::weapon` and server class that `weapon` belongs to
+    weapon_key: (u16, u16),
+    weapon: WeaponInfo,
+    /// Number of snapshots in `history` and the place of the newest one (ring buffer)
+    history_len: usize,
+    history_newest: usize,
+    melee_len: usize,
+    melee_newest: usize,
+    /// Bit N: the Nth newest entry of `melee_history` holds a melee weapon
+    melee_weapons: u32,
+    history: Box<[PlayerSnapshot]>,
+    melee_history: Box<[MeleeSnapshot; MELEE_RING]>,
+    /// Recent attack ticks: the latest one of every tick the player was in the list
+    fire_ticks: VecDeque<u32>,
+    /// Recent direct PlayerHurt ticks (excluding DoT burn/bleed)
+    melee_hurt_ticks: VecDeque<u32>,
+    /// Recent primary melee attack / backstab gesture animation ticks
+    melee_anim_ticks: VecDeque<u32>,
+}
+
+impl Default for PlayerHistoryState {
+    fn default() -> Self {
+        PlayerHistoryState {
+            seen: 0,
+            last_fire: 0,
+            newest_fire: 0,
+            max_fire: 0,
+            next_prune: u32::MAX,
+            pvs_ticks: 0,
+            last_update_tick: 0,
+            weapon_key: NO_WEAPON_KEY,
+            weapon: NO_WEAPON,
+            history_len: 0,
+            history_newest: 0,
+            melee_len: 0,
+            melee_newest: 0,
+            melee_weapons: 0,
+            history: Box::default(),
+            melee_history: Box::new([NO_MELEE_SNAPSHOT; MELEE_RING]),
+            fire_ticks: VecDeque::new(),
+            melee_hurt_ticks: VecDeque::new(),
+            melee_anim_ticks: VecDeque::new(),
+        }
+    }
+}
+
+impl PlayerHistoryState {
+    /// The player was missing from the list: only the last attack tick stays.
+    #[cold]
+    fn forget(&mut self) {
+        self.clear_history();
+        self.pvs_ticks = 0;
+        self.last_update_tick = 0;
+        self.newest_fire = 0;
+        self.max_fire = 0;
+        self.next_prune = u32::MAX;
+        self.fire_ticks.clear();
+        self.melee_hurt_ticks.clear();
+        self.melee_anim_ticks.clear();
+    }
+
+    #[inline(always)]
+    fn clear_history(&mut self) {
+        self.history_len = 0;
+        self.melee_len = 0;
+        self.melee_weapons = 0;
+    }
+
+    /// The `index`th newest snapshot
+    #[inline(always)]
+    fn snapshot(&self, index: usize) -> &PlayerSnapshot {
+        &self.history[self.history_newest.wrapping_sub(index) & (self.history.len() - 1)]
+    }
+
+    /// The `index`th newest update
+    #[inline(always)]
+    fn update(&self, index: usize) -> &MeleeSnapshot {
+        &self.melee_history[self.melee_newest.wrapping_sub(index) % MELEE_RING]
+    }
+
+    #[inline(always)]
+    fn push_snapshot(&mut self, snapshot: PlayerSnapshot, max_len: usize) {
+        if self.history.is_empty() {
+            self.history = vec![NO_SNAPSHOT; max_len.next_power_of_two()].into_boxed_slice();
+        }
+        self.history_newest = (self.history_newest + 1) & (self.history.len() - 1);
+        self.history[self.history_newest] = snapshot;
+        self.history_len = (self.history_len + 1).min(max_len);
+    }
+
+    #[inline(always)]
+    fn push_update(&mut self, update: MeleeSnapshot) {
+        self.melee_newest = (self.melee_newest + 1) % MELEE_RING;
+        self.melee_history[self.melee_newest] = update;
+        self.melee_len = (self.melee_len + 1).min(MELEE_HISTORY);
+        self.melee_weapons = self.melee_weapons << 1 | u32::from(update.weapon.category == WeaponCategory::Melee);
+    }
+
+    fn push_fire(&mut self, tick: u32) {
+        self.fire_ticks.push_back(tick);
+        self.newest_fire = tick;
+        self.max_fire = self.max_fire.max(tick);
+        self.next_prune = self.next_prune.min(tick.saturating_add(EVENT_TICKS + 1));
+    }
+
+    fn push_hurt(&mut self, tick: u32) {
+        if self.melee_hurt_ticks.back() != Some(&tick) {
+            self.melee_hurt_ticks.push_back(tick);
+            self.next_prune = self.next_prune.min(tick.saturating_add(EVENT_TICKS + 1));
+        }
+    }
+
+    fn push_anim(&mut self, tick: u32) {
+        if self.melee_anim_ticks.back() != Some(&tick) {
+            self.melee_anim_ticks.push_back(tick);
+            self.next_prune = self.next_prune.min(tick.saturating_add(EVENT_TICKS + 1));
+        }
+    }
+
+    /// Drops attack events older than `EVENT_TICKS`.
+    fn prune_events(&mut self, tick: u32) {
+        self.next_prune = u32::MAX;
+        for queue in [&mut self.fire_ticks, &mut self.melee_hurt_ticks, &mut self.melee_anim_ticks] {
+            while let Some(&oldest) = queue.front() {
+                let end = oldest.saturating_add(EVENT_TICKS + 1);
+                if end > tick {
+                    self.next_prune = self.next_prune.min(end);
+                    break;
+                }
+                queue.pop_front();
+            }
+        }
+        if self.fire_ticks.is_empty() {
+            self.newest_fire = 0;
+        }
+    }
+}
+
+/// The parameters, and limits derived from them
+struct Config {
+    enabled: bool,
+    tick_window: usize,
+    exact_match_epsilon: f32,
+    near_exact_epsilon: f32,
+    min_delta_second_third: f32,
+    min_delta_near_exact: f32,
+    min_ratio: f32,
+    max_excursion_angles: usize,
+    max_excursion_hold_ticks: u32,
+    min_pvs_ticks: u32,
+    require_fire: bool,
+    fire_sync_ticks_before: u32,
+    fire_sync_ticks_after: u32,
+    melee: MeleeParams,
+    /// Above: too far from the anchor to be a return to it
+    drift: AngleGate,
+    /// Below: too close to the current view to be an excursion, whatever the anchor is
+    excursion: AngleGate,
+    /// Below: too close to the current view for a melee excursion
+    melee_leg: AngleGate,
+    /// An attack more than this many ticks ago can't belong to an excursion that just ended
+    max_fire_age: u32,
 }
 
 struct MeleeParams {
@@ -94,14 +320,75 @@ struct MeleeParams {
     melee_anim_sync_ticks_before: u32,
 }
 
+/// More than the rounding errors of three angles between unit vectors (degrees)
+const ANGLE_MARGIN: f32 = 0.2;
+
+impl Config {
+    fn new(params: &Parameters) -> Self {
+        let float = |name| get_parameter_value::<f32>(params, name);
+        let int = |name| get_parameter_value::<i32>(params, name);
+        let tick_window = int("tick_window").max(2) as usize;
+        let max_delta_first_third = float("max_delta_first_third");
+        let min_delta_second_third = float("min_delta_second_third");
+        let exact_match_epsilon = float("exact_match_epsilon");
+        let near_exact_epsilon = float("near_exact_epsilon");
+        let min_delta_near_exact = float("min_delta_near_exact");
+        let require_fire = get_parameter_value::<bool>(params, "require_fire");
+        let fire_sync_ticks_before = int("fire_sync_ticks_before").max(0) as u32;
+        let melee = MeleeParams {
+            exact_match_epsilon,
+            near_exact_epsilon,
+            melee_max_drift: float("melee_max_drift"),
+            melee_min_delta: float("melee_min_delta"),
+            melee_min_delta_near_exact: float("melee_min_delta_near_exact"),
+            melee_min_ratio: float("melee_min_ratio"),
+            melee_min_surround_ratio: float("melee_min_surround_ratio"),
+            melee_two_tick_min_delta: float("melee_two_tick_min_delta"),
+            require_fire,
+            fire_sync_ticks_before,
+            melee_fire_sync_ticks_after: int("melee_fire_sync_ticks_after").max(0) as u32,
+            melee_anim_sync_ticks_before: int("melee_anim_sync_ticks_before").max(0) as u32,
+        };
+        // The excursion is that far from the current view or from the anchor, and those two are at
+        // most the allowed drift apart.
+        let near_exact = min_delta_near_exact.min(min_delta_second_third) - exact_match_epsilon.max(near_exact_epsilon);
+        let drifting = min_delta_second_third - exact_match_epsilon.max(max_delta_first_third);
+        let melee_leg = melee.melee_min_delta_near_exact.min(melee.melee_min_delta).min(melee.melee_two_tick_min_delta);
+        Config {
+            enabled: get_parameter_value::<bool>(params, "enabled"),
+            tick_window,
+            exact_match_epsilon,
+            near_exact_epsilon,
+            min_delta_second_third,
+            min_delta_near_exact,
+            min_ratio: float("min_ratio"),
+            max_excursion_angles: int("max_excursion_angles").max(1) as usize,
+            max_excursion_hold_ticks: int("max_excursion_hold_ticks").max(0) as u32,
+            min_pvs_ticks: int("min_pvs_ticks").max(1) as u32,
+            require_fire,
+            fire_sync_ticks_before,
+            fire_sync_ticks_after: int("fire_sync_ticks_after").max(0) as u32,
+            melee,
+            drift: AngleGate::new(max_delta_first_third.max(exact_match_epsilon)),
+            excursion: AngleGate::new(near_exact.min(drifting) - ANGLE_MARGIN),
+            melee_leg: AngleGate::new(melee_leg),
+            // Adjacent snapshots are at most 2 ticks apart
+            max_fire_age: fire_sync_ticks_before.saturating_add(2 * tick_window as u32),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SilentAim {
-    player_states: FxHashMap<u64, PlayerHistoryState>,
-    jg: JankGuard,
+    player_states: PerPlayer<PlayerHistoryState>,
+    /// Number of `on_tick` calls so far
+    runs: u32,
+    config: Option<Config>,
     params: Parameters,
-    detections: Vec<Detection>,
-    // classify_weapon_entity and is_rocket_launcher results by (entity_class, weapon_name)
-    weapon_categories: FxHashMap<(String, String), (WeaponCategory, bool)>,
+    codes: PropCodes,
+    event_kinds: ClassMap<EventKind>,
+    /// By `FastPlayer::weapon` and server class
+    weapons: FxHashMap<(u16, u16), WeaponInfo>,
 }
 
 impl SilentAim {
@@ -364,13 +651,7 @@ impl SilentAim {
     /// In TF2, Hitscan (CTEFireBullets / CTEPlayerAnimEvent), Melee (CTEPlayerAnimEvent / PlayerHurt),
     /// and Projectile weapons (CTEPlayerAnimEvent on launch) emit firing messages.
     /// Only Sapper placement lacks attack animation and bullet events.
-    fn should_skip_fire_check(
-        weapon_category: WeaponCategory,
-        is_exact: bool,
-        ratio: f32,
-        _peak_delta: f32,
-        _delta_0_i: f32,
-    ) -> bool {
+    fn should_skip_fire_check(weapon_category: WeaponCategory, is_exact: bool, ratio: f32) -> bool {
         // Only Sapper placement does not emit attack animation or bullet events
         if weapon_category != WeaponCategory::Sapper {
             return false;
@@ -381,18 +662,18 @@ impl SilentAim {
     }
 
     /// Silent aim overrides the view angles of a single usercmd, so the off-target frames between
-    /// the anchor (history[i]) and the snapback (history[0]) show one distinct angle held for at
+    /// the anchor (snapshot i) and the snapback (snapshot 0) show one distinct angle held for at
     /// most a tick. Human flicks sweep through several angles or hold the deflection longer.
     /// Returns (distinct excursion angles, tick span of the excursion frames).
     fn excursion_shape(
-        history: &VecDeque<PlayerSnapshot>,
+        pstate: &PlayerHistoryState,
         i: usize,
         current_unit: (f32, f32, f32),
         anchor_unit: (f32, f32, f32),
     ) -> (usize, u32) {
         let peak = (1..i)
             .map(|m| {
-                let a = history[m].unit;
+                let a = pstate.snapshot(m).unit;
                 unit_vec_angle_delta(current_unit, a).max(unit_vec_angle_delta(anchor_unit, a))
             })
             .fold(0.0f32, f32::max);
@@ -400,7 +681,7 @@ impl SilentAim {
         let mut angles: Vec<(f32, f32)> = Vec::new();
         let (mut first_tick, mut last_tick) = (u32::MAX, 0u32);
         for m in 1..i {
-            let snap = &history[m];
+            let snap = pstate.snapshot(m);
             let a = (snap.view_angle, snap.pitch_angle);
             // Frames still near either endpoint are not part of the excursion
             if unit_vec_angle_delta(current_unit, snap.unit).min(unit_vec_angle_delta(anchor_unit, snap.unit))
@@ -460,54 +741,84 @@ impl SilentAim {
             || lw.contains("black rose")
     }
 
-    #[inline]
-    fn push_unique_tick(queue: &mut VecDeque<u32>, tick: u32) {
-        if queue.back() != Some(&tick) {
-            queue.push_back(tick);
+    /// State of a player. `runs` counts the finished `on_tick` calls: who wasn't in the list of the last one starts over.
+    #[inline(always)]
+    fn track(states: &mut PerPlayer<PlayerHistoryState>, runs: u32, pid: u16) -> &mut PlayerHistoryState {
+        let state = states.entry(pid);
+        if state.seen < runs {
+            state.forget();
+            state.seen = runs;
+        }
+        state
+    }
+
+    /// Category of the player's weapon, from the entity class name and the display name.
+    #[inline(always)]
+    fn update_weapon(
+        weapons: &mut FxHashMap<(u16, u16), WeaponInfo>,
+        pstate: &mut PlayerHistoryState,
+        state: &CheatAnalyserState,
+        player: &Player,
+        fast: &FastPlayer,
+    ) {
+        let weapon = player.active_weapon.and_then(|entity| state.fast.weapon(entity));
+        let key = (fast.weapon, weapon.map_or(u16::MAX, |weapon| weapon.class));
+        if pstate.weapon_key != key {
+            pstate.weapon_key = key;
+            pstate.weapon = *weapons.entry(key).or_insert_with(|| {
+                let entity_class = player
+                    .active_weapon
+                    .and_then(|entity| state.weapons.get(&entity))
+                    .map(|weapon| weapon.class_name.as_str());
+                let name = state.weapon_name(fast);
+                WeaponInfo {
+                    category: Self::classify_weapon_entity(entity_class, name),
+                    rocket_launcher: Self::is_rocket_launcher(name),
+                    is_knife: entity_class == Some("CTFKnife") || Self::is_knife_name(name),
+                }
+            });
         }
     }
 
-    fn check_melee_continuity(mh: &VecDeque<MeleeSnapshot>, offset: usize, window_len: usize) -> bool {
+    fn check_melee_continuity(pstate: &PlayerHistoryState, offset: usize, window_len: usize) -> bool {
+        let mh = |index: usize| pstate.update(index);
         let c_next_idx = offset;
         let c_idx = offset + 1;
         let a_prev_idx = offset + window_len - 1;
         let a_idx = a_prev_idx - 1;
 
-        if mh[c_idx].first_tick.saturating_sub(mh[a_idx].last_tick) > 8 {
+        if mh(c_idx).first_tick.saturating_sub(mh(a_idx).last_tick) > 8 {
             return false;
         }
-        if mh[a_idx].sim_tick <= mh[a_prev_idx].sim_tick || mh[c_next_idx].sim_tick <= mh[c_idx].sim_tick {
+        if mh(a_idx).sim_tick <= mh(a_prev_idx).sim_tick || mh(c_next_idx).sim_tick <= mh(c_idx).sim_tick {
             return false;
         }
         for idx in offset..a_prev_idx {
-            let newer = &mh[idx];
-            let older = &mh[idx + 1];
+            let newer = mh(idx);
+            let older = mh(idx + 1);
             if newer.first_tick.saturating_sub(older.last_tick) > 4 {
                 return false;
             }
-            let dx = newer.position.x - older.position.x;
-            let dy = newer.position.y - older.position.y;
-            let dz = newer.position.z - older.position.z;
-            if (dx * dx + dy * dy + dz * dz) > TELEPORT_DIST_SQ {
+            if distance_sq(newer.position, older.position) > TELEPORT_DIST_SQ {
                 return false;
             }
         }
         true
     }
 
+    #[inline(always)]
     fn check_melee_snapback(
         pstate: &PlayerHistoryState,
         ticknum: u32,
-        algo_name: &str,
-        steam_id: u64,
-        class_name: &str,
-        mp: &MeleeParams,
+        state: &CheatAnalyserState,
+        player: &Player,
+        fast: &FastPlayer,
+        config: &Config,
     ) -> Option<Detection> {
-        let mh = &pstate.melee_history;
-        if mh.len() < 5 {
+        // The excursion is the third newest update (and the fourth when it took two)
+        if pstate.melee_len < 5 || pstate.melee_weapons & 0b111100 == 0 {
             return None;
         }
-
         // Check current window (offset = 0), and on ticks with a newly arrived PlayerHurt also
         // check slightly older windows (offset = 1..=3) so delayed hurt events up to B + 4 still sync.
         let max_offset = if pstate.melee_hurt_ticks.back() == Some(&ticknum) {
@@ -515,65 +826,76 @@ impl SilentAim {
         } else {
             0
         };
-
         for offset in 0..=max_offset {
-            if mh.len() >= offset + 5 {
-                if let Some(det) =
-                    Self::eval_melee_window(pstate, ticknum, algo_name, steam_id, class_name, mp, offset, false)
-                {
-                    return Some(det);
-                }
+            if pstate.melee_weapons >> (offset + 2) & 1 == 0 || pstate.melee_len < offset + 5 {
+                continue;
             }
-            if mh.len() >= offset + 6 {
-                if let Some(det) =
-                    Self::eval_melee_window(pstate, ticknum, algo_name, steam_id, class_name, mp, offset, true)
-                {
-                    return Some(det);
+            // Every excursion has this leg, and most of the time it is small
+            if !config.melee_leg.at_least(dot(pstate.update(offset + 2).unit, pstate.update(offset + 1).unit)) {
+                continue;
+            }
+            for two_updates in [false, true] {
+                if pstate.melee_len < offset + 5 + usize::from(two_updates) {
+                    continue;
+                }
+                let det = Self::eval_melee_window(pstate, ticknum, state, player, fast, &config.melee, offset, two_updates);
+                if det.is_some() {
+                    return det;
                 }
             }
         }
-
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_melee_window(
         pstate: &PlayerHistoryState,
         ticknum: u32,
-        algo_name: &str,
-        steam_id: u64,
-        class_name: &str,
+        state: &CheatAnalyserState,
+        player: &Player,
+        fast: &FastPlayer,
         mp: &MeleeParams,
         offset: usize,
         two_updates: bool,
     ) -> Option<Detection> {
-        let mh = &pstate.melee_history;
         let window_len = if two_updates { 6 } else { 5 };
         let a_prev_idx = offset + window_len - 1;
         let a_idx = a_prev_idx - 1;
-        let c_next = &mh[offset];
-        let c = &mh[offset + 1];
-        let a = &mh[a_idx];
-        let a_prev = &mh[a_prev_idx];
+        let c_next = pstate.update(offset);
+        let c = pstate.update(offset + 1);
+        let a = pstate.update(a_idx);
+        let a_prev = pstate.update(a_prev_idx);
+        let b_newest = pstate.update(offset + 2);
+        let b_oldest = if two_updates { pstate.update(offset + 3) } else { b_newest };
 
-        let (b_oldest, b_newest) = if two_updates {
-            (&mh[offset + 3], &mh[offset + 2])
+        if b_oldest.weapon.category != WeaponCategory::Melee || b_newest.weapon.category != WeaponCategory::Melee {
+            return None;
+        }
+        if [a_prev, a, c].iter().any(|s| s.weapon.rocket_launcher || s.weapon.category == WeaponCategory::Excluded) {
+            return None;
+        }
+
+        // Attack events, cheaper than the angles
+        let hurt_synced = pstate.melee_hurt_ticks.iter().any(|&t| {
+            t + mp.fire_sync_ticks_before >= b_oldest.first_tick
+                && t <= b_newest.last_tick + mp.melee_fire_sync_ticks_after
+        });
+        let anim_before = if b_newest.weapon.is_knife {
+            mp.fire_sync_ticks_before.max(2)
         } else {
-            (&mh[offset + 2], &mh[offset + 2])
+            mp.melee_anim_sync_ticks_before
         };
+        let anim_synced = !two_updates
+            && offset == 0
+            && pstate.melee_anim_ticks.iter().any(|&t| {
+                t + anim_before >= b_oldest.first_tick && t <= b_newest.last_tick + 1
+            });
+        // `anim_synced` is never set for two updates or an older window
+        if (offset > 0 || mp.require_fire) && !hurt_synced && !anim_synced {
+            return None;
+        }
 
-        if b_oldest.weapon_category != WeaponCategory::Melee || b_newest.weapon_category != WeaponCategory::Melee {
-            return None;
-        }
-        if a_prev.rocket_launcher
-            || a.rocket_launcher
-            || c.rocket_launcher
-            || a_prev.weapon_category == WeaponCategory::Excluded
-            || a.weapon_category == WeaponCategory::Excluded
-            || c.weapon_category == WeaponCategory::Excluded
-        {
-            return None;
-        }
-        if !Self::check_melee_continuity(mh, offset, window_len) {
+        if !Self::check_melee_continuity(pstate, offset, window_len) {
             return None;
         }
 
@@ -652,36 +974,6 @@ impl SilentAim {
             (min_leg, peak, ratio, surround_ratio)
         };
 
-        let hurt_synced = pstate.melee_hurt_ticks.iter().any(|&t| {
-            t + mp.fire_sync_ticks_before >= b_oldest.first_tick
-                && t <= b_newest.last_tick + mp.melee_fire_sync_ticks_after
-        });
-        let anim_before = if b_newest.is_knife {
-            mp.fire_sync_ticks_before.max(2)
-        } else {
-            mp.melee_anim_sync_ticks_before
-        };
-        let anim_synced = !two_updates
-            && offset == 0
-            && pstate.melee_anim_ticks.iter().any(|&t| {
-                t + anim_before >= b_oldest.first_tick && t <= b_newest.last_tick + 1
-            });
-
-        if offset > 0 {
-            if !hurt_synced {
-                return None;
-            }
-        } else if mp.require_fire {
-            let synced = if two_updates {
-                hurt_synced
-            } else {
-                hurt_synced || anim_synced
-            };
-            if !synced {
-                return None;
-            }
-        }
-
         let fire_source = if hurt_synced {
             "hurt"
         } else if anim_synced {
@@ -698,14 +990,15 @@ impl SilentAim {
             1
         };
         let excursion_hold = b_newest.last_tick.saturating_sub(b_oldest.first_tick);
+        let weapon = state.fast.weapon_names.get(usize::from(b_newest.weapon_name)).map_or("unknown", |name| name.as_str());
 
         Some(Detection {
             tick: ticknum,
-            algorithm: algo_name.to_string(),
-            player: steam_id,
+            algorithm: ALGO_NAME.to_string(),
+            player: fast.sid,
             data: json!({
-                "class": class_name,
-                "weapon": b_newest.weapon_name,
+                "class": player.class_name(),
+                "weapon": weapon,
                 "weapon_category": "Melee",
                 "simtime": c.sim_tick,
                 "angle_current": (c.view_angle, c.pitch_angle),
@@ -730,11 +1023,217 @@ impl SilentAim {
             }),
         })
     }
+
+    /// Whether a snapback could end on this tick: there was an attack recently enough, and the view was far enough away
+    /// from where it is now. Rules out nearly all ticks before the exact checks of `check_snapback`.
+    #[inline(always)]
+    fn snapback_possible(pstate: &PlayerHistoryState, ticknum: u32, config: &Config) -> bool {
+        // Only sappers can do without an attack event
+        if config.require_fire
+            && pstate.weapon.category != WeaponCategory::Sapper
+            && pstate.max_fire.saturating_add(config.max_fire_age) < ticknum
+        {
+            return false;
+        }
+        let current = pstate.snapshot(0).unit;
+        let max_lookback = config.tick_window.min(pstate.history_len - 1);
+        (1..max_lookback).any(|m| config.excursion.at_least(dot(current, pstate.snapshot(m).unit)))
+    }
+
+    #[inline(never)]
+    fn check_snapback(
+        pstate: &PlayerHistoryState,
+        ticknum: u32,
+        sim_tick: i64,
+        state: &CheatAnalyserState,
+        player: &Player,
+        fast: &FastPlayer,
+        config: &Config,
+    ) -> Option<Detection> {
+        let weapon_category = pstate.weapon.category;
+        let curr_snap = pstate.snapshot(0);
+        let current_angle = (curr_snap.view_angle, curr_snap.pitch_angle);
+
+        // Search for an anchor snapshot in history [2..=max_lookback]
+        let max_lookback = config.tick_window.min(pstate.history_len - 1);
+
+        for i in 2..=max_lookback {
+            let anchor_snap = pstate.snapshot(i);
+            let anchor_angle = (anchor_snap.view_angle, anchor_snap.pitch_angle);
+            let same_angle = current_angle == anchor_angle;
+
+            // Further from the anchor than max_delta_first_third: most views moved on instead of coming back
+            if !same_angle && config.drift.above(dot(curr_snap.unit, anchor_snap.unit)) {
+                continue;
+            }
+
+            // Verify the total window duration is within silent aimbot flick time (<= 8 ticks)
+            if curr_snap.tick.saturating_sub(anchor_snap.tick) > 8 {
+                continue;
+            }
+
+            // Verify packet and spatial continuity across each adjacent frame in window:
+            // max 2 ticks gap between consecutive snapshots, no teleportation between frames
+            let gap = (0..i).any(|step| {
+                let s_newer = pstate.snapshot(step);
+                let s_older = pstate.snapshot(step + 1);
+                s_newer.tick.saturating_sub(s_older.tick) > 2
+                    || distance_sq(s_newer.position, s_older.position) > TELEPORT_DIST_SQ
+            });
+            if gap {
+                continue;
+            }
+
+            // Exclude quantized pitch baseline glitches
+            if Self::is_quantized_pitch_glitch(curr_snap.pitch_angle)
+                || Self::is_quantized_pitch_glitch(anchor_snap.pitch_angle)
+            {
+                continue;
+            }
+
+            // Exclude console command pitch flipping (+lookup; +lookdown) on baseline
+            if Self::is_pitch_command_flip(curr_snap.pitch_angle, anchor_snap.pitch_angle) {
+                continue;
+            }
+
+            // Specifically filter downward rocket jumping (Soldier + Rocket Launcher + pitch > 20°)
+            if player.class == Class::Soldier
+                && Self::rocket_jump_pitches(pstate.weapon.rocket_launcher, curr_snap.pitch_angle, anchor_snap.pitch_angle)
+            {
+                continue;
+            }
+
+            // Return delta between current angle (t) and anchor angle (t - i), at most the larger of
+            // max_delta_first_third and the epsilon here
+            let delta_0_i = unit_vec_angle_delta(curr_snap.unit, anchor_snap.unit);
+
+            // Check exact angle match (zero drift or within float quantization epsilon)
+            let is_exact = delta_0_i <= config.exact_match_epsilon || same_angle;
+
+            // Snapbacks within f32 precision of the anchor are allowed a smaller excursion
+            let is_near_exact = is_exact || delta_0_i <= config.near_exact_epsilon;
+
+            let min_peak_delta = if is_near_exact {
+                config.min_delta_near_exact.min(config.min_delta_second_third)
+            } else {
+                config.min_delta_second_third
+            };
+
+            let (excursion_angles, excursion_hold) =
+                Self::excursion_shape(pstate, i, curr_snap.unit, anchor_snap.unit);
+            if excursion_angles > config.max_excursion_angles || excursion_hold > config.max_excursion_hold_ticks {
+                continue;
+            }
+
+            // Intermediate spike check: at least one tick strictly between 0 and i must have spiked
+            for m in 1..i {
+                let mid_snap = pstate.snapshot(m);
+                let mid_angle = (mid_snap.view_angle, mid_snap.pitch_angle);
+
+                if matches!(
+                    mid_snap.weapon_category,
+                    WeaponCategory::Melee | WeaponCategory::Excluded
+                ) {
+                    continue;
+                }
+
+                // Skip quantized pitch glitch on intermediate snapshot
+                if Self::is_quantized_pitch_glitch(mid_snap.pitch_angle) {
+                    continue;
+                }
+
+                // Skip extreme engine pitch clamp or console command pitch flips (+lookup; +lookdown)
+                if Self::is_extreme_pitch_clamp(mid_snap.pitch_angle)
+                    || Self::is_pitch_command_flip(curr_snap.pitch_angle, mid_snap.pitch_angle)
+                    || Self::is_pitch_command_flip(anchor_snap.pitch_angle, mid_snap.pitch_angle)
+                {
+                    continue;
+                }
+
+                let mid_delta_curr = unit_vec_angle_delta(curr_snap.unit, mid_snap.unit);
+                let mid_delta_anchor = unit_vec_angle_delta(anchor_snap.unit, mid_snap.unit);
+                let peak_delta = mid_delta_curr.max(mid_delta_anchor);
+
+                if peak_delta < min_peak_delta {
+                    continue;
+                }
+
+                // Ratio check: excursion must be significantly larger than baseline drift
+                let ratio = if delta_0_i > 0.0001 {
+                    peak_delta / delta_0_i
+                } else {
+                    peak_delta / 0.0001
+                };
+
+                let effective_min_ratio = match weapon_category {
+                    WeaponCategory::Projectile => config.min_ratio.max(12.0),
+                    _ => config.min_ratio,
+                };
+
+                if !is_exact && ratio < effective_min_ratio {
+                    continue;
+                }
+
+                // Weapon fire check
+                if config.require_fire {
+                    // Small near-exact excursions always need a matching attack event
+                    let skip_fire = peak_delta >= config.min_delta_second_third
+                        && Self::should_skip_fire_check(weapon_category, is_exact, ratio);
+
+                    if !skip_fire {
+                        // The override and its attack share one usercmd, so the attack event
+                        // lands on the excursion tick (or one tick earlier for anim events)
+                        let fired_in_sync = pstate.fire_ticks.iter().any(|&t| {
+                            t + config.fire_sync_ticks_before >= mid_snap.tick
+                                && t <= mid_snap.tick + config.fire_sync_ticks_after
+                        });
+                        if !fired_in_sync {
+                            continue;
+                        }
+                    }
+                }
+
+                return Some(Detection {
+                    tick: ticknum,
+                    algorithm: ALGO_NAME.to_string(),
+                    player: fast.sid,
+                    data: json!({
+                        "class": player.class_name(),
+                        "weapon": state.weapon_name(fast),
+                        "weapon_category": format!("{:?}", weapon_category),
+                        "simtime": sim_tick,
+                        "angle_current": current_angle,
+                        "angle_middle": mid_angle,
+                        "angle_trigger": anchor_angle,
+                        "delta_1_3": delta_0_i,
+                        "delta_2_3": peak_delta,
+                        "ratio": ratio,
+                        "match_index": i,
+                        "middle_index": m,
+                        "pvs_ticks": pstate.pvs_ticks,
+                        "is_exact_match": is_exact,
+                        "is_near_exact_match": is_near_exact,
+                        "excursion_angles": excursion_angles,
+                        "excursion_hold_ticks": excursion_hold,
+                    }),
+                });
+            }
+        }
+        None
+    }
+}
+
+#[inline(always)]
+fn distance_sq(a: Vector, b: Vector) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    dx * dx + dy * dy + dz * dz
 }
 
 impl<'a> CheatAlgorithm<'a> for SilentAim {
     fn algorithm_name(&self) -> &str {
-        "fidoo/silent_aim"
+        ALGO_NAME
     }
 
     fn tooltip(&self) -> &'static str {
@@ -742,574 +1241,225 @@ impl<'a> CheatAlgorithm<'a> for SilentAim {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.config = None;
         Some(&mut self.params)
     }
 
-    fn handled_messages(&self) -> Result<Vec<tf_demo_parser::MessageType>, bool> {
-        self.jg.handled_messages()
+    fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
+        Ok(vec![MessageType::GameEvent, MessageType::TempEntities])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![PropInterest { class: |name| event_kind(name) != EventKind::Other, props: PROPS }])
     }
 
     fn on_message(
         &mut self,
-        message: &tf_demo_parser::demo::message::Message,
-        state: &CheatAnalyserState,
-        parser_state: &ParserState,
-        tick: tf_demo_parser::demo::data::DemoTick,
-    ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        let ticknum = u32::from(tick);
-
-        match message {
-            Message::GameEvent(event_msg) => {
-                if let GameEvent::PlayerHurt(hurt) = &event_msg.event {
-                    if let Some(attacker_id64) = state.get_id64_from_userid(hurt.attacker.into()) {
-                        self.jg.set_last_fire(attacker_id64, ticknum);
-                        if hurt.custom != TF_DMG_CUSTOM_BURNING
-                            && hurt.custom != TF_DMG_CUSTOM_BLEEDING
-                        {
-                            let pstate = self.player_states.entry(attacker_id64).or_default();
-                            Self::push_unique_tick(&mut pstate.melee_hurt_ticks, ticknum);
-                        }
-                    }
-                }
-            }
-            Message::TempEntities(msg) => {
-                // Events in a TempEntities packet are delta-encoded against the previous event of
-                // the same server class.
-                let mut prev_class = None;
-                let (mut handle, mut event_id) = (0u32, 0i64);
-                for event in &msg.events {
-                    if prev_class != Some(event.class_id) {
-                        (handle, event_id) = (0, 0);
-                        prev_class = Some(event.class_id);
-                    }
-                    let class_name = parser_state
-                        .server_classes
-                        .get(usize::from(event.class_id))
-                        .map(|c| c.name.as_str());
-                    if class_name != Some("CTEPlayerAnimEvent") {
-                        continue;
-                    }
-                    for prop in &event.props {
-                        if prop.identifier == ANIM_PLAYER {
-                            if let Some(h) = i64::try_from(&prop.value)
-                                .ok()
-                                .and_then(|v| u32::try_from(v).ok())
-                            {
-                                handle = h;
-                            }
-                        } else if prop.identifier == ANIM_EVENT {
-                            if let Ok(e) = i64::try_from(&prop.value) {
-                                event_id = e;
-                            }
-                        }
-                    }
-                    if event_id != ANIM_ATTACK_PRIMARY && event_id != ANIM_CUSTOM_GESTURE {
-                        continue;
-                    }
-                    let entity = handle_to_entid(handle);
-                    let player = state.players.iter().find(|p| p.entity == entity);
-                    if event_id == ANIM_CUSTOM_GESTURE
-                        && !player.is_some_and(|p| p.class == Class::Spy)
-                    {
-                        continue;
-                    }
-                    let sid = player
-                        .and_then(|p| p.info.as_ref())
-                        .and_then(|info| SteamID::from_steam3(&info.steam_id).ok())
-                        .map(u64::from)
-                        .or_else(|| {
-                            state
-                                .entid_to_userid
-                                .get(&entity)
-                                .and_then(|uid| state.userid_to_id64.get(uid))
-                                .copied()
-                        });
-                    if let Some(sid) = sid {
-                        let pstate = self.player_states.entry(sid).or_default();
-                        Self::push_unique_tick(&mut pstate.melee_anim_ticks, ticknum);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        Ok(vec![])
-    }
-
-    fn on_tick(
-        &mut self,
+        message: &Message,
         state: &CheatAnalyserState,
         _: &ParserState,
+        tick: DemoTick,
     ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
-        let ticknum = u32::from(state.tick);
-        let algo_name = self.algorithm_name().to_string();
-
-        let enabled = get_parameter_value::<bool>(&self.params, "enabled");
-        if !enabled {
-            return Ok(vec![]);
+        crate::fast::expect_frames(message);
+        if let Message::GameEvent(event_msg) = message {
+            if let GameEvent::PlayerHurt(hurt) = &event_msg.event {
+                if let Some(pid) = state.fast.pid_of_userid(hurt.attacker) {
+                    let ticknum = u32::from(tick);
+                    let pstate = Self::track(&mut self.player_states, self.runs, pid);
+                    pstate.last_fire = ticknum;
+                    if hurt.custom != TF_DMG_CUSTOM_BURNING && hurt.custom != TF_DMG_CUSTOM_BLEEDING {
+                        pstate.push_hurt(ticknum);
+                    }
+                }
+            }
         }
+        Ok(Vec::new())
+    }
 
-        let tick_window = get_parameter_value::<i32>(&self.params, "tick_window").max(2) as usize;
-        let max_delta_first_third =
-            get_parameter_value::<f32>(&self.params, "max_delta_first_third");
-        let min_delta_second_third =
-            get_parameter_value::<f32>(&self.params, "min_delta_second_third");
-        let min_ratio = get_parameter_value::<f32>(&self.params, "min_ratio");
-        let exact_match_epsilon =
-            get_parameter_value::<f32>(&self.params, "exact_match_epsilon");
-        let near_exact_epsilon = get_parameter_value::<f32>(&self.params, "near_exact_epsilon");
-        let min_delta_near_exact =
-            get_parameter_value::<f32>(&self.params, "min_delta_near_exact");
-        let max_excursion_angles =
-            get_parameter_value::<i32>(&self.params, "max_excursion_angles").max(1) as usize;
-        let max_excursion_hold_ticks =
-            get_parameter_value::<i32>(&self.params, "max_excursion_hold_ticks").max(0) as u32;
-        let min_pvs_ticks =
-            get_parameter_value::<i32>(&self.params, "min_pvs_ticks").max(1) as u32;
-        let require_fire = get_parameter_value::<bool>(&self.params, "require_fire");
-        let fire_sync_ticks_before =
-            get_parameter_value::<i32>(&self.params, "fire_sync_ticks_before").max(0) as u32;
-        let fire_sync_ticks_after =
-            get_parameter_value::<i32>(&self.params, "fire_sync_ticks_after").max(0) as u32;
-        let melee_params = MeleeParams {
-            exact_match_epsilon,
-            near_exact_epsilon,
-            melee_max_drift: get_parameter_value::<f32>(&self.params, "melee_max_drift"),
-            melee_min_delta: get_parameter_value::<f32>(&self.params, "melee_min_delta"),
-            melee_min_delta_near_exact: get_parameter_value::<f32>(
-                &self.params,
-                "melee_min_delta_near_exact",
-            ),
-            melee_min_ratio: get_parameter_value::<f32>(&self.params, "melee_min_ratio"),
-            melee_min_surround_ratio: get_parameter_value::<f32>(
-                &self.params,
-                "melee_min_surround_ratio",
-            ),
-            melee_two_tick_min_delta: get_parameter_value::<f32>(
-                &self.params,
-                "melee_two_tick_min_delta",
-            ),
-            require_fire,
-            fire_sync_ticks_before,
-            melee_fire_sync_ticks_after: get_parameter_value::<i32>(
-                &self.params,
-                "melee_fire_sync_ticks_after",
-            )
-            .max(0) as u32,
-            melee_anim_sync_ticks_before: get_parameter_value::<i32>(
-                &self.params,
-                "melee_anim_sync_ticks_before",
-            )
-            .max(0) as u32,
-        };
-
-        let mut current_active_sids = Vec::new();
-        let mut tick_detections = Vec::new();
-
-        for player in &state.players {
-            let Some(info) = &player.info else {
-                continue;
-            };
-            if info.steam_id == "BOT" {
+    fn on_temp_entities(
+        &mut self,
+        frame: &TempFrame,
+        state: &CheatAnalyserState,
+        tick: DemoTick,
+    ) -> Result<Vec<Detection>, Error> {
+        self.codes.sync(frame.tables, PROPS);
+        self.event_kinds.sync(frame.tables, event_kind);
+        let ticknum = u32::from(tick);
+        // Events in a TempEntities packet are delta-encoded against the previous event of
+        // the same server class.
+        let mut prev_class = None;
+        let (mut handle, mut event_id) = (0u32, 0i64);
+        for event in frame.events {
+            if prev_class != Some(event.class) {
+                (handle, event_id) = (0, 0);
+                prev_class = Some(event.class);
+            }
+            let kind = self.event_kinds.get(event.class);
+            if kind == EventKind::Other {
                 continue;
             }
-            let Ok(steam_id) = SteamID::from_steam3(&info.steam_id).map(u64::from) else {
+            // Player of the first prop that names one, the shooter for `JankGuard`
+            let mut shooter: Option<Option<u32>> = None;
+            for prop in frame.props(event) {
+                let code = self.codes.get(prop);
+                match code {
+                    BULLETS_PLAYER | ANIM_PLAYER => {
+                        let value = prop.value.int().and_then(|value| u32::try_from(value).ok());
+                        shooter.get_or_insert(value);
+                        if code == ANIM_PLAYER {
+                            handle = value.unwrap_or(handle);
+                        }
+                    }
+                    ANIM_EVENT => event_id = prop.value.int().unwrap_or(event_id),
+                    _ => {}
+                }
+            }
+            if let Some(pid) = shooter.flatten().and_then(|handle| state.fast.pid_of_entity(handle_to_entid(handle))) {
+                Self::track(&mut self.player_states, self.runs, pid).last_fire = ticknum;
+            }
+            if kind != EventKind::PlayerAnim || (event_id != ANIM_ATTACK_PRIMARY && event_id != ANIM_CUSTOM_GESTURE) {
                 continue;
-            };
+            }
+            let entity = handle_to_entid(handle);
+            let index = state.fast.player_index(entity);
+            let is_spy = || index.and_then(|index| state.players.get(index)).is_some_and(|p| p.class == Class::Spy);
+            if event_id == ANIM_CUSTOM_GESTURE && !is_spy() {
+                continue;
+            }
+            let pid = index
+                .and_then(|index| state.fast.players.get(index))
+                .map(|fast| fast.pid)
+                .filter(|&pid| pid != NO_PID)
+                .or_else(|| state.fast.pid_of_entity(entity));
+            if let Some(pid) = pid {
+                Self::track(&mut self.player_states, self.runs, pid).push_anim(ticknum);
+            }
+        }
+        Ok(Vec::new())
+    }
 
-            current_active_sids.push(steam_id);
-            let pstate = self.player_states.entry(steam_id).or_default();
+    fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
+        let Self { player_states, runs, config, params, weapons, .. } = self;
+        let config = config.get_or_insert_with(|| Config::new(params));
+        if !config.enabled {
+            return Ok(Vec::new());
+        }
+        let ticknum = u32::from(state.tick);
+        let mut detections = Vec::new();
 
-            let last_fire = ticknum.saturating_sub(self.jg.fired(&steam_id, ticknum));
-            if last_fire > 0 {
-                Self::push_unique_tick(&mut pstate.fire_ticks, last_fire);
+        for (player, fast) in state.fast_players() {
+            if fast.pid == NO_PID {
+                continue;
             }
-            while pstate.fire_ticks.front().is_some_and(|&t| t + 64 < ticknum) {
-                pstate.fire_ticks.pop_front();
+            let pstate = Self::track(player_states, *runs, fast.pid);
+            pstate.seen = *runs + 1;
+
+            // The latest attack. An empty queue takes none that is too old to stay.
+            let last_fire = pstate.last_fire.min(ticknum);
+            if last_fire != pstate.newest_fire
+                && last_fire > 0
+                && (pstate.newest_fire > 0 || last_fire + EVENT_TICKS >= ticknum)
+            {
+                pstate.push_fire(last_fire);
             }
-            while pstate.melee_hurt_ticks.front().is_some_and(|&t| t + 64 < ticknum) {
-                pstate.melee_hurt_ticks.pop_front();
-            }
-            while pstate.melee_anim_ticks.front().is_some_and(|&t| t + 64 < ticknum) {
-                pstate.melee_anim_ticks.pop_front();
+            if ticknum >= pstate.next_prune {
+                pstate.prune_events(ticknum);
             }
 
             // PVS and Life state validation: player must be alive and in PVS
             if !player.in_pvs || player.state != PlayerState::Alive {
                 pstate.pvs_ticks = 0;
-                pstate.history.clear();
-                pstate.melee_history.clear();
+                pstate.clear_history();
                 continue;
             }
 
             // Check network continuity: reset if a large packet drop occurs (> 16 ticks / 250ms)
             if pstate.last_update_tick > 0 && ticknum.saturating_sub(pstate.last_update_tick) > 16 {
                 pstate.pvs_ticks = 0;
-                pstate.history.clear();
-                pstate.melee_history.clear();
+                pstate.clear_history();
             }
 
             pstate.pvs_ticks += 1;
             pstate.last_update_tick = ticknum;
 
-            // JankGuard spawn/teleport immunity check (60 ticks)
-            let ticks_since_event = self
-                .jg
-                .teleported(&steam_id, ticknum)
-                .min(self.jg.spawned(&steam_id, ticknum));
-
-            if ticks_since_event < 60 {
-                if ticks_since_event == 0 {
-                    self.detections
-                        .retain(|det| det.player != steam_id || (ticknum - det.tick) > 60);
-                }
-                pstate.history.clear();
-                pstate.melee_history.clear();
-                continue;
-            }
-
-            // Must satisfy PVS grace period before recording snapshots
-            if pstate.pvs_ticks < min_pvs_ticks {
-                pstate.history.clear();
-                pstate.melee_history.clear();
+            // JankGuard spawn/teleport immunity check, and the PVS grace period before recording snapshots
+            let guard = &state.fast.guard;
+            let ticks_since_event = guard.teleported(fast.pid, ticknum).min(guard.spawned(fast.pid, ticknum));
+            if ticks_since_event < IMMUNE_TICKS || pstate.pvs_ticks < config.min_pvs_ticks {
+                pstate.clear_history();
                 continue;
             }
 
             // Classify weapon using both entity class name and display name
-            let weapon_name = state.get_player_weapon(player);
-            let entity_class = player
-                .active_weapon
-                .and_then(|w| state.weapons.get(&w))
-                .map(|w| w.class_name.as_str());
-            let entity_class_str = entity_class.unwrap_or("");
-            let (weapon_category, rocket_launcher) = if let Some(cached) = self
-                .weapon_categories
-                .iter()
-                .find(|((cls, name), _)| cls == entity_class_str && name == &weapon_name)
-                .map(|(_, &val)| val)
-            {
-                cached
-            } else {
-                let cached = (
-                    Self::classify_weapon_entity(entity_class, &weapon_name),
-                    Self::is_rocket_launcher(&weapon_name),
-                );
-                self.weapon_categories
-                    .insert((entity_class_str.to_string(), weapon_name.clone()), cached);
-                cached
-            };
+            Self::update_weapon(weapons, pstate, state, player, fast);
+            let weapon = pstate.weapon;
+            let sim_tick = state.fast_sim_tick(player, fast);
 
-            let sim_tick = state.sim_tick(player);
-            let unit = angles_to_unit_vec(player.view_angle, player.pitch_angle);
-
-            let snapshot = PlayerSnapshot {
-                tick: ticknum,
-                sim_tick,
-                position: player.position,
-                view_angle: player.view_angle,
-                pitch_angle: player.pitch_angle,
-                unit,
-                weapon_category,
-            };
-
-            pstate.history.push_front(snapshot);
-            while pstate.history.len() > tick_window + 2 {
-                pstate.history.pop_back();
-            }
+            pstate.push_snapshot(
+                PlayerSnapshot {
+                    tick: ticknum,
+                    position: player.position,
+                    view_angle: player.view_angle,
+                    pitch_angle: player.pitch_angle,
+                    unit: fast.eye,
+                    weapon_category: weapon.category,
+                },
+                config.tick_window + 2,
+            );
 
             // Update sim_tick-deduplicated melee history (always updated before Excluded skip so
             // weapon switches like Rocket Jumper -> Market Gardener are tracked accurately)
-            if pstate.melee_history.front_mut().is_some_and(|front| {
-                if front.sim_tick == sim_tick
-                    && front.view_angle == player.view_angle
-                    && front.pitch_angle == player.pitch_angle
-                    && front.weapon_category == weapon_category
-                {
-                    front.last_tick = ticknum;
-                    true
-                } else {
-                    false
-                }
-            }) {
+            let newest = &mut pstate.melee_history[pstate.melee_newest % MELEE_RING];
+            if pstate.melee_len > 0
+                && newest.sim_tick == sim_tick
+                && newest.view_angle == player.view_angle
+                && newest.pitch_angle == player.pitch_angle
+                && newest.weapon.category == weapon.category
+            {
                 // Extended existing sim_tick run
+                newest.last_tick = ticknum;
             } else {
-                let is_knife =
-                    entity_class == Some("CTFKnife") || Self::is_knife_name(&weapon_name);
-                pstate.melee_history.push_front(MeleeSnapshot {
+                pstate.push_update(MeleeSnapshot {
                     first_tick: ticknum,
                     last_tick: ticknum,
                     sim_tick,
                     position: player.position,
                     view_angle: player.view_angle,
                     pitch_angle: player.pitch_angle,
-                    unit,
-                    weapon_category,
-                    rocket_launcher,
-                    is_knife,
-                    weapon_name: weapon_name.clone(),
+                    unit: fast.eye,
+                    weapon,
+                    weapon_name: fast.weapon,
                 });
-                while pstate.melee_history.len() > 10 {
-                    pstate.melee_history.pop_back();
-                }
             }
 
-            let class_name = player.class_name();
-
-            if let Some(det) = Self::check_melee_snapback(
-                pstate,
-                ticknum,
-                &algo_name,
-                steam_id,
-                class_name,
-                &melee_params,
-            ) {
-                tick_detections.push(det.clone());
-                self.detections.push(det);
-                pstate.history.clear();
-                pstate.melee_history.clear();
-                continue;
-            }
+            let mut detection = Self::check_melee_snapback(pstate, ticknum, state, player, fast, config);
 
             // Skip excluded non-damaging utility/mobility tools and melee (handled above)
-            if matches!(
-                weapon_category,
-                WeaponCategory::Excluded | WeaponCategory::Melee
-            ) {
-                continue;
+            if detection.is_none()
+                && !matches!(weapon.category, WeaponCategory::Excluded | WeaponCategory::Melee)
+                && pstate.history_len >= 3
+                && Self::snapback_possible(pstate, ticknum, config)
+            {
+                detection = Self::check_snapback(pstate, ticknum, sim_tick, state, player, fast, config);
             }
-
-            let history_len = pstate.history.len();
-            if history_len < 3 {
-                continue;
-            }
-
-            let curr_snap = &pstate.history[0];
-            let current_angle = (curr_snap.view_angle, curr_snap.pitch_angle);
-
-            // Search for an anchor snapshot in history [2..=max_lookback]
-            let max_lookback = tick_window.min(history_len - 1);
-            let mut detected = false;
-            let mut flagged = false;
-
-            for i in 2..=max_lookback {
-                let anchor_snap = &pstate.history[i];
-                let anchor_angle = (anchor_snap.view_angle, anchor_snap.pitch_angle);
-
-                // Verify the total window duration is within silent aimbot flick time (<= 8 ticks)
-                if curr_snap.tick.saturating_sub(anchor_snap.tick) > 8 {
-                    continue;
-                }
-
-                // Verify packet and spatial continuity across each adjacent frame in window
-                let mut contiguous = true;
-                for step in 0..i {
-                    let s_newer = &pstate.history[step];
-                    let s_older = &pstate.history[step + 1];
-
-                    // Packet continuity: max 2 ticks gap between consecutive snapshots
-                    if s_newer.tick.saturating_sub(s_older.tick) > 2 {
-                        contiguous = false;
-                        break;
-                    }
-
-                    // Spatial continuity: no teleportation between frames
-                    let dx = s_newer.position.x - s_older.position.x;
-                    let dy = s_newer.position.y - s_older.position.y;
-                    let dz = s_newer.position.z - s_older.position.z;
-                    if (dx * dx + dy * dy + dz * dz) > TELEPORT_DIST_SQ {
-                        contiguous = false;
-                        break;
-                    }
-                }
-
-                if !contiguous {
-                    continue;
-                }
-
-                // Exclude quantized pitch baseline glitches
-                if Self::is_quantized_pitch_glitch(curr_snap.pitch_angle)
-                    || Self::is_quantized_pitch_glitch(anchor_snap.pitch_angle)
-                {
-                    continue;
-                }
-
-                // Exclude console command pitch flipping (+lookup; +lookdown) on baseline
-                if Self::is_pitch_command_flip(curr_snap.pitch_angle, anchor_snap.pitch_angle) {
-                    continue;
-                }
-
-                // Specifically filter downward rocket jumping (Soldier + Rocket Launcher + pitch > 65°)
-                if class_name == "soldier"
-                    && Self::rocket_jump_pitches(rocket_launcher, curr_snap.pitch_angle, anchor_snap.pitch_angle)
-                {
-                    continue;
-                }
-
-                // Return delta between current angle (t) and anchor angle (t - i)
-                let delta_0_i = unit_vec_angle_delta(curr_snap.unit, anchor_snap.unit);
-
-                // Check exact angle match (zero drift or within float quantization epsilon)
-                let is_exact = delta_0_i <= exact_match_epsilon
-                    || (curr_snap.view_angle == anchor_snap.view_angle && curr_snap.pitch_angle == anchor_snap.pitch_angle);
-
-                if !is_exact && delta_0_i > max_delta_first_third {
-                    continue;
-                }
-
-                // Snapbacks within f32 precision of the anchor are allowed a smaller excursion
-                let is_near_exact = is_exact || delta_0_i <= near_exact_epsilon;
-
-                let min_peak_delta = if is_near_exact {
-                    min_delta_near_exact.min(min_delta_second_third)
-                } else {
-                    min_delta_second_third
-                };
-
-                let (excursion_angles, excursion_hold) =
-                    Self::excursion_shape(&pstate.history, i, curr_snap.unit, anchor_snap.unit);
-                if excursion_angles > max_excursion_angles || excursion_hold > max_excursion_hold_ticks {
-                    continue;
-                }
-
-                // Intermediate spike check: at least one tick strictly between 0 and i must have spiked
-                for m in 1..i {
-                    let mid_snap = &pstate.history[m];
-                    let mid_angle = (mid_snap.view_angle, mid_snap.pitch_angle);
-
-                    if matches!(
-                        mid_snap.weapon_category,
-                        WeaponCategory::Melee | WeaponCategory::Excluded
-                    ) {
-                        continue;
-                    }
-
-                    // Skip quantized pitch glitch on intermediate snapshot
-                    if Self::is_quantized_pitch_glitch(mid_snap.pitch_angle) {
-                        continue;
-                    }
-
-                    // Skip extreme engine pitch clamp or console command pitch flips (+lookup; +lookdown)
-                    if Self::is_extreme_pitch_clamp(mid_snap.pitch_angle)
-                        || Self::is_pitch_command_flip(curr_snap.pitch_angle, mid_snap.pitch_angle)
-                        || Self::is_pitch_command_flip(anchor_snap.pitch_angle, mid_snap.pitch_angle)
-                    {
-                        continue;
-                    }
-
-                    let mid_delta_curr = unit_vec_angle_delta(curr_snap.unit, mid_snap.unit);
-                    let mid_delta_anchor = unit_vec_angle_delta(anchor_snap.unit, mid_snap.unit);
-                    let peak_delta = mid_delta_curr.max(mid_delta_anchor);
-
-                    if peak_delta < min_peak_delta {
-                        continue;
-                    }
-
-                    // Ratio check: excursion must be significantly larger than baseline drift
-                    let ratio = if delta_0_i > 0.0001 {
-                        peak_delta / delta_0_i
-                    } else {
-                        peak_delta / 0.0001
-                    };
-
-                    let effective_min_ratio = match weapon_category {
-                        WeaponCategory::Projectile => min_ratio.max(12.0),
-                        _ => min_ratio,
-                    };
-
-                    if !is_exact && ratio < effective_min_ratio {
-                        continue;
-                    }
-
-                    // Weapon fire check
-                    if require_fire {
-                        // Small near-exact excursions always need a matching attack event
-                        let skip_fire = peak_delta >= min_delta_second_third
-                            && Self::should_skip_fire_check(
-                                weapon_category,
-                                is_exact,
-                                ratio,
-                                peak_delta,
-                                delta_0_i,
-                            );
-
-                        if !skip_fire {
-                            // The override and its attack share one usercmd, so the attack event
-                            // lands on the excursion tick (or one tick earlier for anim events)
-                            let fired_in_sync = pstate.fire_ticks.iter().any(|&t| {
-                                t + fire_sync_ticks_before >= mid_snap.tick
-                                    && t <= mid_snap.tick + fire_sync_ticks_after
-                            });
-                            if !fired_in_sync {
-                                continue;
-                            }
-                        }
-                    }
-
-                    let detection = Detection {
-                        tick: ticknum,
-                        algorithm: algo_name.clone(),
-                        player: steam_id,
-                        data: json!({
-                            "class": class_name,
-                            "weapon": weapon_name,
-                            "weapon_category": format!("{:?}", weapon_category),
-                            "simtime": curr_snap.sim_tick,
-                            "angle_current": current_angle,
-                            "angle_middle": mid_angle,
-                            "angle_trigger": anchor_angle,
-                            "delta_1_3": delta_0_i,
-                            "delta_2_3": peak_delta,
-                            "ratio": ratio,
-                            "match_index": i,
-                            "middle_index": m,
-                            "pvs_ticks": pstate.pvs_ticks,
-                            "is_exact_match": is_exact,
-                            "is_near_exact_match": is_near_exact,
-                            "excursion_angles": excursion_angles,
-                            "excursion_hold_ticks": excursion_hold,
-                        }),
-                    };
-
-                    tick_detections.push(detection.clone());
-                    self.detections.push(detection);
-
-                    flagged = true;
-                    detected = true;
-                    break;
-                }
-
-                if detected {
-                    break;
-                }
-            }
-
-            if flagged {
+            if let Some(detection) = detection {
+                detections.push(detection);
                 // Clear history buffer to debounce cleanly
-                pstate.history.clear();
-                pstate.melee_history.clear();
+                pstate.clear_history();
             }
         }
+        *runs += 1;
 
-        // Clean up disconnected players
-        self.player_states
-            .retain(|sid, _| current_active_sids.contains(sid));
-
-        Ok(tick_detections)
-    }
-
-    fn finish(&mut self) -> Result<Vec<Detection>, Error> {
-        Ok(vec![])
+        Ok(detections)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base::cheat_analyser_base::Player;
+    use steamid_ng::SteamID;
     use tf_demo_parser::demo::message::packetentities::EntityId;
-    use tf_demo_parser::demo::parser::analyser::{Class, Team, UserId, UserInfo};
+    use tf_demo_parser::demo::parser::analyser::{Team, UserId, UserInfo};
 
     fn test_parser_state() -> ParserState {
         ParserState::new(24, |_| false, false)
@@ -1381,6 +1531,7 @@ mod tests {
                 0.0,
                 true,
             )];
+            state.refresh_fast();
             let _ = algo.on_tick(&state, &parser_state);
         }
 
@@ -1395,6 +1546,7 @@ mod tests {
             15.0,
             true,
         )];
+        state.refresh_fast();
         let _ = algo.on_tick(&state, &parser_state);
 
         // Tick 106: Snap back to EXACT SAME (45.0, 0.0)
@@ -1408,6 +1560,7 @@ mod tests {
             0.0,
             true,
         )];
+        state.refresh_fast();
         let detections = algo.on_tick(&state, &parser_state).unwrap();
 
         // Exact match should flag immediately on first flick!
@@ -1436,6 +1589,7 @@ mod tests {
             state.players = vec![create_test_player(
                 1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 0.0 }, 45.0, 0.0, true,
             )];
+            state.refresh_fast();
             let _ = algo.on_tick(&state, &parser_state);
         }
 
@@ -1444,12 +1598,14 @@ mod tests {
         state.players = vec![create_test_player(
             1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 0.0 }, 75.0, 15.0, true,
         )];
+        state.refresh_fast();
         let _ = algo.on_tick(&state, &parser_state);
 
         state.tick = 106.into();
         state.players = vec![create_test_player(
             1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 0.0 }, 45.5, 0.0, true,
         )];
+        state.refresh_fast();
         let det1 = algo.on_tick(&state, &parser_state).unwrap();
         // Drift flick should flag directly without internal sliding window threshold
         assert_eq!(det1.len(), 1);
@@ -1477,6 +1633,7 @@ mod tests {
             state.players = vec![create_test_player(
                 1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 0.0 }, yaw, pitch, true,
             )];
+            state.refresh_fast();
             detections = algo.on_tick(&state, &parser_state).unwrap();
         }
         detections
@@ -1541,6 +1698,7 @@ mod tests {
             state.players = vec![create_test_player(
                 1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 500.0 }, 45.0, 58.0, true,
             )];
+            state.refresh_fast();
             let _ = algo.on_tick(&state, &parser_state);
         }
 
@@ -1549,6 +1707,7 @@ mod tests {
         state.players = vec![create_test_player(
             1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 500.0 }, 65.0, 60.0, true,
         )];
+        state.refresh_fast();
         let _ = algo.on_tick(&state, &parser_state);
 
         // Snapback to exact (45.0, 58.0)
@@ -1556,6 +1715,7 @@ mod tests {
         state.players = vec![create_test_player(
             1, 1, steam_id_str, Vector { x: 0.0, y: 0.0, z: 500.0 }, 45.0, 58.0, true,
         )];
+        state.refresh_fast();
         let detections = algo.on_tick(&state, &parser_state).unwrap();
 
         // Scout aiming downward from high ground MUST NOT be filtered!
@@ -1635,25 +1795,25 @@ mod tests {
     fn test_fire_check_requirements() {
         // Hitscan, Melee, and Projectiles must all verify attack/fire events
         assert_eq!(
-            SilentAim::should_skip_fire_check(WeaponCategory::Melee, true, 100.0, 15.0, 0.0),
+            SilentAim::should_skip_fire_check(WeaponCategory::Melee, true, 100.0),
             false
         );
         assert_eq!(
-            SilentAim::should_skip_fire_check(WeaponCategory::Hitscan, true, 100.0, 15.0, 0.0),
+            SilentAim::should_skip_fire_check(WeaponCategory::Hitscan, true, 100.0),
             false
         );
         assert_eq!(
-            SilentAim::should_skip_fire_check(WeaponCategory::Projectile, true, 100.0, 15.0, 0.0),
+            SilentAim::should_skip_fire_check(WeaponCategory::Projectile, true, 100.0),
             false
         );
 
         // Only Sapper with exact angle match and high ratio may skip fire check
         assert_eq!(
-            SilentAim::should_skip_fire_check(WeaponCategory::Sapper, true, 50.0, 15.0, 0.0),
+            SilentAim::should_skip_fire_check(WeaponCategory::Sapper, true, 50.0),
             true
         );
         assert_eq!(
-            SilentAim::should_skip_fire_check(WeaponCategory::Sapper, false, 50.0, 15.0, 0.0),
+            SilentAim::should_skip_fire_check(WeaponCategory::Sapper, false, 50.0),
             false
         );
     }
@@ -1721,9 +1881,11 @@ mod tests {
                         bonus_effect: 0,
                     }),
                 });
+                state.refresh_fast();
                 let _ = algo.on_message(&msg, &state, &parser_state, t.into());
             }
 
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             all_detections.extend(dets);
         }
@@ -1911,11 +2073,8 @@ mod tests {
             state.set_userid_to_id64(UserId::from(1u16), sid);
 
             // Anim event 10 ticks before the flick at tick 110
-            algo.player_states
-                .entry(sid)
-                .or_default()
-                .melee_anim_ticks
-                .push_back(100);
+            state.refresh_fast();
+            algo.player_states.entry(state.fast.pid(sid)).push_anim(100);
 
             let frames = [
                 (106, 106, 100.0, 10.0),
@@ -1953,6 +2112,7 @@ mod tests {
                 p.class = Class::Demoman;
                 p.active_weapon = Some(wep_ent);
                 state.players = vec![p];
+                state.refresh_fast();
                 all_detections.extend(algo.on_tick(&state, &parser_state).unwrap());
             }
             all_detections

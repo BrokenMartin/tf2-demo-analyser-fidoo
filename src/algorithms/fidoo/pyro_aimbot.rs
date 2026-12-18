@@ -27,19 +27,20 @@ use std::collections::{HashMap, VecDeque};
 
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::gamevent::GameEvent;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
 use tf_demo_parser::demo::vector::Vector;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::{wrap_360, PerPlayer, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::nocrex::jankguard::JankGuard;
 
 const SAMPLE_HISTORY: usize = 8;
 const POSITION_HISTORY: usize = 48;
+/// Ring buffer size for `POSITION_HISTORY` records
+const POSITION_RING: usize = 64;
 const HURT_HISTORY: usize = 64;
 const TELEPORT_DIST_SQ: f32 = 256.0 * 256.0;
 const FL_DUCKING: u32 = 1 << 1;
@@ -62,10 +63,22 @@ struct Sample {
     yaw: f32,
     pitch: f32,
     eye: Vector,
-    team: u8,
-    /// Holds a flame thrower and is not taunting / spawning
+    /// Holds a flame thrower and is not taunting / spawning. The other values are only filled in for players with a
+    /// flame thrower.
     flame: bool,
+    /// Square of an upper limit for the length of the step from the sample before, 0 when one of them isn't `flame`
+    step_square: f32,
 }
+
+const NO_SAMPLE: Sample = Sample {
+    tick: 0,
+    sim_tick: 0,
+    yaw: 0.0,
+    pitch: 0.0,
+    eye: Vector { x: 0.0, y: 0.0, z: 0.0 },
+    flame: false,
+    step_square: 0.0,
+};
 
 #[derive(Clone, Copy)]
 struct PositionRecord {
@@ -81,23 +94,124 @@ struct PendingCorner {
     data: serde_json::Value,
 }
 
-#[derive(Default)]
 struct PlayerData {
-    samples: VecDeque<Sample>,
-    positions: VecDeque<PositionRecord>,
+    /// The last `SAMPLE_HISTORY` of `sample_count` samples, number n at index n % `SAMPLE_HISTORY`. They start again
+    /// when the player holds another weapon.
+    samples: [Sample; SAMPLE_HISTORY],
+    sample_count: usize,
+    last_sample_tick: Option<u32>,
+    /// The last `POSITION_HISTORY` of `position_count` records, number n at index n % `POSITION_RING`
+    positions: Box<[PositionRecord; POSITION_RING]>,
+    position_count: usize,
+    /// The newest one of `positions`
+    last_position: PositionRecord,
     last_sim_tick: Option<i64>,
     last_seen_tick: u32,
     last_detection: Option<u32>,
     pending: VecDeque<PendingCorner>,
 }
 
+impl Default for PlayerData {
+    fn default() -> Self {
+        let none = PositionRecord { tick: 0, position: Vector { x: 0.0, y: 0.0, z: 0.0 }, team: 0, ducking: false };
+        PlayerData {
+            samples: [NO_SAMPLE; SAMPLE_HISTORY],
+            sample_count: 0,
+            last_sample_tick: None,
+            positions: Box::new([none; POSITION_RING]),
+            position_count: 0,
+            last_position: none,
+            last_sim_tick: None,
+            last_seen_tick: 0,
+            last_detection: None,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+impl PlayerData {
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.sample_count = 0;
+        self.last_sample_tick = None;
+        self.position_count = 0;
+        self.last_sim_tick = None;
+    }
+
+    /// The newest sample is 0, the one before it 1 and so on.
+    #[inline(always)]
+    fn sample(&self, age: usize) -> &Sample {
+        &self.samples[self.sample_count.wrapping_sub(1 + age) % SAMPLE_HISTORY]
+    }
+
+    #[inline(always)]
+    fn add_sample(&mut self, sample: Sample) {
+        self.samples[self.sample_count % SAMPLE_HISTORY] = sample;
+        self.sample_count += 1;
+    }
+
+    /// The newest record is 0, the one before it 1 and so on.
+    #[inline(always)]
+    fn record(&self, age: usize) -> &PositionRecord {
+        &self.positions[self.position_count.wrapping_sub(1 + age) % POSITION_RING]
+    }
+
+    #[inline(always)]
+    fn last_record(&self) -> Option<&PositionRecord> {
+        (self.position_count > 0).then_some(&self.last_position)
+    }
+
+    /// Position of the player at `tick`, linearly interpolated between records.
+    fn position_at(&self, tick: i64) -> Option<PositionRecord> {
+        let count = self.position_count.min(POSITION_HISTORY);
+        if i64::from(self.last_record()?.tick) < tick {
+            return None;
+        }
+        let mut age = 0;
+        while age + 1 < count && i64::from(self.record(age + 1).tick) >= tick {
+            age += 1;
+        }
+        let newer = *self.record(age);
+        if i64::from(newer.tick) == tick {
+            return Some(newer);
+        }
+        if age + 1 == count {
+            return None;
+        }
+        let older = self.record(age + 1);
+        let span = newer.tick.saturating_sub(older.tick);
+        if span == 0 || span > 8 {
+            return None;
+        }
+        let f = (tick - older.tick as i64) as f32 / span as f32;
+        Some(PositionRecord {
+            tick: tick as u32,
+            position: Vector {
+                x: older.position.x + (newer.position.x - older.position.x) * f,
+                y: older.position.y + (newer.position.y - older.position.y) * f,
+                z: older.position.z + (newer.position.z - older.position.z) * f,
+            },
+            team: newer.team,
+            ducking: newer.ducking,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct PyroAimbot {
     params: Parameters,
-    jg: JankGuard,
-    players: HashMap<u64, PlayerData>,
-    /// Flame thrower damage dealt per attacker: (tick, victim)
-    flame_hits: HashMap<u64, VecDeque<(u32, u64)>>,
+    settings: Option<Settings>,
+    players: PerPlayer<PlayerData>,
+    /// Ticks of the flame thrower damage dealt per attacker
+    flame_hits: PerPlayer<VecDeque<u32>>,
+    /// Index of the player with each pid this tick
+    chosen: Vec<u16>,
+    /// Players whose newest sample may complete a corner
+    updated: Vec<u16>,
+    /// Corners in `PlayerData::pending` of all players
+    pending: usize,
+    /// Whether a server class is the flame thrower, as far as known
+    flame_classes: Vec<Option<bool>>,
 }
 
 fn view_dir(yaw: f32, pitch: f32) -> (f32, f32, f32) {
@@ -121,41 +235,14 @@ fn view_step(a: &Sample, b: &Sample) -> f32 {
     angle_between(view_dir(a.yaw, a.pitch), view_dir(b.yaw, b.pitch))
 }
 
+#[inline(always)]
 fn wrap(a: f32) -> f32 {
-    (a + 180.0).rem_euclid(360.0) - 180.0
+    wrap_360(a + 180.0) - 180.0
 }
 
 fn eye_position(player: &Player) -> Vector {
     let height = if player.flags & FL_DUCKING != 0 { 45.0 } else { 68.0 };
     Vector { x: player.position.x, y: player.position.y, z: player.position.z + height }
-}
-
-/// Position of a player at `tick`, linearly interpolated between records.
-fn position_at(positions: &VecDeque<PositionRecord>, tick: i64) -> Option<PositionRecord> {
-    let newer_idx = positions.iter().position(|r| r.tick as i64 >= tick)?;
-    let newer = positions[newer_idx];
-    if newer.tick as i64 == tick {
-        return Some(newer);
-    }
-    if newer_idx == 0 {
-        return None;
-    }
-    let older = positions[newer_idx - 1];
-    let span = newer.tick.saturating_sub(older.tick);
-    if span == 0 || span > 8 {
-        return None;
-    }
-    let f = (tick - older.tick as i64) as f32 / span as f32;
-    Some(PositionRecord {
-        tick: tick as u32,
-        position: Vector {
-            x: older.position.x + (newer.position.x - older.position.x) * f,
-            y: older.position.y + (newer.position.y - older.position.y) * f,
-            z: older.position.z + (newer.position.z - older.position.z) * f,
-        },
-        team: newer.team,
-        ducking: newer.ducking,
-    })
 }
 
 /// Angular error between the view ray and the closest point of the target's body column.
@@ -175,22 +262,22 @@ fn column_error(eye: Vector, yaw: f32, pitch: f32, target: Vector, top: f32) -> 
 
 /// Smallest aim error of a sample against a target seen `0..=max_lag` ticks ago, aimed at directly
 /// (`lead = false`) or at the position extrapolated by the flame travel time (`lead = true`).
-fn aim_error(sample: &Sample, positions: &VecDeque<PositionRecord>, max_lag: u32, lead: bool) -> f32 {
+fn aim_error(sample: &Sample, target: &PlayerData, max_lag: u32, lead: bool) -> f32 {
     let mut best = 180.0f32;
     for lag in (0..=max_lag as i64).step_by(2) {
         let at = sample.tick as i64 - lag;
-        let Some(rec) = position_at(positions, at) else { continue };
+        let Some(rec) = target.position_at(at) else { continue };
         let top = if rec.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING };
-        let mut target = rec.position;
+        let mut aim = rec.position;
         if lead {
-            let Some(older) = position_at(positions, at - VELOCITY_TICKS) else { continue };
+            let Some(older) = target.position_at(at - VELOCITY_TICKS) else { continue };
             let span = (rec.tick as i64 - older.tick as i64).max(1) as f32;
             let d = rec.position - sample.eye;
             let flight = ((d.x * d.x + d.y * d.y).sqrt() - FLAME_START).max(0.0) / FLAME_SPEED * TICKS_PER_SECOND;
-            target.x += (rec.position.x - older.position.x) / span * flight;
-            target.y += (rec.position.y - older.position.y) / span * flight;
+            aim.x += (rec.position.x - older.position.x) / span * flight;
+            aim.y += (rec.position.y - older.position.y) / span * flight;
         }
-        best = best.min(column_error(sample.eye, sample.yaw, sample.pitch, target, top));
+        best = best.min(column_error(sample.eye, sample.yaw, sample.pitch, aim, top));
     }
     best
 }
@@ -225,14 +312,28 @@ impl PyroAimbot {
         }
     }
 
-    fn reset(pdata: &mut PlayerData) {
-        pdata.samples.clear();
-        pdata.positions.clear();
-        pdata.last_sim_tick = None;
+    /// The player holds a flame thrower.
+    #[inline]
+    fn has_flame_thrower(classes: &mut Vec<Option<bool>>, state: &CheatAnalyserState, player: &Player) -> bool {
+        let Some(entity) = player.active_weapon else { return false };
+        let Some(weapon) = state.fast.weapon(entity) else { return false };
+        let class = usize::from(weapon.class);
+        if let Some(&Some(known)) = classes.get(class) {
+            return known;
+        }
+        let flame = state.weapons.get(&entity).is_some_and(|w| w.class_name == "CTFFlameThrower");
+        if weapon.class != u16::MAX {
+            if classes.len() <= class {
+                classes.resize(class + 1, None);
+            }
+            classes[class] = Some(flame);
+        }
+        flame
     }
 }
 
 struct Settings {
+    enabled: bool,
     spawn_grace: u32,
     max_sample_gap: u32,
     max_simtime_gap: i64,
@@ -260,6 +361,7 @@ impl Settings {
         let i = |n: &str| get_parameter_value::<i32>(params, n).max(0) as u32;
         let f = |n: &str| get_parameter_value::<f32>(params, n);
         Self {
+            enabled: get_parameter_value::<bool>(params, "enabled"),
             spawn_grace: i("spawn_grace_ticks"),
             max_sample_gap: i("max_sample_gap").max(1),
             max_simtime_gap: i("max_simtime_gap").max(1) as i64,
@@ -287,7 +389,7 @@ impl Settings {
 /// An enemy that can be aimed at, with its recent position records.
 struct Target<'p> {
     sid: u64,
-    positions: &'p VecDeque<PositionRecord>,
+    data: &'p PlayerData,
 }
 
 impl PyroAimbot {
@@ -299,7 +401,7 @@ impl PyroAimbot {
             return None;
         }
         for (p, q) in [(x, y), (y, z)] {
-            if q.tick - p.tick > cfg.max_sample_gap || !(1..=cfg.max_simtime_gap).contains(&(q.sim_tick - p.sim_tick)) {
+            if q.tick.wrapping_sub(p.tick) > cfg.max_sample_gap || !(1..=cfg.max_simtime_gap).contains(&(q.sim_tick - p.sim_tick)) {
                 return None;
             }
         }
@@ -321,13 +423,13 @@ impl PyroAimbot {
     }
 
     /// Sharp corner A -> B -> C over the samples before the newest one (D) while engaging an enemy.
-    fn check_corner(cfg: &Settings, samples: &VecDeque<Sample>, targets: &[Target]) -> Option<serde_json::Value> {
-        let n = samples.len();
+    fn check_corner(cfg: &Settings, player: &PlayerData, targets: &[Target]) -> Option<serde_json::Value> {
+        let n = player.sample_count;
         if n < 4 {
             return None;
         }
-        let (a, b, c, d) = (&samples[n - 4], &samples[n - 3], &samples[n - 2], &samples[n - 1]);
-        let before = (n >= 5).then(|| &samples[n - 5]);
+        let (a, b, c, d) = (player.sample(3), player.sample(2), player.sample(1), player.sample(0));
+        let before = (n >= 5).then(|| player.sample(4));
         let (m1, m2, turn, speed) = Self::corner_shape(cfg, a, b, c)?;
         if speed < cfg.min_speed.min(cfg.min_anchored_speed).min(cfg.min_oscillation_speed) {
             return None;
@@ -336,7 +438,7 @@ impl PyroAimbot {
         let mut engaged: Option<(&Target, f32, f32)> = None;
         let mut in_range = 0;
         for target in targets {
-            let Some(rec) = position_at(target.positions, b.tick as i64) else { continue };
+            let Some(rec) = target.data.position_at(b.tick as i64) else { continue };
             let dx = rec.position.x - b.eye.x;
             let dy = rec.position.y - b.eye.y;
             let distance = dx.hypot(dy);
@@ -358,7 +460,7 @@ impl PyroAimbot {
         }
         let (target, distance, off) = engaged?;
         let errors = |s: &Sample| {
-            (aim_error(s, target.positions, cfg.max_lag, false), aim_error(s, target.positions, cfg.max_lag, true))
+            (aim_error(s, target.data, cfg.max_lag, false), aim_error(s, target.data, cfg.max_lag, true))
         };
         let (err_a, lead_a) = errors(a);
         let (err_b, lead_b) = errors(b);
@@ -404,11 +506,11 @@ impl PyroAimbot {
     }
 
     /// Ticks from the corner to the closest flame hit of `attacker` within the hit window.
-    fn hit_offset(&self, attacker: u64, corner_tick: u32, window: u32) -> Option<i64> {
+    fn hit_offset(&self, attacker: u16, corner_tick: u32, window: u32) -> Option<i64> {
         self.flame_hits
-            .get(&attacker)?
+            .get(attacker)?
             .iter()
-            .map(|&(t, _)| t as i64 - corner_tick as i64)
+            .map(|&t| t as i64 - corner_tick as i64)
             .filter(|dt| dt.unsigned_abs() <= window as u64)
             .min_by_key(|dt| dt.abs())
     }
@@ -424,29 +526,26 @@ impl<'a> CheatAlgorithm<'a> for PyroAimbot {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.settings = None;
         Some(&mut self.params)
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        self.jg.handled_messages()
+        Ok(vec![MessageType::GameEvent])
     }
 
     fn on_message(
         &mut self,
         message: &Message,
         state: &CheatAnalyserState,
-        parser_state: &ParserState,
+        _: &ParserState,
         tick: tf_demo_parser::demo::data::DemoTick,
     ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
         if let Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(hurt), .. }) = message {
             if hurt.weapon_id == WEAPON_ID_FLAMETHROWER && hurt.attacker != hurt.user_id {
-                if let (Some(attacker), Some(victim)) = (
-                    state.get_id64_from_userid(hurt.attacker.into()),
-                    state.get_id64_from_userid(hurt.user_id.into()),
-                ) {
-                    let hits = self.flame_hits.entry(attacker).or_default();
-                    hits.push_back((u32::from(tick), victim));
+                if let (Some(attacker), Some(_)) = (state.fast.pid_of_userid(hurt.attacker), state.fast.pid_of_userid(hurt.user_id)) {
+                    let hits = self.flame_hits.entry(attacker);
+                    hits.push_back(u32::from(tick));
                     if hits.len() > HURT_HISTORY {
                         hits.pop_front();
                     }
@@ -457,125 +556,137 @@ impl<'a> CheatAlgorithm<'a> for PyroAimbot {
     }
 
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
-        if !get_parameter_value::<bool>(&self.params, "enabled") {
-            return Ok(vec![]);
-        }
-        let cfg = Settings::from(&self.params);
+        let cfg = self.settings.take().unwrap_or_else(|| Settings::from(&self.params));
+        let detections = if cfg.enabled { self.tick(&cfg, state) } else { Vec::new() };
+        self.settings = Some(cfg);
+        Ok(detections)
+    }
+}
+
+const NOT_CHOSEN: u16 = u16::MAX;
+
+impl PyroAimbot {
+    fn tick(&mut self, cfg: &Settings, state: &CheatAnalyserState) -> Vec<Detection> {
         let tick = u32::from(state.tick);
 
-        // 1. Record positions and new eye angle samples
-        let mut updated: Vec<u64> = Vec::new();
-        let mut by_sid: HashMap<u64, &Player> = HashMap::new();
-        for player in &state.players {
-            let Some(info) = &player.info else { continue };
-            if info.steam_id == "BOT" {
+        // 1. Record positions and new eye angle samples. A SteamID can belong to several entities after a reconnect,
+        // the first live one counts.
+        let live = |p: &Player| p.in_pvs && p.state == PlayerState::Alive;
+        self.chosen.clear();
+        self.chosen.resize(state.fast.sids.len(), NOT_CHOSEN);
+        for (index, (player, fast)) in state.fast_players().enumerate() {
+            if fast.pid == NO_PID || fast.is_bot {
                 continue;
             }
-            let Ok(sid) = SteamID::from_steam3(&info.steam_id).map(u64::from) else { continue };
-            let live = |p: &Player| p.in_pvs && p.state == PlayerState::Alive;
-            if by_sid.get(&sid).is_none_or(|old| !live(old) && live(player)) {
-                by_sid.insert(sid, player);
+            let Some(chosen) = self.chosen.get_mut(usize::from(fast.pid)) else { continue };
+            if state.players.get(usize::from(*chosen)).is_none_or(|old| !live(old) && live(player)) {
+                *chosen = index as u16;
             }
         }
-        for (&sid, player) in &by_sid {
-            let pdata = self.players.entry(sid).or_default();
-            if !player.in_pvs || player.state != PlayerState::Alive {
-                Self::reset(pdata);
+        // A view step is at most this short when it is too short for a corner
+        let min_step_square = cfg.min_step.max(0.0) * cfg.min_step.max(0.0) * 0.9999;
+        self.updated.clear();
+        for pid in 0..self.chosen.len() as u16 {
+            let index = usize::from(self.chosen[usize::from(pid)]);
+            let (Some(player), Some(fast)) = (state.players.get(index), state.fast.players.get(index)) else { continue };
+            let pdata = self.players.entry(pid);
+            if !live(player) {
+                pdata.reset();
                 continue;
             }
             if pdata.last_seen_tick > 0 && tick.saturating_sub(pdata.last_seen_tick) > 16 {
-                Self::reset(pdata);
+                pdata.reset();
             }
-            if let Some(last) = pdata.positions.back() {
+            if let Some(last) = pdata.last_record() {
                 let d = player.position - last.position;
                 if d.x * d.x + d.y * d.y + d.z * d.z > TELEPORT_DIST_SQ {
-                    Self::reset(pdata);
+                    pdata.reset();
                 }
             }
             pdata.last_seen_tick = tick;
-            let sim_tick = state.sim_tick(player);
+            let sim_tick = state.fast_sim_tick(player, fast);
             if pdata.last_sim_tick == Some(sim_tick) {
                 continue;
             }
             pdata.last_sim_tick = Some(sim_tick);
-            if pdata.positions.back().is_none_or(|r| r.tick < tick) {
-                pdata.positions.push_back(PositionRecord {
+            if pdata.last_record().is_none_or(|r| r.tick < tick) {
+                pdata.last_position = PositionRecord {
                     tick,
                     position: player.position,
                     team: player.team as u8,
                     ducking: player.flags & FL_DUCKING != 0,
-                });
-                if pdata.positions.len() > POSITION_HISTORY {
-                    pdata.positions.pop_front();
-                }
+                };
+                pdata.positions[pdata.position_count % POSITION_RING] = pdata.last_position;
+                pdata.position_count += 1;
             }
-            if pdata.samples.back().is_some_and(|s| s.tick == tick) {
+            if pdata.last_sample_tick == Some(tick) {
                 continue;
             }
-            let flame_thrower = player
-                .active_weapon
-                .and_then(|w| state.weapons.get(&w))
-                .is_some_and(|w| w.class_name == "CTFFlameThrower");
-            let since_spawn = self.jg.spawned(&sid, tick).min(self.jg.teleported(&sid, tick));
-            pdata.samples.push_back(Sample {
-                tick,
-                sim_tick,
-                yaw: player.view_angle,
-                pitch: player.pitch_angle,
-                eye: eye_position(player),
-                team: player.team as u8,
-                flame: flame_thrower && since_spawn >= cfg.spawn_grace && !player.is_taunting(),
-            });
-            if pdata.samples.len() > SAMPLE_HISTORY {
-                pdata.samples.pop_front();
+            pdata.last_sample_tick = Some(tick);
+            if !Self::has_flame_thrower(&mut self.flame_classes, state, player) {
+                pdata.sample_count = 0;
+                continue;
             }
-            if flame_thrower {
-                updated.push(sid);
+            let guard = &state.fast.guard;
+            let since_spawn = guard.spawned(pid, tick).min(guard.teleported(pid, tick));
+            let flame = since_spawn >= cfg.spawn_grace && !player.is_taunting();
+            let (yaw, pitch) = (player.view_angle, player.pitch_angle);
+            let last = pdata.sample(0);
+            let step_square = if flame && pdata.sample_count > 0 && last.flame {
+                // The yaw is scaled down by the pitch later
+                let (dyaw, dpitch) = (wrap(yaw - last.yaw), pitch - last.pitch);
+                dyaw * dyaw + dpitch * dpitch
+            } else {
+                0.0
+            };
+            pdata.add_sample(Sample { tick, sim_tick, yaw, pitch, eye: eye_position(player), flame, step_square });
+            if pdata.sample_count >= 4 && pdata.sample(1).step_square.min(pdata.sample(2).step_square) >= min_step_square {
+                self.updated.push(pid);
             }
         }
 
         // 2. Look for corners of pyros with a new sample
-        for sid in updated {
-            let Some(mut pdata) = self.players.remove(&sid) else { continue };
-            let team = pdata.samples.back().map(|s| s.team).unwrap_or(0);
+        for k in 0..self.updated.len() {
+            let pid = self.updated[k];
+            let Some(pdata) = self.players.get(pid) else { continue };
+            let player = self.chosen.get(usize::from(pid)).and_then(|&index| state.players.get(usize::from(index)));
+            let team = player.map_or(0, |player| player.team as u8);
             let targets: Vec<Target> = self
                 .players
                 .iter()
-                .filter_map(|(s, d)| {
-                    let r = d.positions.back()?;
-                    (r.team != team && tick.saturating_sub(r.tick) <= 8).then_some(Target { sid: *s, positions: &d.positions })
+                .filter_map(|(other, data)| {
+                    let r = data.last_record()?;
+                    (other != pid && r.team != team && tick.saturating_sub(r.tick) <= 8)
+                        .then(|| Target { sid: state.fast.sid(other), data })
                 })
                 .collect();
-            if let Some(data) = Self::check_corner(&cfg, &pdata.samples, &targets) {
+            if let Some(data) = Self::check_corner(cfg, pdata, &targets) {
                 let corner_tick = data["tick"].as_u64().unwrap_or(tick as u64) as u32;
-                pdata.pending.push_back(PendingCorner { corner_tick, data });
+                self.players.entry(pid).pending.push_back(PendingCorner { corner_tick, data });
+                self.pending += 1;
             }
-            drop(targets);
-            self.players.insert(sid, pdata);
+        }
+        if self.pending == 0 {
+            return Vec::new();
         }
 
         // 3. Finalize corners once the flame hits after them have arrived
         let mut out = Vec::new();
-        let sids: Vec<u64> = self.players.iter().filter(|(_, d)| !d.pending.is_empty()).map(|(s, _)| *s).collect();
-        for sid in sids {
-            loop {
-                let pdata = self.players.get_mut(&sid).unwrap();
-                let Some(front) = pdata.pending.front() else { break };
-                if tick < front.corner_tick + cfg.hit_window {
-                    break;
-                }
-                let PendingCorner { corner_tick, mut data } = pdata.pending.pop_front().unwrap();
-                let hit = self.hit_offset(sid, corner_tick, cfg.hit_window);
+        for pid in 0..state.fast.sids.len() as u16 {
+            while self.players.get(pid).and_then(|p| p.pending.front()).is_some_and(|front| tick >= front.corner_tick + cfg.hit_window) {
+                let Some(PendingCorner { corner_tick, mut data }) = self.players.entry(pid).pending.pop_front() else { break };
+                self.pending -= 1;
+                let hit = self.hit_offset(pid, corner_tick, cfg.hit_window);
                 // Oscillations show the aim stream itself and need no hit
                 if cfg.require_hit && hit.is_none() && data["type"] == "corner" {
                     continue;
                 }
-                let pdata = self.players.get_mut(&sid).unwrap();
+                let pdata = self.players.entry(pid);
                 if pdata.last_detection.is_some_and(|last| corner_tick.saturating_sub(last) < cfg.spacing) {
                     continue;
                 }
                 pdata.last_detection = Some(corner_tick);
+                let sid = state.fast.sid(pid);
                 let (class, weapon) = state.get_player_class_and_weapon_by_sid(sid);
                 data["hit_offset_ticks"] = json!(hit);
                 data["class"] = json!(class);
@@ -583,6 +694,6 @@ impl<'a> CheatAlgorithm<'a> for PyroAimbot {
                 out.push(Detection { tick: corner_tick, algorithm: "fidoo/pyro_aimbot".to_string(), player: sid, data });
             }
         }
-        Ok(out)
+        out
     }
 }

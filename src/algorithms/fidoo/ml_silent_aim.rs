@@ -19,21 +19,26 @@ use std::sync::OnceLock;
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
+use tf_demo_parser::demo::message::packetentities::EntityId;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
+use tf_demo_parser::demo::parser::analyser::Class;
 use tf_demo_parser::demo::sendprop::SendPropIdentifier;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::{
+    wrap_360, BoosterJson, ClassMap, Compare, FastPlayer, Forest, Memo, PerPlayer, PropInterest, PropPattern, TempFrame, NO_PID,
+};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::{resolve_recorder_sid, FxHashMap};
-use crate::util::nocrex::jankguard::JankGuard;
+use crate::util::helpers::resolve_recorder_sid;
 
+const FIRE_BULLETS: &str = "CTEFireBullets";
 const BULLETS_PLAYER: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iPlayer");
 const BULLETS_WEAPON: SendPropIdentifier = SendPropIdentifier::new("DT_TEFireBullets", "m_iWeaponID");
+const PROPS: &[PropPattern] = &[PropPattern::Id(BULLETS_PLAYER), PropPattern::Id(BULLETS_WEAPON)];
 
 /// Same exclusions as fidoo/plain_aimbot, keeping only weapons without spread
 fn is_precise(name: &str) -> bool {
@@ -140,71 +145,35 @@ pub fn unit_feature_names() -> Vec<String> {
 fn shot_feature_names() -> Vec<String> {
     SHOT_FEATURES.iter().map(|s| s.to_string()).collect()
 }
-
-/// One LightGBM tree, flattened. Child index >= 0 is a node, < 0 is leaf `!index`.
 #[derive(Deserialize)]
-struct Tree {
-    feature: Vec<u16>,
-    threshold: Vec<f64>,
-    left: Vec<i32>,
-    right: Vec<i32>,
-    default_left: Vec<bool>,
-    /// 0 none (NaN -> 0), 1 zero, 2 NaN
-    missing: Vec<u8>,
-    leaf: Vec<f64>,
+struct ModelJson {
+    unit: BoosterJson,
+    shot: BoosterJson,
 }
 
-impl Tree {
-    fn predict(&self, x: &[f32]) -> f64 {
-        if self.feature.is_empty() {
-            return self.leaf.first().copied().unwrap_or(0.0);
-        }
-        let mut node = 0i32;
-        while node >= 0 {
-            let n = node as usize;
-            let mut v = f64::from(x[usize::from(self.feature[n])]);
-            let missing = self.missing[n];
-            let go_default = match missing {
-                2 => v.is_nan(),
-                1 => v.is_nan() || v.abs() <= 1e-35,
-                _ => false,
-            };
-            if missing != 2 && v.is_nan() {
-                v = 0.0;
-            }
-            let left = if go_default { self.default_left[n] } else { v <= self.threshold[n] };
-            node = if left { self.left[n] } else { self.right[n] };
-        }
-        self.leaf[!node as usize]
-    }
-}
-
-#[derive(Deserialize)]
-struct Booster {
-    features: Vec<String>,
-    trees: Vec<Tree>,
-}
-
-impl Booster {
-    fn probability(&self, x: &[f32]) -> f32 {
-        let raw: f64 = self.trees.iter().map(|t| t.predict(x)).sum();
-        (1.0 / (1.0 + (-raw).exp())) as f32
-    }
-}
-
-#[derive(Deserialize)]
 struct Model {
-    unit: Booster,
-    shot: Booster,
+    unit: Forest,
+    shot: Forest,
 }
 
 fn model() -> Option<&'static Model> {
     MODEL
         .get_or_init(|| {
-            let model: Model = serde_json::from_str(include_str!("../../../assets/ml_silent_aim_model.json")).ok()?;
-            (model.unit.features == unit_feature_names() && model.shot.features == shot_feature_names()).then_some(model)
+            let model: ModelJson = serde_json::from_str(include_str!("../../../assets/ml_silent_aim_model.json")).ok()?;
+            if model.unit.features != unit_feature_names() || model.shot.features != shot_feature_names() {
+                return None;
+            }
+            Some(Model {
+                unit: Forest::new(&model.unit.trees, UNIT_FEATURES.len(), Compare::F64)?,
+                shot: Forest::new(&model.shot.trees, SHOT_FEATURES.len(), Compare::F64)?,
+            })
         })
         .as_ref()
+}
+
+/// `Update::scale`
+fn scale_of(pitch: f32) -> f32 {
+    pitch.to_radians().cos()
 }
 
 /// One update of a player: a new simulation tick or a view change
@@ -214,26 +183,60 @@ struct Update {
     sim: i64,
     yaw: f32,
     pitch: f32,
+    /// Cosine of the pitch: yaw degrees to arc length, see `rel`
+    scale: f32,
     pos: [f32; 3],
-    eye_height: f32,
-    head_height: f32,
+    class: Class,
     ducking: bool,
     on_ground: bool,
 }
 
-#[derive(Clone, Debug)]
+impl Update {
+    fn eye_height(&self) -> f32 {
+        if self.ducking {
+            return 45.0;
+        }
+        match self.class {
+            Class::Scout => 65.0,
+            Class::Sniper | Class::Medic | Class::Heavy | Class::Spy => 75.0,
+            _ => 68.0,
+        }
+    }
+
+    fn head_height(&self) -> f32 {
+        if self.ducking {
+            return 48.0;
+        }
+        match self.class {
+            Class::Heavy => 76.0,
+            Class::Sniper => 74.0,
+            Class::Medic => 73.0,
+            Class::Spy => 72.0,
+            Class::Pyro => 67.0,
+            Class::Engineer => 66.0,
+            _ => 68.0,
+        }
+    }
+
+    fn same_view(&self, other: &Update) -> bool {
+        self.yaw == other.yaw && self.pitch == other.pitch
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PendingShot {
     tick: u32,
-    #[allow(dead_code)]
-    ent: u32,
+    pid: u16,
     player: u64,
-    weapon: String,
+    /// `FastPlayer::weapon`
+    weapon: u16,
     family: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Hurt {
     tick: u32,
+    victim_pid: u16,
     victim: u64,
     headshot: bool,
 }
@@ -247,16 +250,8 @@ pub struct ShotRecord {
     pub weapon: String,
     pub features: [f32; SHOT_FEATURES.len()],
     pub score: f32,
-    curves: Option<Curves>,
-}
-
-#[derive(Clone, Debug)]
-struct Curves {
-    b: Vec<f32>,
-    a: Vec<f32>,
-    c: Vec<f32>,
-    path: Vec<f32>,
-    ang_size: f32,
+    shooter_pid: u16,
+    rewinds: Option<Box<Rewinds>>,
 }
 
 /// Per-player counters of the demo: impulses on the bullet update of hits and misses and on ordinary updates
@@ -279,18 +274,40 @@ pub struct UnitRecord {
     pub score: f32,
 }
 
+/// `(a + 180.0).rem_euclid(360.0) - 180.0`, without the C runtime for differences of networked angles
+#[inline(always)]
 fn wrap180(a: f32) -> f32 {
-    (a + 180.0).rem_euclid(360.0) - 180.0
+    let x = a + 180.0;
+    // Exact: x / 2 <= 360 <= 2 * x
+    (if (360.0..720.0).contains(&x) { x - 360.0 } else { wrap_360(x) }) - 180.0
 }
 
 /// `to` relative to `from` in mouse space: wrapped yaw scaled to arc length at the pitch of `from`, and pitch
+#[inline(always)]
 fn rel(from: &Update, to: &Update) -> (f32, f32) {
-    (wrap180(to.yaw - from.yaw) * from.pitch.to_radians().cos(), to.pitch - from.pitch)
+    (wrap180(to.yaw - from.yaw) * from.scale, to.pitch - from.pitch)
 }
 
+#[inline(always)]
 fn hypot(a: (f32, f32)) -> f32 {
-    a.0.hypot(a.1)
+    // The pitch often stays the same
+    if a.1 == 0.0 {
+        a.0.abs()
+    } else if a.0 == 0.0 {
+        a.1.abs()
+    } else {
+        a.0.hypot(a.1)
+    }
 }
+
+/// Square of `hypot` up to rounding, for comparisons with a margin
+#[inline(always)]
+fn square(a: (f32, f32)) -> f32 {
+    a.0 * a.0 + a.1 * a.1
+}
+
+/// More than the relative rounding errors of `square`
+const SQUARE_MARGIN: f32 = 1e-4;
 
 fn cos2(a: (f32, f32), b: (f32, f32)) -> f32 {
     let (la, lb) = (hypot(a), hypot(b));
@@ -300,13 +317,16 @@ fn cos2(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 * b.0 + a.1 * b.1) / (la * lb)
 }
 
-fn point_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+/// Vector from the closest point of the segment a-b to the origin
+#[inline(always)]
+fn segment_to_origin(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     let ab = (b.0 - a.0, b.1 - a.1);
     let l2 = ab.0 * ab.0 + ab.1 * ab.1;
-    let t = if l2 > 0.0 { (((p.0 - a.0) * ab.0 + (p.1 - a.1) * ab.1) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    (p.0 - a.0 - ab.0 * t).hypot(p.1 - a.1 - ab.1 * t)
+    let t = if l2 > 0.0 { (((0.0 - a.0) * ab.0 + (0.0 - a.1) * ab.1) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (0.0 - a.0 - ab.0 * t, 0.0 - a.1 - ab.1 * t)
 }
 
+#[inline(always)]
 fn gap_of(a: &Update, b: &Update) -> i64 {
     let sim = b.sim - a.sim;
     if (1..=200).contains(&sim) {
@@ -316,10 +336,9 @@ fn gap_of(a: &Update, b: &Update) -> i64 {
     }
 }
 
-/// The out-and-back measurement of update `i`
+/// The out-and-back measurement of an update
 #[derive(Clone, Copy, Debug)]
 struct Triangle {
-    impulse: f32,
     out: f32,
     back: f32,
     span: f32,
@@ -334,76 +353,113 @@ struct Triangle {
     still_post: f32,
     v_pre: f32,
     v_post: f32,
-    gap_pre: i64,
-    gap_post: i64,
     yaw_share: f32,
 }
 
-/// `None` when update `i` has no neighbour close enough. The impulse is the distance of p2 from every smooth
-/// explanation of the mouse path: the segment p1-p3, the motion before and after extrapolated, and the two legs
-/// (an aim that did not leave, or stays).
-fn triangle(u: &[Update], i: usize) -> Option<Triangle> {
-    if i == 0 || i + 1 >= u.len() {
-        return None;
-    }
-    let (gap_pre, gap_post) = (gap_of(&u[i - 1], &u[i]), gap_of(&u[i], &u[i + 1]));
-    if gap_pre > MAX_GAP || gap_post > MAX_GAP {
-        return None;
-    }
-    let p2 = &u[i];
-    let p1 = rel(p2, &u[i - 1]);
-    let p3 = rel(p2, &u[i + 1]);
-    let o = (0.0, 0.0);
-    let (out, back) = (hypot(p1), hypot(p3));
-    let span = (p3.0 - p1.0).hypot(p3.1 - p1.1);
-    let seg = point_segment(o, p1, p3);
-    let t = gap_pre as f32 / (gap_pre + gap_post) as f32;
-    let dev_lin = (p1.0 + (p3.0 - p1.0) * t).hypot(p1.1 + (p3.1 - p1.1) * t);
-    let prior = (i >= 2).then(|| (rel(p2, &u[i - 2]), gap_of(&u[i - 2], &u[i - 1]))).filter(|(_, g)| *g <= MAX_GAP);
-    let next = u.get(i + 2).map(|n| (rel(p2, n), gap_of(&u[i + 1], n))).filter(|(_, g)| *g <= MAX_GAP);
-    let (pred_pre, still_pre, in_cos, v_pre) = match prior {
-        Some((p0, g)) => {
-            let v = ((p1.0 - p0.0) / g as f32, (p1.1 - p0.1) / g as f32);
-            let at = (p1.0 + v.0 * gap_pre as f32, p1.1 + v.1 * gap_pre as f32);
-            (hypot(at), hypot((p1.0 - p0.0, p1.1 - p0.1)), cos2((p1.0 - p0.0, p1.1 - p0.1), (-p1.0, -p1.1)), hypot(v))
+/// Mouse path around an update p2: p0, p1 before it, p3, p4 after it, relative to p2
+#[derive(Clone, Copy, Debug)]
+struct Path {
+    p1: (f32, f32),
+    p3: (f32, f32),
+    /// With the gap to p1 and p3, when close enough
+    p0: Option<((f32, f32), i64)>,
+    p4: Option<((f32, f32), i64)>,
+    gap_pre: i64,
+    gap_post: i64,
+}
+
+impl Path {
+    /// `None` when p2 has no neighbour close enough.
+    #[inline(always)]
+    fn new(u0: Option<&Update>, u1: &Update, u2: &Update, u3: &Update, u4: Option<&Update>) -> Option<Self> {
+        let (gap_pre, gap_post) = (gap_of(u1, u2), gap_of(u2, u3));
+        if gap_pre > MAX_GAP || gap_post > MAX_GAP {
+            return None;
         }
-        None => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
-    };
-    let (pred_post, still_post, v_post) = match next {
-        Some((p4, g)) => {
-            let v = ((p4.0 - p3.0) / g as f32, (p4.1 - p3.1) / g as f32);
-            let at = (p3.0 - v.0 * gap_post as f32, p3.1 - v.1 * gap_post as f32);
-            (hypot(at), hypot((p4.0 - p3.0, p4.1 - p3.1)), hypot(v))
+        Some(Path {
+            p1: rel(u2, u1),
+            p3: rel(u2, u3),
+            p0: u0.map(|u0| (rel(u2, u0), gap_of(u0, u1))).filter(|(_, gap)| *gap <= MAX_GAP),
+            p4: u4.map(|u4| (rel(u2, u4), gap_of(u3, u4))).filter(|(_, gap)| *gap <= MAX_GAP),
+            gap_pre,
+            gap_post,
+        })
+    }
+
+    /// The motion before p1 extrapolated to p2, and its speed
+    #[inline(always)]
+    fn before(&self) -> Option<((f32, f32), (f32, f32))> {
+        self.p0.map(|(p0, g)| {
+            let v = ((self.p1.0 - p0.0) / g as f32, (self.p1.1 - p0.1) / g as f32);
+            ((self.p1.0 + v.0 * self.gap_pre as f32, self.p1.1 + v.1 * self.gap_pre as f32), v)
+        })
+    }
+
+    /// The motion after p3 extrapolated back to p2, and its speed
+    #[inline(always)]
+    fn after(&self) -> Option<((f32, f32), (f32, f32))> {
+        self.p4.map(|(p4, g)| {
+            let v = ((p4.0 - self.p3.0) / g as f32, (p4.1 - self.p3.1) / g as f32);
+            ((self.p3.0 - v.0 * self.gap_post as f32, self.p3.1 - v.1 * self.gap_post as f32), v)
+        })
+    }
+
+    /// The impulse is the distance of p2 from every smooth explanation of the mouse path: the segment p1-p3, the motion
+    /// before and after extrapolated, and the two legs (an aim that did not leave, or stays).
+    #[inline(always)]
+    fn impulse(&self) -> f32 {
+        const NONE: (f32, f32) = (f32::INFINITY, 0.0);
+        let distances = [
+            self.p1,
+            self.p3,
+            segment_to_origin(self.p1, self.p3),
+            self.before().map_or(NONE, |(at, _)| at),
+            self.after().map_or(NONE, |(at, _)| at),
+        ];
+        // The smallest distance, only measuring the ones that can be it
+        let squares = distances.map(square);
+        let limit = squares.iter().copied().fold(f32::INFINITY, f32::min) * (1.0 + SQUARE_MARGIN);
+        distances
+            .iter()
+            .zip(squares)
+            .filter(|(_, square)| *square <= limit)
+            .fold(f32::INFINITY, |smallest, (&distance, _)| smallest.min(hypot(distance)))
+    }
+
+    /// `u1` and `u3` are the updates of p1 and p3.
+    fn measure(&self, u1: &Update, u3: &Update) -> Triangle {
+        let (p1, p3) = (self.p1, self.p3);
+        let (out, back) = (hypot(p1), hypot(p3));
+        let t = self.gap_pre as f32 / (self.gap_pre + self.gap_post) as f32;
+        let (pred_pre, still_pre, in_cos, v_pre) = match (self.before(), self.p0) {
+            (Some((at, v)), Some((p0, _))) => {
+                let step = (p1.0 - p0.0, p1.1 - p0.1);
+                (hypot(at), hypot(step), cos2(step, (-p1.0, -p1.1)), hypot(v))
+            }
+            _ => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+        };
+        let (pred_post, still_post, v_post) = match (self.after(), self.p4) {
+            (Some((at, v)), Some((p4, _))) => (hypot(at), hypot((p4.0 - p3.0, p4.1 - p3.1)), hypot(v)),
+            _ => (f32::NAN, f32::NAN, f32::NAN),
+        };
+        Triangle {
+            out,
+            back,
+            span: hypot((p3.0 - p1.0, p3.1 - p1.1)),
+            exact_ret: u1.same_view(u3),
+            back_cos: cos2((-p1.0, -p1.1), p3),
+            in_cos,
+            dev_lin: hypot((p1.0 + (p3.0 - p1.0) * t, p1.1 + (p3.1 - p1.1) * t)),
+            seg: hypot(segment_to_origin(p1, p3)),
+            pred_pre,
+            pred_post,
+            still_pre,
+            still_post,
+            v_pre,
+            v_post,
+            yaw_share: if out > 1e-3 { p1.0.abs() / out } else { f32::NAN },
         }
-        None => (f32::NAN, f32::NAN, f32::NAN),
-    };
-    let mut impulse = out.min(back).min(seg);
-    if !pred_pre.is_nan() {
-        impulse = impulse.min(pred_pre);
     }
-    if !pred_post.is_nan() {
-        impulse = impulse.min(pred_post);
-    }
-    Some(Triangle {
-        impulse,
-        out,
-        back,
-        span,
-        exact_ret: u[i - 1].yaw == u[i + 1].yaw && u[i - 1].pitch == u[i + 1].pitch,
-        back_cos: cos2((-p1.0, -p1.1), p3),
-        in_cos,
-        dev_lin,
-        seg,
-        pred_pre,
-        pred_post,
-        still_pre,
-        still_post,
-        v_pre,
-        v_post,
-        gap_pre,
-        gap_post,
-        yaw_share: if out > 1e-3 { p1.0.abs() / out } else { f32::NAN },
-    })
 }
 
 /// A held flick (the aim lands one update before the bullet and stays through it, e.g. the minigun) is two updates off
@@ -414,28 +470,91 @@ const HOLD_SHARE: f32 = 0.25;
 /// one-update flicks are 83% marked, median span 3)
 const HOLD_MAX_SPAN: i64 = 4;
 
+#[derive(Clone, Copy, Debug)]
+struct Excursion {
+    impulse: f32,
+    path: Path,
+    /// The other update of a held flick
+    held: Option<usize>,
+}
+
+impl Excursion {
+    /// The updates before and after the excursion of update `i`
+    fn neighbours<'a>(&self, u: &'a [Update], i: usize) -> (&'a Update, &'a Update) {
+        match self.held {
+            Some(j) if j < i => (&u[i - 2], &u[i + 1]),
+            Some(_) => (&u[i - 1], &u[i + 2]),
+            None => (&u[i - 1], &u[i + 1]),
+        }
+    }
+}
+
 /// The out-and-back of update `i`: a one-update flick, or a held flick with the other held update `j` left out, so it is
-/// measured from the update before the hold to the one after. The larger impulse wins; `Some(j)` for a held flick.
-fn excursion(u: &[Update], i: usize) -> Option<(Triangle, Option<usize>)> {
-    let mut best = triangle(u, i).map(|t| (t, None));
-    for j in [i.checked_sub(1), Some(i + 1)].into_iter().flatten() {
-        if j >= u.len() {
-            continue;
+/// measured from the update before the hold to the one after. The larger impulse wins; `held` is `j` for a held flick.
+fn excursion(u: &[Update], i: usize) -> Option<Excursion> {
+    let before = |n: usize| i.checked_sub(n).and_then(|index| u.get(index));
+    let after = |n: usize| u.get(i + n);
+    let update = u.get(i)?;
+    let mut best: Option<Excursion> = None;
+    if let (Some(u1), Some(u3)) = (before(1), after(1)) {
+        best = Path::new(before(2), u1, update, u3, after(2)).map(|path| Excursion { impulse: path.impulse(), path, held: None });
+    }
+    let mut held = |j: usize, path: Option<Path>| {
+        let Some(path) = path.filter(|path| path.gap_pre + path.gap_post <= HOLD_MAX_SPAN) else { return };
+        // The impulse is at most the shorter leg
+        let hold = rel(update, &u[j]);
+        let shorter = square(path.p1).min(square(path.p3));
+        if square(hold) > HOLD_SHARE * HOLD_SHARE * (1.0 + SQUARE_MARGIN) * shorter {
+            return;
         }
-        let lo = i.min(j).saturating_sub(2);
-        let hi = (i.max(j) + 2).min(u.len() - 1);
-        let local: Vec<Update> = (lo..=hi).filter(|&k| k != j).map(|k| u[k]).collect();
-        let Some(t) = triangle(&local, i - lo - usize::from(j < i)) else { continue };
-        let held = t.gap_pre + t.gap_post <= HOLD_MAX_SPAN && hypot(rel(&u[i], &u[j])) <= HOLD_SHARE * t.impulse;
-        if held && best.is_none_or(|(b, _)| t.impulse > b.impulse) {
-            best = Some((t, Some(j)));
+        let impulse = path.impulse();
+        if best.is_none_or(|best| impulse > best.impulse) && hypot(hold) <= HOLD_SHARE * impulse {
+            best = Some(Excursion { impulse, path, held: Some(j) });
         }
+    };
+    if let (Some(u1), Some(u3)) = (before(2), after(1)) {
+        held(i - 1, Path::new(before(3), u1, update, u3, after(2)));
+    }
+    if let (Some(u1), Some(u3)) = (before(1), after(2)) {
+        held(i + 1, Path::new(before(2), u1, update, u3, after(3)));
     }
     best
 }
 
 fn impulse_of(u: &[Update], i: usize) -> f32 {
-    excursion(u, i).map_or(0.0, |(t, _)| t.impulse)
+    excursion(u, i).map_or(0.0, |e| e.impulse)
+}
+
+/// The impulse of update `i` for a comparison with `LEVELS`: 0 when it is certainly below the lowest one, which is the
+/// case for nearly all updates. `None` when it has no excursion.
+#[inline(always)]
+fn level_impulse(u: &[Update], i: usize) -> Option<f32> {
+    if i >= 1 && i + 1 < u.len() && below_levels(u, i) {
+        return Some(0.0);
+    }
+    excursion(u, i).map(|e| e.impulse)
+}
+
+/// Update `i` has an excursion (its neighbours are close enough), and the impulse is below `LEVELS[0]`.
+#[inline(always)]
+fn below_levels(u: &[Update], i: usize) -> bool {
+    const LIMIT: f32 = LEVELS[0] * LEVELS[0] * (1.0 - SQUARE_MARGIN);
+    const HOLD: f32 = HOLD_SHARE * HOLD_SHARE * (1.0 + SQUARE_MARGIN);
+    let update = &u[i];
+    if gap_of(&u[i - 1], update) > MAX_GAP || gap_of(update, &u[i + 1]) > MAX_GAP {
+        return false;
+    }
+    let (p1, p3) = (rel(update, &u[i - 1]), rel(update, &u[i + 1]));
+    let (out, back) = (square(p1), square(p3));
+    // No impulse is larger than one of its legs. The held flicks have one of these two legs each.
+    if out < LIMIT && back < LIMIT {
+        return true;
+    }
+    let far = |index: usize| u.get(index).is_some_and(|other| !(square(rel(update, other)) < LIMIT));
+    // Together with the update before: that one has to be close, and the one before it far away
+    let held_before = !(back < LIMIT) && !(out > HOLD * back) && i >= 2 && far(i - 2);
+    let held_after = !(out < LIMIT) && !(back > HOLD * out) && far(i + 2);
+    !held_before && !held_after && (out < LIMIT || back < LIMIT || square(segment_to_origin(p1, p3)) < LIMIT)
 }
 
 type V3 = [f64; 3];
@@ -457,36 +576,190 @@ fn view_dir(yaw: f32, pitch: f32) -> V3 {
 }
 
 fn eye_of(a: &Update) -> V3 {
-    [f64::from(a.pos[0]), f64::from(a.pos[1]), f64::from(a.pos[2] + a.eye_height)]
+    [f64::from(a.pos[0]), f64::from(a.pos[1]), f64::from(a.pos[2] + a.eye_height())]
 }
 
-/// Point of the body column of `v` closest to the view height along the ray, relative to the eye
-fn column_point(eye: V3, d: V3, v: &Update) -> V3 {
-    let vpos = v.pos.map(f64::from);
-    let top = if v.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING };
-    let rel = [vpos[0] - eye[0], vpos[1] - eye[1]];
-    let dh = rel[0].hypot(rel[1]);
-    let dxy = d[0].hypot(d[1]).max(1e-6);
-    let aim_z = eye[2] + d[2] / dxy * dh;
-    let tz = aim_z.clamp(vpos[2] + BODY_BOTTOM, vpos[2] + top);
-    [rel[0], rel[1], tz - eye[2]]
+/// Where the victim was at some rewind
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    pos: [f32; 3],
+    ducking: bool,
 }
 
-/// Error (degrees) from a view to the body column of the victim at every rewind, NaN where the victim wasn't sampled
-fn error_curve(eye: V3, yaw: f32, pitch: f32, at: &[Option<Update>]) -> Vec<f32> {
-    let d = view_dir(yaw, pitch);
-    at.iter().map(|v| v.as_ref().map_or(f32::NAN, |v| angle_between(d, column_point(eye, d, v)) as f32)).collect()
+/// A line of sight
+#[derive(Clone, Copy, Debug)]
+struct View {
+    eye: V3,
+    d: V3,
+    dxy: f64,
 }
 
-/// The victim's sample at every rewind of the bullet tick
-fn victim_at(vic: &[Update], tick: u32) -> Vec<Option<Update>> {
-    (0..=MAX_LAG)
-        .map(|lag| {
-            let q = i64::from(tick) - lag as i64;
-            let i = vic.partition_point(|s| i64::from(s.tick) <= q);
-            (i > 0 && q - i64::from(vic[i - 1].tick) <= MAX_VICTIM_GAP).then(|| vic[i - 1])
-        })
-        .collect()
+impl View {
+    fn new(eye: V3, yaw: f32, pitch: f32) -> Self {
+        let d = view_dir(yaw, pitch);
+        View { eye, d, dxy: d[0].hypot(d[1]).max(1e-6) }
+    }
+
+    /// Point of the body column of `v` closest to the view height along the ray, relative to the eye
+    #[inline(always)]
+    fn column_point_at(&self, v: &Sample, distance: impl Fn(f64, f64) -> f64) -> V3 {
+        let eye = self.eye;
+        let vpos = v.pos.map(f64::from);
+        let top = if v.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING };
+        let rel = [vpos[0] - eye[0], vpos[1] - eye[1]];
+        let dh = distance(rel[0], rel[1]);
+        let aim_z = eye[2] + self.d[2] / self.dxy * dh;
+        let tz = aim_z.clamp(vpos[2] + BODY_BOTTOM, vpos[2] + top);
+        [rel[0], rel[1], tz - eye[2]]
+    }
+
+    fn column_point(&self, v: &Sample) -> V3 {
+        self.column_point_at(v, f64::hypot)
+    }
+
+    /// Error (degrees) from the view to the body column of the victim
+    fn error(&self, v: &Sample) -> f32 {
+        angle_between(self.d, self.column_point(v)) as f32
+    }
+
+    /// A number that grows with the error, without calls into the C runtime: the squared sine of the angle up to 90
+    /// degrees, then 2 minus that. Compare with a margin, see `KEY_MARGIN`.
+    #[inline(always)]
+    fn key(&self, v: &Sample) -> f64 {
+        let (a, b) = (self.d, self.column_point_at(v, |x, y| (x * x + y * y).sqrt()));
+        let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let sine = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) / (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > 0.0 {
+            sine
+        } else {
+            2.0 - sine
+        }
+    }
+}
+
+/// Relative difference of two keys whose errors can be the same f32
+const KEY_MARGIN: f64 = 1e-6;
+/// Near 90 degrees the squared sine hardly changes, so keys above this decide nothing
+const KEY_MAX: f64 = 0.97;
+
+/// Errors with a key above this are larger than the one with the key `smallest`.
+fn key_limit(smallest: f64) -> f64 {
+    if smallest < KEY_MAX {
+        smallest * (1.0 + KEY_MARGIN) + 1e-20
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// `error(v) <= tolerance` for small tolerances (degrees)
+struct Tolerance {
+    degrees: f32,
+    inside: f64,
+    outside: f64,
+}
+
+impl Tolerance {
+    fn new(degrees: f32) -> Self {
+        let sine = f64::from(degrees).to_radians().sin();
+        Tolerance { degrees, inside: sine * sine * (1.0 - KEY_MARGIN), outside: sine * sine * (1.0 + KEY_MARGIN) }
+    }
+
+    #[inline(always)]
+    fn contains(&self, key: f64, view: &View, v: &Sample) -> bool {
+        if key < self.inside {
+            true
+        } else if key > self.outside {
+            false
+        } else {
+            view.error(v) <= self.degrees
+        }
+    }
+}
+
+const NO_SAMPLE: u8 = u8::MAX;
+
+/// A hit at every rewind of the bullet tick: where the victim was, and the views that are compared with it
+#[derive(Clone, Debug)]
+struct Rewinds {
+    /// Different places in the order of the rewinds. A victim that stands still has one.
+    samples: Vec<Sample>,
+    /// Index in `samples` by rewind (ticks), `NO_SAMPLE` where the victim wasn't sampled
+    of_lag: [u8; MAX_LAG + 1],
+    /// The flick, the update before it and the one after
+    b: View,
+    a: View,
+    c: View,
+    /// The mouse path without the excursion: `a` and the chord between the updates around it
+    path: [View; 5],
+    ang_size: f32,
+    /// Bits of the rewinds (below `LAGS`) at which the flick is on target
+    on_target: u64,
+}
+
+impl Rewinds {
+    fn sample(&self, lag: usize) -> Option<&Sample> {
+        self.of_lag.get(lag).and_then(|&index| self.samples.get(usize::from(index)))
+    }
+
+    fn error(&self, view: &View, lag: usize) -> f32 {
+        self.sample(lag).map_or(f32::NAN, |v| view.error(v))
+    }
+
+    /// Smallest error of the mouse path at these rewinds, infinite when the victim wasn't sampled at any
+    fn path_error(&self, lags: std::ops::RangeInclusive<usize>) -> f32 {
+        let mut indices = lags.filter_map(|lag| self.of_lag.get(lag)).filter(|&&index| index != NO_SAMPLE);
+        let Some(&first) = indices.next() else { return f32::INFINITY };
+        let last = indices.last().copied().unwrap_or(first);
+        smallest_error(&self.path, &self.samples[usize::from(first)..=usize::from(last)])
+    }
+}
+
+fn smallest_error(views: &[View], samples: &[Sample]) -> f32 {
+    let mut keys = [[0.0f64; MAX_LAG + 1]; 5];
+    let mut smallest = f64::INFINITY;
+    for (view, keys) in views.iter().zip(&mut keys) {
+        for (v, key) in samples.iter().zip(keys.iter_mut()) {
+            *key = view.key(v);
+            smallest = smallest.min(*key);
+        }
+    }
+    let limit = key_limit(smallest);
+    let mut error = f32::INFINITY;
+    for (view, keys) in views.iter().zip(&keys) {
+        for (v, key) in samples.iter().zip(keys) {
+            if !(*key > limit) {
+                error = error.min(view.error(v));
+            }
+        }
+    }
+    error
+}
+
+/// The victim's places at every rewind of the bullet tick, and the index in `vic` of the first update at every place
+fn victim_at(vic: &[Update], tick: u32) -> (Vec<Sample>, [u8; MAX_LAG + 1], Vec<usize>) {
+    let (mut samples, mut first): (Vec<Sample>, Vec<usize>) = (Vec::with_capacity(MAX_LAG + 1), Vec::with_capacity(MAX_LAG + 1));
+    let mut of_lag = [NO_SAMPLE; MAX_LAG + 1];
+    let mut end = vic.len();
+    for (lag, index) in of_lag.iter_mut().enumerate() {
+        let Some(at) = tick.checked_sub(lag as u32) else { break };
+        while end > 0 && vic[end - 1].tick > at {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        let v = &vic[end - 1];
+        if i64::from(at - v.tick) > MAX_VICTIM_GAP {
+            continue;
+        }
+        let same = samples.last().is_some_and(|s| s.ducking == v.ducking && s.pos.map(f32::to_bits) == v.pos.map(f32::to_bits));
+        if !same {
+            samples.push(Sample { pos: v.pos, ducking: v.ducking });
+            first.push(end - 1);
+        }
+        *index = samples.len() as u8 - 1;
+    }
+    (samples, of_lag, first)
 }
 
 fn median(values: &mut [f32]) -> f32 {
@@ -504,180 +777,235 @@ fn quantile(values: &mut [f32], q: f64) -> f32 {
     (f64::from(values[lo]) + (f64::from(values[hi]) - f64::from(values[lo])) * (pos - lo as f64)) as f32
 }
 
-/// Index of the update on the bullet tick and of the one with the largest impulse near it
-/// The update at the bullet and the one with the largest out-and-back near it, with its held partner (see `excursion`)
-fn shot_updates(u: &[Update], tick: u32) -> Option<(usize, usize, Option<usize>)> {
-    let at = u.iter().rposition(|s| s.tick <= tick)?;
-    let (mut best, mut best_impulse, mut held) = (at, 0.0, None);
-    if let Some((t, j)) = excursion(u, at) {
-        (best_impulse, held) = (t.impulse, j);
-    }
-    for (i, s) in u.iter().enumerate() {
-        if i != at && (i64::from(s.tick) - i64::from(tick)).abs() <= OFFSET_TICKS {
-            if let Some((t, j)) = excursion(u, i).filter(|(t, _)| t.impulse > best_impulse) {
-                (best, best_impulse, held) = (i, t.impulse, j);
+/// The update with the largest out-and-back near the bullet. `at` is the update at the bullet.
+fn shot_update(u: &[Update], at: usize, tick: u32) -> Option<(usize, Excursion)> {
+    let mut best = excursion(u, at).map(|e| (at, e));
+    let near = |s: &Update| (i64::from(s.tick) - i64::from(tick)).abs() <= OFFSET_TICKS;
+    let first = u[..at].iter().rposition(|s| !near(s)).map_or(0, |index| index + 1);
+    for i in (first..at).chain(at + 1..u.len()) {
+        if !near(&u[i]) {
+            // Updates are in the order of their ticks
+            if i > at {
+                break;
+            }
+            continue;
+        }
+        if let Some(e) = excursion(u, i) {
+            if e.impulse > best.as_ref().map_or(0.0, |(_, best)| best.impulse) {
+                best = Some((i, e));
             }
         }
     }
-    Some((at, best, held))
+    best
 }
 
-/// Features of one hit that need no knowledge of the player's other hits; the rewind-relative ones are NaN until `finish`
-fn shot_features(u: &[Update], tick: u32, hit: Option<(&[Update], bool)>, family: u8, precise: bool) -> Option<([f32; SHOT_FEATURES.len()], Option<Curves>)> {
-    let (at, best, held) = shot_updates(u, tick)?;
-    let (tri, _) = excursion(u, best)?;
-    let impulse0 = impulse_of(u, at);
-    let cap = |v: f32| v.min(MAX_ANGLE);
+/// A bullet that hurt an enemy
+struct Hit<'a> {
+    tick: u32,
+    /// Updates of the shooter around the bullet, and the one at the bullet
+    u: &'a [Update],
+    at: usize,
+    /// Updates of the victim up to the bullet
+    vic: &'a [Update],
+    headshot: bool,
+    family: u8,
+    precise: bool,
+}
 
-    // the player's own impulses before the bullet, on the same measure
-    let mut noise: Vec<f32> = (0..u.len())
-        .filter(|&i| u[i].tick + 3 < tick && u[i].tick + PRE_TICKS >= tick)
-        .filter_map(|i| excursion(u, i).map(|(t, _)| t.impulse))
-        .collect();
-    let noise_max = noise.iter().copied().fold(f32::NAN, f32::max);
-    let noise_med = median(&mut noise);
-    let noise_p90 = quantile(&mut noise, 0.9);
-    let near_count = (0..u.len())
-        .filter(|&i| i != best && Some(i) != held && u[i].tick + 8 >= tick && u[i].tick <= tick + 8)
-        .filter_map(|i| excursion(u, i))
-        .filter(|(t, _)| t.impulse >= 0.5 * tri.impulse.max(0.35))
-        .count();
-    let mut gaps: Vec<f32> = u.windows(2).map(|w| gap_of(&w[0], &w[1]) as f32).collect();
-    let gap_max = gaps.iter().copied().fold(0.0, f32::max);
-    let gap_med = median(&mut gaps);
-    let detour = (tri.out + tri.back) / tri.span.max(MIN_NOISE);
-    let flag = |b: bool| if b { 1.0 } else { 0.0 };
-    // a held flick: the path around it is the update before the hold and the one after
-    let held_path: Vec<Update>;
-    let (v, k) = match held {
-        Some(j) => {
-            held_path = u.iter().enumerate().filter(|&(n, _)| n != j).map(|(_, s)| *s).collect();
-            (&held_path[..], best - usize::from(j < best))
+struct HitFeatures {
+    features: [f32; SHOT_FEATURES.len()],
+    rewinds: Option<Box<Rewinds>>,
+}
+
+impl Hit<'_> {
+    /// Rewinds at which the flick is on target when they tell something about the player's typical rewind, and the
+    /// features when the impulse makes the hit a candidate.
+    fn measure(&self, impulses: &mut Vec<f32>) -> Option<(Option<u64>, Option<HitFeatures>)> {
+        let (best, flick) = shot_update(self.u, self.at, self.tick)?;
+        let p2 = &self.u[best];
+        let candidate = flick.impulse.min(MAX_ANGLE) >= CANDIDATE_IMPULSE;
+
+        let (samples, of_lag, first) = victim_at(self.vic, self.tick);
+        let b = View::new(eye_of(p2), p2.yaw, p2.pitch);
+        let mut keys = [0.0f64; MAX_LAG + 1];
+        for (v, key) in samples.iter().zip(&mut keys) {
+            *key = b.key(v);
         }
-        None => (u, best),
-    };
-    let p2 = &v[k];
-    let (a, c) = (&v[k - 1], &v[k + 1]);
-
-    let mut f = [f32::NAN; SHOT_FEATURES.len()];
-    f[..33].copy_from_slice(&[
-        cap(tri.impulse),
-        cap(impulse0),
-        (i64::from(p2.tick) - i64::from(tick)) as f32,
-        cap(tri.out),
-        cap(tri.back),
-        cap(tri.span),
-        flag(tri.exact_ret),
-        tri.back_cos,
-        tri.in_cos,
-        cap(tri.dev_lin),
-        cap(tri.seg),
-        cap(tri.pred_pre),
-        cap(tri.pred_post),
-        detour.min(20.0),
-        noise_med,
-        noise_p90,
-        noise_max,
-        (tri.impulse / noise_p90.max(MIN_NOISE)).min(MAX_RATIO),
-        near_count as f32,
-        tri.v_pre,
-        tri.v_post,
-        cap(tri.still_pre),
-        cap(tri.still_post),
-        tri.gap_pre as f32,
-        tri.gap_post as f32,
-        gap_med,
-        gap_max,
-        tri.yaw_share,
-        p2.pitch.abs(),
-        f32::from(family),
-        flag(precise),
-        flag(p2.on_ground),
-        flag(p2.ducking),
-    ]);
-    f[33] = 0.0;
-    f[IDX_HELD] = flag(held.is_some());
-
-    let mut curves = None;
-    if let Some((vic, headshot)) = hit {
-        f[34] = flag(headshot);
-        let at_lag = victim_at(vic, tick);
-        let eye = eye_of(p2);
-        let b = error_curve(eye, p2.yaw, p2.pitch, &at_lag);
-        if let Some(k_b) = (0..=MAX_LAG).filter(|&k| !b[k].is_nan()).min_by(|&x, &y| b[x].total_cmp(&b[y])) {
-            let v = at_lag[k_b].as_ref().unwrap();
-            let db = view_dir(p2.yaw, p2.pitch);
-            let target = column_point(eye, db, v);
-            let dist = norm(target);
-            if dist >= MIN_DISTANCE {
-                let hu = |deg: f32| (f64::from(deg).to_radians().tan() * dist) as f32;
-                let ca = error_curve(eye_of(a), a.yaw, a.pitch, &at_lag);
-                let cc = error_curve(eye_of(c), c.yaw, c.pitch, &at_lag);
-                // the mouse path without the excursion: the chord between the updates around it
-                let mut path = ca.clone();
-                let (dy, dp) = (wrap180(c.yaw - a.yaw), c.pitch - a.pitch);
-                for n in 1..=4 {
-                    let t = n as f32 / 4.0;
-                    let e = error_curve(eye, a.yaw + dy * t, a.pitch + dp * t, &at_lag);
-                    for (o, v) in path.iter_mut().zip(&e) {
-                        *o = o.min(*v);
-                    }
+        let limit = key_limit(keys[..samples.len()].iter().copied().fold(f64::INFINITY, f64::min));
+        let mut closest: Option<(usize, f32)> = None;
+        for (index, v) in samples.iter().enumerate() {
+            if !(keys[index] > limit) {
+                let error = b.error(v);
+                if closest.is_none_or(|(_, smallest)| error.total_cmp(&smallest).is_lt()) {
+                    closest = Some((index, error));
                 }
-                let path_err = path.iter().copied().fold(f32::INFINITY, f32::min);
-                let ang_size = BODY_HALF_WIDTH.atan2(dist).to_degrees() as f32;
-                let err_b = b[k_b];
-                // flick direction against the direction from A to the victim at that rewind
-                let (yaw_t, pitch_t) = (target[1].atan2(target[0]).to_degrees() as f32, (-target[2]).atan2(target[0].hypot(target[1])).to_degrees() as f32);
-                let scale = a.pitch.to_radians().cos();
-                let to_target = (wrap180(yaw_t - a.yaw) * scale, pitch_t - a.pitch);
-                let flick = rel(a, p2);
-                let head = [f64::from(v.pos[0]) - eye[0], f64::from(v.pos[1]) - eye[1], f64::from(v.pos[2] + v.head_height) - eye[2]];
-                let head_hu = (angle_between(db, head).to_radians().tan() * norm(head)) as f32;
-                let tol = ang_size + EYE_TOLERANCE as f32;
-                let n_ok = b.iter().filter(|e| **e <= tol).count();
-                let v_target = at_lag.get(k_b + 2).and_then(|s| s.as_ref()).map_or(f32::NAN, |older| {
-                    let t0 = column_point(eye, db, older);
-                    (angle_between(t0, target) / 2.0) as f32
-                });
-                f[33] = 1.0;
-                f[35] = dist as f32;
-                f[36] = ang_size;
-                f[37] = err_b;
-                f[38] = hu(err_b);
-                f[39] = k_b as f32;
-                f[40] = ca[k_b];
-                f[41] = cc[k_b];
-                f[42] = ca[k_b] - err_b;
-                f[43] = cc[k_b] - err_b;
-                f[44] = path_err;
-                f[45] = hu(path_err);
-                f[46] = path_err - err_b;
-                f[47] = cos2(flick, to_target);
-                f[48] = head_hu;
-                f[49] = n_ok as f32;
-                f[50] = v_target;
-                f[59] = path[k_b];
-                curves = Some(Curves { b, a: ca, c: cc, path, ang_size });
             }
         }
-    }
-    Some((f, curves))
-}
+        let closest = closest.map(|(index, err_b)| {
+            let target = b.column_point(&samples[index]);
+            (index, err_b, target, norm(target))
+        });
+        let Some((index, err_b, target, dist)) = closest.filter(|(_, _, _, dist)| *dist >= MIN_DISTANCE) else {
+            let features = candidate.then(|| HitFeatures { features: self.path_features(best, &flick, impulses), rewinds: None });
+            return Some((None, features));
+        };
 
-/// Bits of the rewinds at which the curve is on target
-fn mask(curve: &[f32], ang_size: f32) -> (u64, bool) {
-    let tol = ang_size + EYE_TOLERANCE as f32;
-    let (mut ok, mut valid) = (0u64, 0);
-    for (lag, &e) in curve.iter().take(LAGS).enumerate() {
-        if !e.is_nan() {
-            valid += 1;
-            if e <= tol {
-                ok |= 1 << lag;
+        let ang_size = BODY_HALF_WIDTH.atan2(dist).to_degrees() as f32;
+        let tolerance = Tolerance::new(ang_size + EYE_TOLERANCE as f32);
+        let mut hits = [false; MAX_LAG + 1];
+        for (i, v) in samples.iter().enumerate() {
+            hits[i] = tolerance.contains(keys[i], &b, v);
+        }
+        // Bits of the rewinds at which the flick is on target
+        let (mut on_target, mut valid, mut n_ok) = (0u64, 0usize, 0usize);
+        for (lag, &sample) in of_lag.iter().enumerate() {
+            if sample != NO_SAMPLE {
+                let hit = hits[usize::from(sample)];
+                n_ok += usize::from(hit);
+                if lag < LAGS {
+                    valid += 1;
+                    on_target |= u64::from(hit) << lag;
+                }
             }
         }
+        let n = on_target.count_ones() as usize;
+        let informative = n > 0 && n * 2 <= valid;
+        let mask = informative.then_some(on_target);
+        if !candidate {
+            return Some((mask, None));
+        }
+
+        let mut f = self.path_features(best, &flick, impulses);
+        let eye = b.eye;
+        let (a, c) = flick.neighbours(self.u, best);
+        // the mouse path without the excursion: the chord between the updates around it
+        let (dy, dp) = (wrap180(c.yaw - a.yaw), c.pitch - a.pitch);
+        let before = View::new(eye_of(a), a.yaw, a.pitch);
+        let chord = |n: i32| {
+            let t = n as f32 / 4.0;
+            View::new(eye, a.yaw + dy * t, a.pitch + dp * t)
+        };
+        let rewinds = Box::new(Rewinds {
+            b,
+            a: before,
+            c: View::new(eye_of(c), c.yaw, c.pitch),
+            path: [before, chord(1), chord(2), chord(3), chord(4)],
+            samples,
+            of_lag,
+            ang_size,
+            on_target,
+        });
+        let k_b = of_lag.iter().position(|&sample| usize::from(sample) == index).unwrap_or(0);
+        let path_err = rewinds.path_error(0..=MAX_LAG);
+        let (err_a, err_c) = (rewinds.error(&rewinds.a, k_b), rewinds.error(&rewinds.c, k_b));
+        let hu = |deg: f32| (f64::from(deg).to_radians().tan() * dist) as f32;
+        // flick direction against the direction from A to the victim at that rewind
+        let (yaw_t, pitch_t) = (
+            target[1].atan2(target[0]).to_degrees() as f32,
+            (-target[2]).atan2(target[0].hypot(target[1])).to_degrees() as f32,
+        );
+        let to_target = (wrap180(yaw_t - a.yaw) * a.scale, pitch_t - a.pitch);
+        let v = &self.vic[first[index]];
+        let head = [f64::from(v.pos[0]) - eye[0], f64::from(v.pos[1]) - eye[1], f64::from(v.pos[2] + v.head_height()) - eye[2]];
+        f[33] = 1.0;
+        f[35] = dist as f32;
+        f[36] = ang_size;
+        f[37] = err_b;
+        f[38] = hu(err_b);
+        f[39] = k_b as f32;
+        f[40] = err_a;
+        f[41] = err_c;
+        f[42] = err_a - err_b;
+        f[43] = err_c - err_b;
+        f[44] = path_err;
+        f[45] = hu(path_err);
+        f[46] = path_err - err_b;
+        f[47] = cos2(rel(a, p2), to_target);
+        f[48] = (angle_between(b.d, head).to_radians().tan() * norm(head)) as f32;
+        f[49] = n_ok as f32;
+        f[50] = rewinds.sample(k_b + 2).map_or(f32::NAN, |older| (angle_between(b.column_point(older), target) / 2.0) as f32);
+        f[59] = rewinds.path_error(k_b..=k_b);
+        Some((mask, Some(HitFeatures { features: f, rewinds: Some(rewinds) })))
     }
-    let n = ok.count_ones() as usize;
-    (ok, n > 0 && n * 2 <= valid)
+
+    /// Features of the shooter's own mouse path. The rewind-relative ones are NaN until `finish`.
+    fn path_features(&self, best: usize, flick: &Excursion, impulses: &mut Vec<f32>) -> [f32; SHOT_FEATURES.len()] {
+        let (u, tick) = (self.u, self.tick);
+        let cap = |v: f32| v.min(MAX_ANGLE);
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
+        let p2 = &u[best];
+        let (a, c) = flick.neighbours(u, best);
+        let tri = flick.path.measure(a, c);
+        let impulse0 = impulse_of(u, self.at);
+
+        // the player's own impulses before the bullet, on the same measure, and similar ones close to it
+        let noise = impulses;
+        noise.clear();
+        let similar = 0.5 * flick.impulse.max(0.35);
+        let mut near_count = 0;
+        for (i, s) in u.iter().enumerate() {
+            if s.tick > tick + 8 {
+                break;
+            }
+            let Some(impulse) = excursion(u, i).map(|e| e.impulse) else { continue };
+            if s.tick + 3 < tick && s.tick + PRE_TICKS >= tick {
+                noise.push(impulse);
+            }
+            if i != best && Some(i) != flick.held && s.tick + 8 >= tick && impulse >= similar {
+                near_count += 1;
+            }
+        }
+        let noise_max = noise.iter().copied().fold(f32::NAN, f32::max);
+        let noise_med = median(noise);
+        let noise_p90 = quantile(noise, 0.9);
+        let gaps = noise;
+        gaps.clear();
+        gaps.extend(u.windows(2).map(|w| gap_of(&w[0], &w[1]) as f32));
+        let gap_max = gaps.iter().copied().fold(0.0, f32::max);
+        let gap_med = median(gaps);
+        let detour = (tri.out + tri.back) / tri.span.max(MIN_NOISE);
+
+        let mut f = [f32::NAN; SHOT_FEATURES.len()];
+        f[..33].copy_from_slice(&[
+            cap(flick.impulse),
+            cap(impulse0),
+            (i64::from(p2.tick) - i64::from(tick)) as f32,
+            cap(tri.out),
+            cap(tri.back),
+            cap(tri.span),
+            flag(tri.exact_ret),
+            tri.back_cos,
+            tri.in_cos,
+            cap(tri.dev_lin),
+            cap(tri.seg),
+            cap(tri.pred_pre),
+            cap(tri.pred_post),
+            detour.min(20.0),
+            noise_med,
+            noise_p90,
+            noise_max,
+            (flick.impulse / noise_p90.max(MIN_NOISE)).min(MAX_RATIO),
+            near_count as f32,
+            tri.v_pre,
+            tri.v_post,
+            cap(tri.still_pre),
+            cap(tri.still_post),
+            flick.path.gap_pre as f32,
+            flick.path.gap_post as f32,
+            gap_med,
+            gap_max,
+            tri.yaw_share,
+            p2.pitch.abs(),
+            f32::from(self.family),
+            flag(self.precise),
+            flag(p2.on_ground),
+            flag(p2.ducking),
+        ]);
+        f[33] = 0.0;
+        f[34] = flag(self.headshot);
+        f[IDX_HELD] = flag(flick.held.is_some());
+        f
+    }
 }
 
 fn span(lo: i64, hi: i64) -> u64 {
@@ -692,30 +1020,39 @@ fn span(lo: i64, hi: i64) -> u64 {
 
 /// The rewind that explains most of a player's informative hits
 fn typical_rewind(masks: &[u64]) -> usize {
-    let cover = |l: i64| masks.iter().filter(|&&m| m & span(l - 1, l + 1) != 0).count();
-    (0..LAGS as i64).fold(0i64, |b, l| if cover(l) > cover(b) { l } else { b }) as usize
+    let (mut best, mut best_cover) = (0, 0);
+    for l in 0..LAGS {
+        let near = span(l as i64 - 1, l as i64 + 1);
+        let cover = masks.iter().filter(|&&m| m & near != 0).count();
+        if cover > best_cover {
+            (best, best_cover) = (l, cover);
+        }
+    }
+    best
 }
 
 /// Fills the features relative to the player's typical rewind
-fn fill_rewind(f: &mut [f32; SHOT_FEATURES.len()], c: &Curves, k0: usize) {
+fn fill_rewind(f: &mut [f32; SHOT_FEATURES.len()], r: &Rewinds, k0: usize) {
     let k = k0 as i64;
-    let near = span(k - NEAR, k + NEAR);
-    let (b, a, cc) = (c.b[k0], c.a[k0], c.c[k0]);
+    let (b, a, c) = (r.error(&r.b, k0), r.error(&r.a, k0), r.error(&r.c, k0));
+    let tolerance = r.ang_size + EYE_TOLERANCE as f32;
+    let (first, last) = (k0.saturating_sub(NEAR as usize), (k0 + NEAR as usize).min(MAX_LAG));
+    let scored_path = r.path_error(first..=last.min(LAGS - 1));
+    let near_path = if last >= LAGS { scored_path.min(r.path_error(LAGS..=last)) } else { scored_path };
     f[IDX_K_OFF] = f[IDX_K_B] - k0 as f32;
     f[IDX_ERR_B_K0] = b;
     f[IDX_ERR_A_K0] = a;
-    f[IDX_ERR_C_K0] = cc;
-    f[IDX_GAIN_K0] = a.min(cc) - b;
-    f[IDX_NEAR_OK] = if mask(&c.b, c.ang_size).0 & near != 0 { 1.0 } else { 0.0 };
-    f[IDX_PATH_NEAR_OK] = if mask(&c.path, c.ang_size).0 & near != 0 { 1.0 } else { 0.0 };
+    f[IDX_ERR_C_K0] = c;
+    f[IDX_GAIN_K0] = a.min(c) - b;
+    f[IDX_NEAR_OK] = if r.on_target & span(k - NEAR, k + NEAR) != 0 { 1.0 } else { 0.0 };
+    f[IDX_PATH_NEAR_OK] = if scored_path <= tolerance { 1.0 } else { 0.0 };
     f[IDX_K0] = k0 as f32;
     // in units of the target's size: at long range a small flick is what it takes to get on target
-    let near_path = (k0.saturating_sub(NEAR as usize)..=(k0 + NEAR as usize).min(MAX_LAG)).map(|l| c.path[l]).fold(f32::INFINITY, f32::min);
-    f[IDX_B_OFF] = b / c.ang_size;
-    f[IDX_B_OFF + 1] = a / c.ang_size;
-    f[IDX_B_OFF + 2] = cc / c.ang_size;
-    f[IDX_B_OFF + 3] = near_path / c.ang_size;
-    f[IDX_B_OFF + 4] = (a.min(cc) - b) / c.ang_size;
+    f[IDX_B_OFF] = b / r.ang_size;
+    f[IDX_B_OFF + 1] = a / r.ang_size;
+    f[IDX_B_OFF + 2] = c / r.ang_size;
+    f[IDX_B_OFF + 3] = near_path / r.ang_size;
+    f[IDX_B_OFF + 4] = (a.min(c) - b) / r.ang_size;
 }
 
 /// -log10 P(X >= x) for X ~ Binomial(n, p)
@@ -723,11 +1060,18 @@ fn binom_score(x: u32, n: u32, p: f64) -> f64 {
     if x == 0 || n == 0 {
         return 0.0;
     }
-    let ln_pmf = |i: u32| {
-        let lc: f64 = (0..i).map(|j| f64::from(n - j).ln() - f64::from(j + 1).ln()).sum();
-        lc + f64::from(i) * p.ln() + f64::from(n - i) * (1.0 - p).ln()
-    };
-    let terms: Vec<f64> = (x..=n).map(ln_pmf).collect();
+    let (ln_hit, ln_miss) = (p.ln(), (1.0 - p).ln());
+    // ln of the binomial coefficient, from the one before. Starts like `Iterator::sum`.
+    let mut lc = std::iter::empty::<f64>().sum::<f64>();
+    let mut terms = Vec::with_capacity((n - x.min(n)) as usize + 1);
+    for i in 0..=n {
+        if i >= x {
+            terms.push(lc + f64::from(i) * ln_hit + f64::from(n - i) * ln_miss);
+        }
+        if i < n {
+            lc += f64::from(n - i).ln() - f64::from(i + 1).ln();
+        }
+    }
     let m = terms.iter().cloned().fold(f64::MIN, f64::max);
     let ln_tail = m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln();
     (-ln_tail / std::f64::consts::LN_10).clamp(0.0, MAX_BINOM)
@@ -804,20 +1148,6 @@ pub fn unit_features(cands: &[&ShotRecord], n: &Counters) -> Vec<f32> {
         binom_score(n.hit_levels[2], n.hits, f64::from(b[2].clamp(BASE_FLOOR, 0.5))) as f32,
     ]
 }
-
-fn player_sid(player: &Player, state: &CheatAnalyserState) -> Option<u64> {
-    let info = player.info.as_ref()?;
-    if info.steam_id == "BOT" {
-        return None;
-    }
-    if let Some(sid) = state.get_id64_from_userid(info.user_id) {
-        if sid != 0 {
-            return Some(sid);
-        }
-    }
-    SteamID::from_steam3(&info.steam_id).ok().map(u64::from)
-}
-
 /// TF_WEAPON ids of CTEFireBullets: 0 sniper rifles; 1 shotguns, scatterguns, pistols, revolvers; 2 minigun and SMGs
 fn family_of(weapon_id: i64) -> Option<u8> {
     match weapon_id {
@@ -828,45 +1158,145 @@ fn family_of(weapon_id: i64) -> Option<u8> {
     }
 }
 
-fn eye_height(player: &Player, ducking: bool) -> f32 {
-    if ducking {
-        return 45.0;
+/// The player's SteamID by userid, or the one in the userinfo when the userid has none
+#[inline(always)]
+fn player_pid(player: &Player, fast: &FastPlayer, state: &CheatAnalyserState) -> Option<u16> {
+    let info = player.info.as_ref()?;
+    if fast.is_bot {
+        return None;
     }
-    match player.class_name() {
-        "scout" => 65.0,
-        "sniper" | "medic" | "heavy" | "spy" => 75.0,
-        _ => 68.0,
+    if let Some(pid) = state.fast.pid_of_userid(u16::from(info.user_id)) {
+        if state.fast.sid(pid) != 0 {
+            return Some(pid);
+        }
     }
+    (fast.pid != NO_PID).then_some(fast.pid)
 }
 
-fn head_height(player: &Player, ducking: bool) -> f32 {
-    if ducking {
-        return 48.0;
+/// `helpers::resolve_recorder_sid`, without reading SteamIDs in the usual case
+fn resolve_recorder(state: &CheatAnalyserState) -> Option<u16> {
+    let sid = match state.local_entity {
+        _ if state.is_stv => return None,
+        Some(entity) => {
+            let index = state.fast.player_index(entity)?;
+            state.fast.players.get(index).map(|player| player.sid).filter(|&sid| sid >= 76561197960265728)?
+        }
+        None => resolve_recorder_sid(state)?,
+    };
+    Some(state.fast.pid(sid))
+}
+
+/// Everything known about a player
+#[derive(Default)]
+struct Track {
+    /// Updates of the last `HISTORY_TICKS`, and older ones that weren't removed yet
+    updates: Vec<Update>,
+    /// Updates before this one are too old
+    start: usize,
+    /// Recent bullets
+    fires: VecDeque<u32>,
+    /// No bullet is later than this
+    last_fire: u32,
+    hurts: VecDeque<Hurt>,
+    /// Bullet of the last scored hit
+    last_row: Option<u32>,
+    counters: Counters,
+    /// Rewind masks of all informative hits
+    masks: Vec<u64>,
+    /// SteamID of the player, set with the first counted bullet
+    sid: u64,
+}
+
+impl Track {
+    #[inline(always)]
+    fn push(&mut self, update: Update) {
+        if self.updates.len() == self.updates.capacity() {
+            self.make_room();
+        }
+        self.updates.push(update);
     }
-    match player.class_name() {
-        "heavy" => 76.0,
-        "sniper" => 74.0,
-        "medic" => 73.0,
-        "spy" => 72.0,
-        "pyro" => 67.0,
-        "engineer" => 66.0,
-        _ => 68.0,
+
+    /// Removes the old updates, and makes room for at least as many as stay. The histories of all players are written
+    /// every tick, so they shouldn't be larger than that.
+    #[cold]
+    fn make_room(&mut self) {
+        self.skip_old();
+        self.updates.drain(..self.start);
+        self.start = 0;
+        self.updates.reserve_exact(self.updates.len().max(HISTORY_TICKS as usize));
+    }
+
+    fn skip_old(&mut self) {
+        let newest = self.updates.last().map_or(0, |u| u.tick);
+        while self.updates.get(self.start).is_some_and(|u| u.tick + HISTORY_TICKS < newest) {
+            self.start += 1;
+        }
+    }
+
+    /// Updates up to `HISTORY_TICKS` before the newest one
+    fn recent(&self) -> &[Update] {
+        self.updates.get(self.start..).unwrap_or(&[])
+    }
+
+    fn fire(&mut self, tick: u32) {
+        self.fires.push_back(tick);
+        self.last_fire = self.last_fire.max(tick);
+        while self.fires.front().is_some_and(|&t| t + 40 < tick) {
+            self.fires.pop_front();
+        }
+    }
+
+    /// The hurt event a bullet caused, if any: a later bullet takes the events from its own tick on
+    fn hurt_of(&self, tick: u32) -> Option<Hurt> {
+        if self.hurts.is_empty() {
+            return None;
+        }
+        let later = self.fires.iter().copied().find(|&t| t > tick);
+        self.hurts.iter().copied().find(|h| {
+            h.tick + HURT_BEFORE >= tick && h.tick <= tick + HURT_AFTER && later.is_none_or(|t| h.tick + HURT_BEFORE < t)
+        })
+    }
+
+    /// Counts the impulse of the update two before the newest one (a held flick needs the update after the hold),
+    /// unless a bullet is close to it
+    #[inline(always)]
+    fn count_base(&mut self) {
+        let n = self.updates.len();
+        if n < self.start + 6 {
+            return;
+        }
+        let u = &self.updates[n - 6..];
+        if u[0].tick + HISTORY_TICKS < u[5].tick {
+            return;
+        }
+        let tick = u[3].tick;
+        let near = OFFSET_TICKS as u32;
+        if self.last_fire + near >= tick && self.fires.iter().any(|&b| b + near >= tick && b <= tick + near) {
+            return;
+        }
+        let Some(impulse) = level_impulse(u, 3) else { return };
+        self.counters.base += 1;
+        if impulse >= LEVELS[0] {
+            for (l, v) in self.counters.base_levels.iter_mut().zip(LEVELS) {
+                *l += u32::from(impulse >= v);
+            }
+        }
     }
 }
 
 pub struct MlSilentAim {
     params: Parameters,
-    jg: JankGuard,
-    history: FxHashMap<u64, VecDeque<Update>>,
-    pending: Vec<PendingShot>,
-    /// Recent bullets by shooter
-    fires: FxHashMap<u64, VecDeque<u32>>,
-    hurts: FxHashMap<u64, VecDeque<Hurt>>,
-    last_row: FxHashMap<u64, u32>,
-    recorder: Option<u64>,
-    counters: FxHashMap<u64, Counters>,
-    /// Rewind masks of all informative hits by shooter
-    masks: FxHashMap<u64, Vec<u64>>,
+    tracks: PerPlayer<Track>,
+    pending: VecDeque<PendingShot>,
+    /// The bullets in `pending` are in the order of their ticks
+    pending_sorted: bool,
+    recorder: Option<u16>,
+    fire_bullets: ClassMap<bool>,
+    /// Name and `is_precise` by `FastPlayer::weapon`
+    weapons: Vec<(String, bool)>,
+    scales: Memo<f32>,
+    /// Buffer of `Hit::measure`
+    impulses: Vec<f32>,
     /// Hits with a candidate impulse, filled while parsing (`score` and the units by `finish`)
     pub shots: Vec<ShotRecord>,
     /// Scored players, filled by `finish`
@@ -891,40 +1321,60 @@ impl MlSilentAim {
                 ("min_shot_score".to_string(), Parameter::Float(0.65)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),
-            jg: JankGuard::default(),
-            history: FxHashMap::default(),
-            pending: Vec::new(),
-            fires: FxHashMap::default(),
-            hurts: FxHashMap::default(),
-            last_row: FxHashMap::default(),
+            tracks: PerPlayer::default(),
+            pending: VecDeque::new(),
+            pending_sorted: true,
             recorder: None,
-            counters: FxHashMap::default(),
-            masks: FxHashMap::default(),
+            fire_bullets: ClassMap::default(),
+            weapons: Vec::new(),
+            scales: Memo::new(10),
+            impulses: Vec::new(),
             shots: Vec::new(),
             units: Vec::new(),
             all_counters: Vec::new(),
         }
     }
 
-    /// The hurt event this bullet caused, if any: a later bullet takes the events from its own tick on
-    fn hurt_of(&self, shot: &PendingShot) -> Option<Hurt> {
-        let later = self.fires.get(&shot.player).and_then(|f| f.iter().copied().find(|&t| t > shot.tick));
-        self.hurts.get(&shot.player)?.iter().copied().find(|h| {
-            h.tick + HURT_BEFORE >= shot.tick && h.tick <= shot.tick + HURT_AFTER && later.is_none_or(|t| h.tick + HURT_BEFORE < t)
-        })
+    /// A CTEFireBullets event
+    fn bullet(&mut self, player: i64, weapon_id: i64, state: &CheatAnalyserState, tick: u32) {
+        let Some(family) = family_of(weapon_id) else { return };
+        // m_iPlayer is the entity index - 1
+        let Some(index) = state.fast.player_index(EntityId::from((player as u32).wrapping_add(1))) else { return };
+        let (Some(p), Some(fast)) = (state.players.get(index), state.fast.players.get(index)) else { return };
+        if !p.in_pvs || p.state != PlayerState::Alive || p.is_taunting() {
+            return;
+        }
+        let Some(pid) = player_pid(p, fast, state) else { return };
+        if Some(pid) == self.recorder {
+            return;
+        }
+        self.tracks.entry(pid).fire(tick);
+        if state.fast.guard.spawned(pid, tick).min(state.fast.guard.teleported(pid, tick)) < MIN_SINCE_SPAWN {
+            return;
+        }
+        for name in state.fast.weapon_names.iter().skip(self.weapons.len()) {
+            self.weapons.push((name.clone(), is_precise(name)));
+        }
+        self.pending_sorted &= self.pending.back().is_none_or(|last| last.tick <= tick);
+        self.pending.push_back(PendingShot { tick, pid, player: state.fast.sid(pid), weapon: fast.weapon, family });
     }
 
     fn evaluate(&mut self, shot: PendingShot) {
-        let Some(history) = self.history.get(&shot.player) else { return };
-        let u: Vec<Update> = history
-            .iter()
-            .filter(|s| s.tick + PRE_TICKS >= shot.tick && s.tick <= shot.tick + POST_TICKS)
-            .copied()
-            .collect();
-        let hurt = self.hurt_of(&shot);
-        let Some(at) = u.iter().rposition(|s| s.tick <= shot.tick) else { return };
-        let impulse0 = impulse_of(&u, at);
-        let counters = self.counters.entry(shot.player).or_default();
+        let track = self.tracks.entry(shot.pid);
+        track.skip_old();
+        let history = track.recent();
+        let end = history.iter().rposition(|s| s.tick <= shot.tick + POST_TICKS).map_or(0, |index| index + 1);
+        let Some(at) = history[..end].iter().rposition(|s| s.tick <= shot.tick) else { return };
+        let in_reach = |s: &Update| s.tick + PRE_TICKS >= shot.tick;
+        if !in_reach(&history[at]) {
+            return;
+        }
+        // An excursion takes up to 3 updates before the bullet
+        let first = (at.saturating_sub(3)..=at).find(|&index| in_reach(&history[index])).unwrap_or(at);
+        let impulse0 = level_impulse(&history[first..end], at - first).unwrap_or(0.0);
+        let hurt = track.hurt_of(shot.tick);
+        track.sid = shot.player;
+        let counters = &mut track.counters;
         counters.shots += 1;
         let (levels, total) = match hurt {
             Some(_) => (&mut counters.hit_levels, &mut counters.hits),
@@ -935,54 +1385,62 @@ impl MlSilentAim {
             *c += u32::from(impulse0 >= l);
         }
         let Some(hurt) = hurt else { return };
-        if self.last_row.get(&shot.player).is_some_and(|&t| shot.tick < t + MIN_HIT_SPACING) {
+        if track.last_row.is_some_and(|t| shot.tick < t + MIN_HIT_SPACING) {
             return;
         }
-        self.last_row.insert(shot.player, shot.tick);
-        let vic: Vec<Update> = self
-            .history
-            .get(&hurt.victim)
-            .map(|v| v.iter().filter(|s| s.tick <= shot.tick).copied().collect())
-            .unwrap_or_default();
-        let precise = is_precise(&shot.weapon);
-        let Some((features, curves)) = shot_features(&u, shot.tick, Some((&vic, hurt.headshot)), shot.family, precise) else { return };
-        if let Some(c) = &curves {
-            let (ok, informative) = mask(&c.b, c.ang_size);
-            if informative {
-                self.masks.entry(shot.player).or_default().push(ok);
-            }
-        }
-        if features[IDX_IMPULSE] >= CANDIDATE_IMPULSE {
+        track.last_row = Some(shot.tick);
+        self.tracks.entry(hurt.victim_pid).skip_old();
+
+        let (Some(shooter), Some(victim)) = (self.tracks.get(shot.pid), self.tracks.get(hurt.victim_pid)) else { return };
+        let history = shooter.recent();
+        let first = history[..at].iter().rposition(|s| !in_reach(s)).map_or(0, |index| index + 1);
+        let vic = victim.recent();
+        let vic_end = vic.iter().rposition(|s| s.tick <= shot.tick).map_or(0, |index| index + 1);
+        let (weapon, precise) = self.weapons.get(usize::from(shot.weapon)).map_or(("unknown", false), |(name, precise)| (name.as_str(), *precise));
+        let hit = Hit {
+            tick: shot.tick,
+            u: &history[first..end],
+            at: at - first,
+            vic: &vic[..vic_end],
+            headshot: hurt.headshot,
+            family: shot.family,
+            precise,
+        };
+        let Some((mask, candidate)) = hit.measure(&mut self.impulses) else { return };
+        if let Some(candidate) = candidate {
             self.shots.push(ShotRecord {
                 tick: shot.tick,
                 shooter: shot.player,
                 victim: hurt.victim,
-                weapon: shot.weapon,
-                features,
+                weapon: weapon.to_string(),
+                features: candidate.features,
                 score: f32::NAN,
-                curves,
+                shooter_pid: shot.pid,
+                rewinds: candidate.rewinds,
             });
+        }
+        if let Some(mask) = mask {
+            self.tracks.entry(shot.pid).masks.push(mask);
         }
     }
 
-    /// Counts the impulse of the update two before the newest one (a held flick needs the update after the hold),
-    /// unless a bullet is close to it
-    fn count_base(&mut self, sid: u64) {
-        let Some(h) = self.history.get(&sid) else { return };
-        let n = h.len();
-        if n < 6 {
+    /// Evaluates the bullets whose following updates have arrived.
+    fn evaluate_ready(&mut self, tick: u32) {
+        let ready = |shot: &PendingShot| shot.tick + POST_TICKS <= tick;
+        if !self.pending_sorted {
+            // The ticks went back (signon packets carry unrelated ones)
+            let (ready, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending).into_iter().partition(ready);
+            self.pending_sorted = rest.iter().zip(rest.iter().skip(1)).all(|(a, b)| a.tick <= b.tick);
+            self.pending = rest;
+            for shot in ready {
+                self.evaluate(shot);
+            }
             return;
         }
-        let u: Vec<Update> = h.range(n - 6..).copied().collect();
-        let Some((t, _)) = excursion(&u, 3) else { return };
-        let tick = u[3].tick;
-        if self.fires.get(&sid).is_some_and(|f| f.iter().any(|&b| b + OFFSET_TICKS as u32 >= tick && b <= tick + OFFSET_TICKS as u32)) {
-            return;
-        }
-        let c = self.counters.entry(sid).or_default();
-        c.base += 1;
-        for (l, v) in c.base_levels.iter_mut().zip(LEVELS) {
-            *l += u32::from(t.impulse >= v);
+        while self.pending.front().is_some_and(ready) {
+            if let Some(shot) = self.pending.pop_front() {
+                self.evaluate(shot);
+            }
         }
     }
 }
@@ -1011,13 +1469,11 @@ impl<'a> CheatAlgorithm<'a> for MlSilentAim {
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        let mut m = self.jg.handled_messages()?;
-        for t in [MessageType::GameEvent, MessageType::TempEntities] {
-            if !m.contains(&t) {
-                m.push(t);
-            }
-        }
-        Ok(m)
+        Ok(vec![MessageType::GameEvent, MessageType::TempEntities])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![PropInterest { class: |name| name == FIRE_BULLETS, props: PROPS }])
     }
 
     fn init(&mut self) -> Result<(), Error> {
@@ -1027,108 +1483,88 @@ impl<'a> CheatAlgorithm<'a> for MlSilentAim {
         Ok(())
     }
 
-    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, parser_state: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
+    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, _: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        crate::fast::expect_frames(message);
         let tick = u32::from(tick);
-        if let Message::TempEntities(te) = message {
-            for event in &te.events {
-                if parser_state.server_classes.get(usize::from(event.class_id)).is_none_or(|c| c.name.as_str() != "CTEFireBullets") {
-                    continue;
-                }
-                let prop = |id: SendPropIdentifier| event.props.iter().find(|p| p.identifier == id).and_then(|p| i64::try_from(&p.value).ok());
-                let (Some(player), Some(weapon_id)) = (prop(BULLETS_PLAYER), prop(BULLETS_WEAPON)) else { continue };
-                let Some(family) = family_of(weapon_id) else { continue };
-                // m_iPlayer is the entity index - 1
-                let ent = player as u32 + 1;
-                let Some(p) = state.players.iter().find(|p| u32::from(p.entity) == ent) else { continue };
-                if !p.in_pvs || p.state != PlayerState::Alive || p.is_taunting() {
-                    continue;
-                }
-                let Some(sid) = player_sid(p, state) else { continue };
-                if Some(sid) == self.recorder {
-                    continue;
-                }
-                let f = self.fires.entry(sid).or_default();
-                f.push_back(tick);
-                while f.front().is_some_and(|&t| t + 40 < tick) {
-                    f.pop_front();
-                }
-                if self.jg.spawned(&sid, tick).min(self.jg.teleported(&sid, tick)) < MIN_SINCE_SPAWN {
-                    continue;
-                }
-                self.pending.push(PendingShot { tick, ent, player: sid, weapon: state.get_player_weapon(p), family });
-            }
+        let Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(h), .. }) = message else { return Ok(vec![]) };
+        // burn and bleed ticks are credited to the active weapon
+        if h.custom == TF_DMG_CUSTOM_BLEEDING || h.custom == TF_DMG_CUSTOM_BURNING {
             return Ok(vec![]);
         }
-        let Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(h), .. }) = message else { return Ok(vec![]) };
-        let (Some(a), Some(v)) = (state.get_id64_from_userid(h.attacker.into()), state.get_id64_from_userid(h.user_id.into())) else {
+        let (Some(a), Some(v)) = (state.fast.pid_of_userid(h.attacker), state.fast.pid_of_userid(h.user_id)) else {
             return Ok(vec![]);
         };
-        // burn and bleed ticks are credited to the active weapon
-        if a == v || a == 0 || Some(a) == self.recorder || h.custom == TF_DMG_CUSTOM_BLEEDING || h.custom == TF_DMG_CUSTOM_BURNING {
+        if a == v || state.fast.sid(a) == 0 || Some(a) == self.recorder {
             return Ok(vec![]);
         }
-        let team = |sid: u64| state.players.iter().find(|p| player_sid(p, state) == Some(sid)).map(|p| p.team);
+        if state.fast.guard.spawned(v, tick).min(state.fast.guard.teleported(v, tick)) < MIN_SINCE_SPAWN {
+            return Ok(vec![]);
+        }
+        let team = |pid: u16| state.fast_players().find(|(p, fast)| player_pid(p, fast, state) == Some(pid)).map(|(p, _)| p.team);
         if team(a) == team(v) {
             return Ok(vec![]);
         }
-        if self.jg.spawned(&v, tick).min(self.jg.teleported(&v, tick)) < MIN_SINCE_SPAWN {
-            return Ok(vec![]);
-        }
-        let list = self.hurts.entry(a).or_default();
-        list.push_back(Hurt { tick, victim: v, headshot: h.custom == 1 });
+        let list = &mut self.tracks.entry(a).hurts;
+        list.push_back(Hurt { tick, victim_pid: v, victim: state.fast.sid(v), headshot: h.custom == 1 });
         while list.front().is_some_and(|x| x.tick + 40 < tick) {
             list.pop_front();
         }
         Ok(vec![])
     }
 
+    fn on_temp_entities(&mut self, frame: &TempFrame, state: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        self.fire_bullets.sync(frame.tables, |name| name == FIRE_BULLETS);
+        for event in frame.events {
+            if !self.fire_bullets.get(event.class) {
+                continue;
+            }
+            let prop = |id| frame.find(event, id).and_then(|value| value.int());
+            if let (Some(player), Some(weapon_id)) = (prop(BULLETS_PLAYER), prop(BULLETS_WEAPON)) {
+                self.bullet(player, weapon_id, state, u32::from(tick));
+            }
+        }
+        Ok(vec![])
+    }
+
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
-        self.jg.on_tick(state);
         if self.recorder.is_none() {
-            self.recorder = resolve_recorder_sid(state);
+            self.recorder = resolve_recorder(state);
         }
         let tick = u32::from(state.tick);
-        for p in &state.players {
+        for (p, fast) in state.fast_players() {
             if !p.in_pvs || p.state != PlayerState::Alive || p.is_taunting() {
                 continue;
             }
-            let Some(sid) = player_sid(p, state) else { continue };
+            let Some(pid) = player_pid(p, fast, state) else { continue };
             let pitch = if p.pitch_angle > 180.0 { p.pitch_angle - 360.0 } else { p.pitch_angle };
-            let sim = state.sim_tick(p);
-            let h = self.history.entry(sid).or_default();
-            if h.back().is_some_and(|s| s.tick > tick) {
-                h.clear(); // signon packets carry unrelated ticks
+            let sim = state.fast_sim_tick(p, fast);
+            let track = self.tracks.entry(pid);
+            if let Some(last) = track.updates.last() {
+                if last.tick > tick {
+                    // signon packets carry unrelated ticks
+                    track.updates.clear();
+                    track.start = 0;
+                } else if last.sim == sim && last.yaw == p.view_angle && last.pitch == pitch {
+                    continue;
+                }
             }
-            if h.back().is_some_and(|s| s.sim == sim && s.yaw == p.view_angle && s.pitch == pitch) {
-                continue;
-            }
-            let ducking = p.is_ducking();
-            h.push_back(Update {
+            track.push(Update {
                 tick,
                 sim,
                 yaw: p.view_angle,
                 pitch,
+                scale: self.scales.get(pitch, scale_of),
                 pos: [p.position.x, p.position.y, p.position.z],
-                eye_height: eye_height(p, ducking),
-                head_height: head_height(p, ducking),
-                ducking,
+                class: p.class,
+                ducking: p.is_ducking(),
                 on_ground: p.is_on_ground(),
             });
-            while h.front().is_some_and(|s| s.tick + HISTORY_TICKS < tick) {
-                h.pop_front();
-            }
-            if Some(sid) != self.recorder {
-                self.count_base(sid);
+            if Some(pid) != self.recorder {
+                track.count_base();
             }
         }
         if !self.pending.is_empty() {
-            let (ready, rest): (Vec<PendingShot>, Vec<PendingShot>) =
-                std::mem::take(&mut self.pending).into_iter().partition(|s| s.tick + POST_TICKS <= tick);
-            self.pending = rest;
-            for s in ready {
-                self.evaluate(s);
-            }
+            self.evaluate_ready(tick);
         }
         Ok(vec![])
     }
@@ -1143,30 +1579,33 @@ impl<'a> CheatAlgorithm<'a> for MlSilentAim {
         let max_detections = get_parameter_value::<i32>(&self.params, "max_detections").max(1) as usize;
         let model = model();
 
-        let mut k0s: FxHashMap<u64, usize> = FxHashMap::default();
-        for (player, masks) in &self.masks {
-            k0s.insert(*player, typical_rewind(masks));
-        }
+        let k0s: Vec<Option<usize>> =
+            self.tracks.iter().map(|(_, track)| (!track.masks.is_empty()).then(|| typical_rewind(&track.masks))).collect();
+        let k0_of = |pid: u16| k0s.get(usize::from(pid)).copied().flatten();
         for shot in &mut self.shots {
-            if let (Some(c), Some(&k0)) = (shot.curves.take(), k0s.get(&shot.shooter)) {
-                fill_rewind(&mut shot.features, &c, k0);
+            if let (Some(rewinds), Some(k0)) = (shot.rewinds.take(), k0_of(shot.shooter_pid)) {
+                fill_rewind(&mut shot.features, &rewinds, k0);
             }
             shot.score = model.map_or(f32::NAN, |m| m.shot.probability(&shot.features));
         }
-        let mut players: Vec<u64> = self.counters.iter().filter(|(_, c)| c.hits >= min_hits).map(|(p, _)| *p).collect();
-        players.sort_unstable();
-        self.all_counters = players.iter().map(|p| (*p, self.counters[p])).collect();
+        let mut players: Vec<(u64, u16, Counters)> = self
+            .tracks
+            .iter()
+            .filter(|(_, track)| track.counters.hits >= min_hits)
+            .map(|(pid, track)| (track.sid, pid, track.counters))
+            .collect();
+        players.sort_unstable_by_key(|(sid, _, _)| *sid);
+        self.all_counters = players.iter().map(|(sid, _, counters)| (*sid, *counters)).collect();
 
         let mut detections = Vec::new();
-        for player in players {
-            let cands: Vec<&ShotRecord> = self.shots.iter().filter(|s| s.shooter == player).collect();
+        for (player, pid, counters) in players {
+            let cands: Vec<&ShotRecord> = self.shots.iter().filter(|s| s.shooter_pid == pid).collect();
             if cands.is_empty() {
                 continue;
             }
-            let counters = self.counters[&player];
             let features = unit_features(&cands, &counters);
             let score = model.map_or(f32::NAN, |m| m.unit.probability(&features));
-            self.units.push(UnitRecord { player, k0: k0s.get(&player).copied().unwrap_or(0), features, score });
+            self.units.push(UnitRecord { player, k0: k0_of(pid).unwrap_or(0), features, score });
             if !(score >= min_score) {
                 continue;
             }
@@ -1213,18 +1652,35 @@ mod tests {
     use super::*;
 
     fn update(tick: u32, yaw: f32, pitch: f32) -> Update {
-        Update { tick, sim: i64::from(tick), yaw, pitch, pos: [0.0; 3], eye_height: 68.0, head_height: 68.0, ducking: false, on_ground: true }
+        Update {
+            tick,
+            sim: i64::from(tick),
+            yaw,
+            pitch,
+            scale: scale_of(pitch),
+            pos: [0.0; 3],
+            class: Class::Soldier,
+            ducking: false,
+            on_ground: true,
+        }
     }
 
     fn path(views: &[(f32, f32)]) -> Vec<Update> {
         views.iter().enumerate().map(|(i, v)| update(100 + i as u32, v.0, v.1)).collect()
     }
 
+    /// A one-update flick
+    fn triangle(u: &[Update], i: usize) -> Option<(f32, Triangle)> {
+        let prior = i.checked_sub(2).map(|index| &u[index]);
+        let path = Path::new(prior, &u[i - 1], &u[i], &u[i + 1], u.get(i + 2))?;
+        Some((path.impulse(), path.measure(&u[i - 1], &u[i + 1])))
+    }
+
     #[test]
     fn out_and_back_has_an_impulse() {
         let u = path(&[(10.0, 0.0), (10.0, 0.0), (12.0, 1.0), (10.0, 0.0), (10.0, 0.0)]);
-        let t = triangle(&u, 2).unwrap();
-        assert!((t.impulse - 5f32.sqrt()).abs() < 0.01, "{t:?}");
+        let (impulse, t) = triangle(&u, 2).unwrap();
+        assert!((impulse - 5f32.sqrt()).abs() < 0.01, "{impulse} {t:?}");
         assert!(t.exact_ret);
         assert!(t.back_cos < -0.99);
     }
@@ -1232,32 +1688,32 @@ mod tests {
     #[test]
     fn smooth_sweep_has_no_impulse() {
         let u = path(&[(10.0, 0.0), (11.0, 0.0), (12.0, 0.0), (13.0, 0.0), (14.0, 0.0)]);
-        assert!(triangle(&u, 2).unwrap().impulse < 0.01);
+        assert!(triangle(&u, 2).unwrap().0 < 0.01);
     }
 
     #[test]
     fn held_snap_has_no_impulse() {
         let u = path(&[(10.0, 0.0), (10.0, 0.0), (13.0, 0.0), (13.0, 0.0), (13.0, 0.0)]);
-        assert!(triangle(&u, 2).unwrap().impulse < 0.01);
+        assert!(triangle(&u, 2).unwrap().0 < 0.01);
     }
 
     #[test]
     fn sweeping_silent_shot_is_measured_off_the_sweep() {
         let u = path(&[(10.0, 0.0), (11.0, 0.0), (12.0, 2.0), (13.0, 0.0), (14.0, 0.0)]);
-        let t = triangle(&u, 2).unwrap();
-        assert!(t.impulse > 1.9 && t.impulse < 2.1, "{t:?}");
+        let (impulse, t) = triangle(&u, 2).unwrap();
+        assert!(impulse > 1.9 && impulse < 2.1, "{impulse} {t:?}");
     }
 
     #[test]
     fn held_flick_is_measured_around_the_hold() {
         let u = path(&[(10.0, 0.0), (10.0, 0.0), (30.0, 0.0), (30.2, 0.0), (10.0, 0.0), (10.0, 0.0)]);
-        assert!(triangle(&u, 2).unwrap().impulse < 0.5);
-        let (t, held) = excursion(&u, 2).unwrap();
-        assert_eq!(held, Some(3));
-        assert!((t.impulse - 20.0).abs() < 0.01, "{t:?}");
-        let (t, held) = excursion(&u, 3).unwrap();
-        assert_eq!(held, Some(2));
-        assert!(t.impulse > 19.0, "{t:?}");
+        assert!(triangle(&u, 2).unwrap().0 < 0.5);
+        let e = excursion(&u, 2).unwrap();
+        assert_eq!(e.held, Some(3));
+        assert!((e.impulse - 20.0).abs() < 0.01, "{e:?}");
+        let e = excursion(&u, 3).unwrap();
+        assert_eq!(e.held, Some(2));
+        assert!(e.impulse > 19.0, "{e:?}");
     }
 
     #[test]
@@ -1286,7 +1742,6 @@ mod tests {
             .map(|t| {
                 let mut v = update(t, 0.0, 0.0);
                 v.pos = [1000.0, t as f32 * 10.0 - 1200.0, 0.0];
-                v.eye_height = 68.0;
                 v
             })
             .collect();
@@ -1301,12 +1756,85 @@ mod tests {
                 s
             })
             .collect::<Vec<_>>();
-        let (mut f, c) = shot_features(&u, 120, Some((&vic, false)), 1, true).unwrap();
-        let c = c.unwrap();
+        let hit = Hit { tick: 120, u: &u, at: 2, vic: &vic, headshot: false, family: 1, precise: true };
+        let (_, candidate) = hit.measure(&mut Vec::new()).unwrap();
+        let HitFeatures { features: mut f, rewinds } = candidate.unwrap();
+        let rewinds = rewinds.unwrap();
         assert_eq!(f[IDX_K_B] as i32, 25);
-        fill_rewind(&mut f, &c, 2);
+        fill_rewind(&mut f, &rewinds, 2);
         assert_eq!(f[IDX_K_OFF] as i32, 23);
         assert_eq!(f[IDX_NEAR_OK], 0.0);
         assert_eq!(f[IDX_PATH_NEAR_OK], 1.0);
+    }
+
+    /// Pseudo-random numbers below n
+    fn random(seed: &mut u64, n: u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed % n
+    }
+
+    #[test]
+    fn wrap180_is_exact() {
+        for i in -4000..4000 {
+            let a = i as f32 * 0.351_906_16;
+            assert_eq!(wrap180(a).to_bits(), ((a + 180.0).rem_euclid(360.0) - 180.0).to_bits(), "{a}");
+        }
+    }
+
+    /// The shortcut for small impulses never hides one that reaches a level, nor an update without an excursion.
+    #[test]
+    fn level_impulse_agrees_with_the_excursion() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut above = 0;
+        for _ in 0..200_000 {
+            let (mut tick, mut yaw, mut pitch) = (100, 0i64, 0i64);
+            let u: Vec<Update> = (0..7)
+                .map(|_| {
+                    tick += if random(&mut seed, 12) == 0 { random(&mut seed, 12) as u32 } else { 1 };
+                    match random(&mut seed, 4) {
+                        0 => {}
+                        1 => yaw += random(&mut seed, 9) as i64 - 4,
+                        2 => (yaw, pitch) = (yaw + random(&mut seed, 41) as i64 - 20, pitch + random(&mut seed, 5) as i64 - 2),
+                        _ => (yaw, pitch) = (0, 0),
+                    }
+                    update(tick, yaw as f32 * (360.0 / 1023.0), pitch as f32 * (180.0 / 255.0))
+                })
+                .collect();
+            for i in 0..u.len() {
+                let (fast, exact) = (level_impulse(&u, i), excursion(&u, i).map(|e| e.impulse));
+                assert_eq!(fast.is_some(), exact.is_some());
+                let levels = |impulse: Option<f32>| LEVELS.map(|l| impulse.unwrap_or(0.0) >= l);
+                assert_eq!(levels(fast), levels(exact), "{i} {u:?}");
+                above += usize::from(levels(exact)[0]);
+            }
+        }
+        assert!(above > 10_000);
+    }
+
+    /// Choosing by key gives the smallest error of all, bit for bit, and the same side of a tolerance.
+    #[test]
+    fn keys_agree_with_the_errors() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for round in 0..3000 {
+            let mut coordinate = |range: u64| random(&mut seed, range * 8) as f32 / 8.0 - range as f32 / 2.0;
+            let wide = if round % 3 == 0 { 4000 } else { 300 };
+            let samples: Vec<Sample> = (0..40)
+                .map(|i| Sample { pos: [800.0 + coordinate(wide), coordinate(wide), coordinate(200)], ducking: i % 7 == 0 })
+                .collect();
+            let views: Vec<View> = (0..5)
+                .map(|_| View::new([f64::from(coordinate(100)), f64::from(coordinate(100)), 68.0], coordinate(60), coordinate(20)))
+                .collect();
+            let errors = || views.iter().flat_map(|view| samples.iter().map(|v| view.error(v)));
+            let expected = errors().fold(f32::INFINITY, f32::min);
+            assert_eq!(smallest_error(&views, &samples).to_bits(), expected.to_bits());
+            for degrees in [0.5f32, 2.0, 26.0].into_iter().chain(errors().filter(|e| (0.35..26.0).contains(e)).take(5)) {
+                let tolerance = Tolerance::new(degrees);
+                for (view, v) in views.iter().flat_map(|view| samples.iter().map(move |v| (view, v))) {
+                    assert_eq!(tolerance.contains(view.key(v), view, v), view.error(v) <= degrees);
+                }
+            }
+        }
     }
 }

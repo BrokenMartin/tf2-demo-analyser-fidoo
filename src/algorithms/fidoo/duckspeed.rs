@@ -2,39 +2,86 @@ use std::collections::HashMap;
 
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
-use tf_demo_parser::demo::data::DemoTick;
-use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::parser::analyser::Class;
 use tf_demo_parser::demo::vector::Vector;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
+use crate::fast::{PerPlayer, PropInterest, NO_PID};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::nocrex::jankguard::JankGuard;
 
+const ALGORITHM_NAME: &str = "fidoo/duckspeed";
 const TICK_INTERVAL: f32 = 0.015; // 66.67 Hz standard Source engine tick interval
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct PlayerCrouchSpeedState {
-    prev_pos: Option<Vector>,
-    last_sample_pos: Option<Vector>,
+    /// Ticks in view since the last spawn or teleport. Zero: the other fields are old.
+    pvs_ticks: u32,
+    consecutive_ticks: u32,
+    prev_pos: Vector,
+    last_sample_pos: Vector,
     /// Player sim tick of the last position sample (timing source for speed)
     last_sample_sim: i64,
     /// Server tick of the last position sample (stationary timeout)
     last_sample_server_tick: u32,
-    current_speed_hu_s: f32,
-    vertical_speed_hu_s: f32,
-    consecutive_ticks: u32,
-    pvs_ticks: u32,
+    /// Movement between the last two position samples and its duration. The speeds are only computed
+    /// while the player is ducking.
+    step: Vector,
+    step_ticks: u32,
     last_detection_tick: Option<u32>,
+}
+
+const NO_MOVEMENT: (Vector, u32) = (Vector { x: 0.0, y: 0.0, z: 0.0 }, 1);
+
+impl Default for PlayerCrouchSpeedState {
+    fn default() -> Self {
+        PlayerCrouchSpeedState {
+            pvs_ticks: 0,
+            consecutive_ticks: 0,
+            prev_pos: Vector::default(),
+            last_sample_pos: Vector::default(),
+            last_sample_sim: 0,
+            last_sample_server_tick: 0,
+            step: NO_MOVEMENT.0,
+            step_ticks: NO_MOVEMENT.1,
+            last_detection_tick: None,
+        }
+    }
+}
+
+/// Parameters, read once.
+#[derive(Clone, Copy)]
+struct Config {
+    enabled: bool,
+    min_speed: f32,
+    max_speed: f32,
+    speed_ratio: f32,
+    min_consecutive_ticks: i32,
+    max_vertical_speed: f32,
+    max_climb_speed: f32,
+    debounce_ticks: i32,
+}
+
+impl Config {
+    fn new(params: &Parameters) -> Self {
+        Config {
+            enabled: get_parameter_value(params, "enabled"),
+            min_speed: get_parameter_value(params, "min_speed"),
+            max_speed: get_parameter_value(params, "max_speed"),
+            speed_ratio: get_parameter_value(params, "speed_ratio"),
+            min_consecutive_ticks: get_parameter_value(params, "min_consecutive_ticks"),
+            max_vertical_speed: get_parameter_value(params, "max_vertical_speed"),
+            max_climb_speed: get_parameter_value(params, "max_climb_speed"),
+            debounce_ticks: get_parameter_value(params, "debounce_ticks"),
+        }
+    }
 }
 
 pub struct CrouchSpeed {
     params: Parameters,
-    player_states: HashMap<u64, PlayerCrouchSpeedState>,
-    jg: JankGuard,
+    config: Option<Config>,
+    player_states: PerPlayer<PlayerCrouchSpeedState>,
 }
 
 impl Default for CrouchSpeed {
@@ -70,8 +117,8 @@ impl CrouchSpeed {
                 // Ticks between detections for the same player
                 ("debounce_ticks".to_string(), Parameter::Int(66)),
             ]),
-            player_states: HashMap::with_capacity(32),
-            jg: JankGuard::default(),
+            config: None,
+            player_states: PerPlayer::default(),
         }
     }
 
@@ -93,7 +140,7 @@ impl CrouchSpeed {
 
 impl<'a> CheatAlgorithm<'a> for CrouchSpeed {
     fn algorithm_name(&self) -> &str {
-        "fidoo/duckspeed"
+        ALGORITHM_NAME
     }
 
     fn tooltip(&self) -> &'static str {
@@ -101,28 +148,21 @@ impl<'a> CheatAlgorithm<'a> for CrouchSpeed {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.config = None;
         Some(&mut self.params)
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        self.jg.handled_messages()
+        Ok(vec![])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![])
     }
 
     fn init(&mut self) -> Result<(), Error> {
         self.player_states.clear();
-        self.jg = JankGuard::default();
         Ok(())
-    }
-
-    fn on_message(
-        &mut self,
-        message: &Message,
-        state: &CheatAnalyserState,
-        parser_state: &ParserState,
-        tick: DemoTick,
-    ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        Ok(vec![])
     }
 
     fn on_tick(
@@ -130,189 +170,139 @@ impl<'a> CheatAlgorithm<'a> for CrouchSpeed {
         state: &CheatAnalyserState,
         _parser_state: &ParserState,
     ) -> Result<Vec<Detection>, Error> {
-        let enabled: bool = get_parameter_value(&self.params, "enabled");
-        if !enabled {
+        let config = *self.config.get_or_insert_with(|| Config::new(&self.params));
+        if !config.enabled {
             return Ok(vec![]);
         }
 
-        self.jg.on_tick(state);
         let ticknum = u32::from(state.tick);
-
-        let min_speed: f32 = get_parameter_value(&self.params, "min_speed");
-        let max_speed: f32 = get_parameter_value(&self.params, "max_speed");
-        let speed_ratio: f32 = get_parameter_value(&self.params, "speed_ratio");
-        let min_consecutive_ticks: i32 = get_parameter_value(&self.params, "min_consecutive_ticks");
-        let max_vertical_speed: f32 = get_parameter_value(&self.params, "max_vertical_speed");
-        let max_climb_speed: f32 = get_parameter_value(&self.params, "max_climb_speed");
-        let debounce_ticks: i32 = get_parameter_value(&self.params, "debounce_ticks");
-        let algo_name = self.algorithm_name().to_string();
-
+        let server_tick = state.server_tick;
+        let guard = &state.fast.guard;
         let mut detections = Vec::new();
 
-        for player in &state.players {
-            if !player.in_pvs || player.state != PlayerState::Alive {
+        for (player, fast) in state.fast_players() {
+            if !player.in_pvs || player.state != PlayerState::Alive || fast.pid == NO_PID {
                 continue;
             }
-
-            let info = match &player.info {
-                Some(info) if info.steam_id != "BOT" => info,
-                _ => continue,
-            };
-
-            let steam_id = match SteamID::from_steam3(&info.steam_id) {
-                Ok(sid) => u64::from(sid),
-                Err(_) => continue,
-            };
+            let pstate = self.player_states.entry(fast.pid);
 
             // Spawn and teleport grace window (60 ticks)
-            let ticks_since_event = self
-                .jg
-                .teleported(&steam_id, ticknum)
-                .min(self.jg.spawned(&steam_id, ticknum));
-            if ticks_since_event < 60 {
-                self.player_states.remove(&steam_id);
+            if guard.teleported(fast.pid, ticknum) < 60 || guard.spawned(fast.pid, ticknum) < 60 {
+                pstate.pvs_ticks = 0;
                 continue;
             }
 
             // Exclude non-walking contexts:
             // 1. In water / swimming
-            if player.is_in_water() {
-                if let Some(pstate) = self.player_states.get_mut(&steam_id) {
-                    pstate.consecutive_ticks = 0;
-                }
-                continue;
-            }
-
             // 2. Taunting (e.g. Conga / Kazotsky)
-            if player.is_taunting() {
-                if let Some(pstate) = self.player_states.get_mut(&steam_id) {
-                    pstate.consecutive_ticks = 0;
-                }
-                continue;
-            }
-
             // 3. Demoman shield charge (cond 17, speeds up to 750 HU/s)
-            if (player.cond & (1 << 17)) != 0 {
-                if let Some(pstate) = self.player_states.get_mut(&steam_id) {
-                    pstate.consecutive_ticks = 0;
-                }
-                continue;
-            }
-
             // 4. Halloween bumper kart (cond 82: cond_ex2 bit 18)
-            if (player.cond_ex2 & (1 << (82 - 64))) != 0 {
-                if let Some(pstate) = self.player_states.get_mut(&steam_id) {
-                    pstate.consecutive_ticks = 0;
-                }
+            if player.is_in_water()
+                || player.is_taunting()
+                || (player.cond & (1 << 17)) != 0
+                || (player.cond_ex2 & (1 << (82 - 64))) != 0
+            {
+                pstate.consecutive_ticks = 0;
                 continue;
             }
 
-            let pstate = self.player_states.entry(steam_id).or_default();
-            pstate.pvs_ticks += 1;
-
-            // Wait at least 4 ticks after entering PVS to establish valid position deltas
             // Time is measured in the player's sim ticks (server ticks as fallback), never in demo
             // ticks: a recorder stall delivers many server ticks of packets on one demo tick, which
             // would divide every position step by a single tick and double the measured speed.
-            let sim = state.sim_tick(player);
-            let server_tick = state.server_tick;
+            let sim = state.fast_sim_tick(player, fast);
+            let position = player.position;
 
-            if pstate.pvs_ticks < 4 {
-                pstate.prev_pos = Some(player.position);
-                pstate.last_sample_pos = Some(player.position);
-                pstate.last_sample_sim = sim;
-                pstate.last_sample_server_tick = server_tick;
+            // Wait at least 4 ticks after entering PVS to establish valid position deltas
+            if pstate.pvs_ticks < 3 {
+                *pstate = PlayerCrouchSpeedState {
+                    pvs_ticks: pstate.pvs_ticks + 1,
+                    prev_pos: position,
+                    last_sample_pos: position,
+                    last_sample_sim: sim,
+                    last_sample_server_tick: server_tick,
+                    ..Default::default()
+                };
                 continue;
             }
 
-            let (dx, dy, dz) = if let Some(prev) = pstate.prev_pos {
-                (
-                    player.position.x - prev.x,
-                    player.position.y - prev.y,
-                    player.position.z - prev.z,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-
+            let prev = pstate.prev_pos;
+            let (dx, dy, dz) = (position.x - prev.x, position.y - prev.y, position.z - prev.z);
             let moved = (dx * dx + dy * dy) > 0.001 || dz.abs() > 0.001;
 
             if moved {
                 let sim_delta = sim - pstate.last_sample_sim;
-                let tick_delta = if sim_delta > 0 {
+                pstate.step_ticks = if sim_delta > 0 {
                     sim_delta as u32
                 } else {
                     // Moved without a new simtime (parented / pushed): fall back to server ticks
                     server_tick.saturating_sub(pstate.last_sample_server_tick).max(1)
                 };
-
-                if let Some(last_sample) = pstate.last_sample_pos {
-                    let sample_dx = player.position.x - last_sample.x;
-                    let sample_dy = player.position.y - last_sample.y;
-                    let sample_dz = player.position.z - last_sample.z;
-                    let dist_2d = (sample_dx * sample_dx + sample_dy * sample_dy).sqrt();
-                    let dt = tick_delta as f32 * TICK_INTERVAL;
-                    pstate.current_speed_hu_s = dist_2d / dt;
-                    pstate.vertical_speed_hu_s = sample_dz / dt;
-                }
-
-                pstate.last_sample_pos = Some(player.position);
+                let last_sample = pstate.last_sample_pos;
+                pstate.step = Vector {
+                    x: position.x - last_sample.x,
+                    y: position.y - last_sample.y,
+                    z: position.z - last_sample.z,
+                };
+                pstate.last_sample_pos = position;
                 pstate.last_sample_sim = sim;
                 pstate.last_sample_server_tick = server_tick;
             } else if server_tick.saturating_sub(pstate.last_sample_server_tick) > 4 {
                 // If no position packet has arrived for > 4 ticks (60ms), entity is stationary
-                pstate.current_speed_hu_s = 0.0;
-                pstate.vertical_speed_hu_s = 0.0;
+                (pstate.step, pstate.step_ticks) = NO_MOVEMENT;
+            }
+            pstate.prev_pos = position;
+
+            if !(player.is_on_ground() && player.is_ducking()) {
+                pstate.consecutive_ticks = 0;
+                continue;
             }
 
-            pstate.prev_pos = Some(player.position);
-
-            let is_on_ground = player.is_on_ground();
-            let is_ducking = player.is_ducking();
-            let current_speed = pstate.current_speed_hu_s;
-            let vertical_speed = pstate.vertical_speed_hu_s;
+            let dt = pstate.step_ticks as f32 * TICK_INTERVAL;
+            let step = pstate.step;
+            let current_speed = (step.x * step.x + step.y * step.y).sqrt() / dt;
+            let vertical_speed = step.z / dt;
 
             // Effective threshold: minimum 180 HU/s or 55% of class base standing speed
             let base_speed = Self::get_class_base_speed(player.class);
-            let effective_threshold = min_speed.max(base_speed * speed_ratio);
+            let effective_threshold = config.min_speed.max(base_speed * config.speed_ratio);
 
             // Filter out excessive vertical speeds:
             // 1. Downward slide/fall on steep slopes or surf (vz < -100 HU/s)
             // 2. Upward platform/train/elevator climb (vz > +250 HU/s)
-            let is_downward_slide = vertical_speed < -max_vertical_speed;
-            let is_upward_platform = vertical_speed > max_climb_speed;
+            let is_downward_slide = vertical_speed < -config.max_vertical_speed;
+            let is_upward_platform = vertical_speed > config.max_climb_speed;
 
             // Speed must be within the plausible ground walking window:
             // Above effective crouch threshold (>= 180 HU/s) AND below physical walk cap (<= 500 HU/s)
-            let is_valid_speed = current_speed >= effective_threshold && current_speed <= max_speed;
+            let is_valid_speed = current_speed >= effective_threshold && current_speed <= config.max_speed;
             let is_valid_vertical = !is_downward_slide && !is_upward_platform;
 
-            if is_on_ground && is_ducking && is_valid_speed && is_valid_vertical {
-                pstate.consecutive_ticks += 1;
-
-                if pstate.consecutive_ticks >= min_consecutive_ticks as u32 {
-                    let should_emit = match pstate.last_detection_tick {
-                        Some(last_tick) => ticknum.saturating_sub(last_tick) >= debounce_ticks as u32,
-                        None => true,
-                    };
-
-                    if should_emit {
-                        pstate.last_detection_tick = Some(ticknum);
-                        detections.push(Detection {
-                            tick: ticknum,
-                            algorithm: algo_name.clone(),
-                            player: steam_id,
-                            data: json!({
-                                "speed": (current_speed * 10.0).round() / 10.0,
-                                "threshold": effective_threshold,
-                                "consecutive_ticks": pstate.consecutive_ticks,
-                                "class": player.class_name(),
-                            }),
-                        });
-                    }
-                }
-            } else {
+            if !(is_valid_speed && is_valid_vertical) {
                 pstate.consecutive_ticks = 0;
+                continue;
+            }
+            pstate.consecutive_ticks += 1;
+
+            if pstate.consecutive_ticks >= config.min_consecutive_ticks as u32 {
+                let should_emit = match pstate.last_detection_tick {
+                    Some(last_tick) => ticknum.saturating_sub(last_tick) >= config.debounce_ticks as u32,
+                    None => true,
+                };
+
+                if should_emit {
+                    pstate.last_detection_tick = Some(ticknum);
+                    detections.push(Detection {
+                        tick: ticknum,
+                        algorithm: ALGORITHM_NAME.to_string(),
+                        player: fast.sid,
+                        data: json!({
+                            "speed": (current_speed * 10.0).round() / 10.0,
+                            "threshold": effective_threshold,
+                            "consecutive_ticks": pstate.consecutive_ticks,
+                            "class": player.class_name(),
+                        }),
+                    });
+                }
             }
         }
 
@@ -329,6 +319,7 @@ mod tests {
     use super::*;
     use crate::base::cheat_analyser_base::Player;
     use crate::base::cheat_analyser_base::Team;
+    use steamid_ng::SteamID;
     use tf_demo_parser::demo::parser::analyser::UserInfo;
 
     fn make_test_player(steam_id: u64, class: Class) -> Player {
@@ -366,6 +357,7 @@ mod tests {
             state.tick = t.into();
             player.position.x += 3.6; // 240 HU/s
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty());
         }
@@ -376,6 +368,7 @@ mod tests {
             state.tick = t.into();
             player.position.x += 3.6;
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty(), "C-tap must not trigger detection!");
         }
@@ -387,6 +380,7 @@ mod tests {
             player.position.x += 12.0; // 800 HU/s
             player.position.z += 8.0;
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty());
         }
@@ -406,6 +400,7 @@ mod tests {
             state.tick = t.into();
             player.position.x += 1.5; // 100 HU/s (normal crouch)
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty(), "Legitimate crouch walk must never flag!");
         }
@@ -426,6 +421,7 @@ mod tests {
             state.tick = t.into();
             player.position.x += 3.3; // 220 HU/s (cheater duck speed for soldier)
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             if !dets.is_empty() {
                 triggered = true;
@@ -451,6 +447,7 @@ mod tests {
             state.tick = t.into();
             player.position.x += 11.25; // 750 HU/s
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty(), "High-speed moving train (> 500 HU/s) must never flag!");
         }
@@ -471,6 +468,7 @@ mod tests {
             player.position.x += 3.3; // 220 HU/s horizontal
             player.position.z += 5.25; // 350 HU/s vertical climb
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty(), "Climbing platform (vz > 250 HU/s) must never flag!");
         }
@@ -491,6 +489,7 @@ mod tests {
             player.position.x += 3.3; // 220 HU/s horizontal
             player.position.z -= 3.0; // -200 HU/s vertical slide
             state.players = vec![player.clone()];
+            state.refresh_fast();
             let dets = algo.on_tick(&state, &parser_state).unwrap();
             assert!(dets.is_empty(), "Downward slide on steep slope must never flag!");
         }

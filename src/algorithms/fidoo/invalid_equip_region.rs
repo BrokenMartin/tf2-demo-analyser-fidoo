@@ -1,7 +1,8 @@
+//! A player's loadout is only looked at again after one of their wearables, their class or their spawn
+//! generation changed. In between only the tick counters of a violation go on.
 use std::collections::{HashMap, HashSet};
 use anyhow::Error;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gameevent_gen::GameEvent;
 use tf_demo_parser::demo::message::packetentities::{EntityId, UpdateType};
@@ -9,7 +10,9 @@ use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::parser::analyser::Class;
 use tf_demo_parser::{MessageType, ParserState};
 
-use crate::base::cheat_analyser_base::{CheatAnalyserState, PlayerState};
+use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::entities::MAX_ENTITIES;
+use crate::fast::{ClassMap, Frame, PropCodes, PropInterest, PropPattern};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
 use crate::util::schema_equip_regions::{
@@ -17,15 +20,39 @@ use crate::util::schema_equip_regions::{
     is_weapon_wearable, CosmeticInfo,
 };
 
-#[derive(Debug, Clone)]
+const WEARABLE_PROPS: &[PropPattern] = &[
+    PropPattern::Name("m_hOwnerEntity"),
+    PropPattern::Name("m_hOwner"),
+    PropPattern::Name("m_iItemDefinitionIndex"),
+    PropPattern::Name("m_iAccountID"),
+    PropPattern::Name("m_bDisguiseWearable"),
+    PropPattern::Name("m_fEffects"),
+];
+
+fn is_wearable(class_name: &str) -> bool {
+    class_name.contains("Wearable")
+}
+
+/// A wearable entity. One that isn't known has the default values: no owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct WearableEntityState {
-    owner: EntityId,
+    /// Entity index, 0 without an owner
+    owner: u16,
     item_def_index: u16,
     account_id: u32,
     is_disguise: bool,
     nodraw: bool,
-    last_seen_tick: u32,
     spawn_generation: u32,
+}
+
+/// Cosmetics that a player wears in the current spawn generation, sorted by item.
+#[derive(Debug, Clone, Default)]
+struct Loadout {
+    items: Vec<(u16, CosmeticInfo)>,
+    has_conflict: bool,
+    conflicting_regions: Vec<&'static str>,
+    exceeds_limit: bool,
+    is_preset_swap_candidate: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,20 +63,66 @@ struct PlayerGenerationState {
     post_reset_conflict_ticks: u32,
     witnessed_in_pvs_reset: bool,
     reported_loadouts: HashSet<Vec<u16>>,
+    /// For the SteamID in `loadout_sid`, None after something changed
+    loadout: Option<Loadout>,
+    loadout_sid: u64,
+}
+
+struct Config {
+    enabled: bool,
+    min_persistence_ticks: u32,
+    check_cosmetic_limit: bool,
+    ignore_quickswitch: bool,
+    valve_servers_only: bool,
+    ignore_preset_swap: bool,
+}
+
+impl Config {
+    fn new(params: &Parameters) -> Self {
+        let flag = |name: &str| get_parameter_value::<bool>(params, name);
+        Config {
+            enabled: flag("enabled"),
+            min_persistence_ticks: get_parameter_value::<i32>(params, "min_persistence_ticks").max(1) as u32,
+            check_cosmetic_limit: flag("check_cosmetic_limit"),
+            ignore_quickswitch: flag("ignore_quickswitch"),
+            valve_servers_only: flag("valve_servers_only"),
+            ignore_preset_swap: flag("ignore_preset_swap"),
+        }
+    }
 }
 
 pub struct InvalidEquipRegion {
     pub params: Parameters,
-    wearables: HashMap<EntityId, WearableEntityState>,
-    players: HashMap<EntityId, PlayerGenerationState>,
-    current_tick: u32,
+    config: Option<Config>,
+    /// By entity index
+    wearables: Box<[WearableEntityState]>,
+    /// Highest entity index that was a wearable
+    last_wearable: usize,
+    /// By entity index, as far as used
+    players: Vec<PlayerGenerationState>,
     pub server_name: String,
+    /// The server name that `is_valve_server` belongs to
+    checked_name: String,
+    is_valve_server: bool,
+    wearable_class: ClassMap<bool>,
+    codes: PropCodes,
 }
 
 impl Default for InvalidEquipRegion {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn player_state(players: &mut Vec<PlayerGenerationState>, entity: usize) -> &mut PlayerGenerationState {
+    if players.len() <= entity {
+        players.resize_with(entity + 1, PlayerGenerationState::default);
+    }
+    &mut players[entity]
+}
+
+fn player_by_userid(state: &CheatAnalyserState, user_id: u16) -> Option<&Player> {
+    state.players.iter().find(|p| p.info.as_ref().is_some_and(|info| u32::from(info.user_id) == u32::from(user_id)))
 }
 
 impl InvalidEquipRegion {
@@ -63,19 +136,208 @@ impl InvalidEquipRegion {
                 ("valve_servers_only".to_string(), Parameter::Bool(true)),
                 ("ignore_preset_swap".to_string(), Parameter::Bool(true)),
             ]),
-            wearables: HashMap::new(),
-            players: HashMap::new(),
-            current_tick: 0,
+            config: None,
+            wearables: vec![WearableEntityState::default(); MAX_ENTITIES].into_boxed_slice(),
+            last_wearable: 0,
+            players: Vec::new(),
             server_name: String::new(),
+            checked_name: String::new(),
+            is_valve_server: false,
+            wearable_class: ClassMap::default(),
+            codes: PropCodes::default(),
         }
     }
 
+    #[inline]
+    fn config(&mut self) -> &Config {
+        self.config.get_or_insert_with(|| Config::new(&self.params))
+    }
+
+    #[inline]
+    fn on_valve_server(&mut self) -> bool {
+        if self.checked_name != self.server_name {
+            self.checked_name.clone_from(&self.server_name);
+            self.is_valve_server = self.server_name.contains("Valve Matchmaking Server");
+        }
+        self.is_valve_server
+    }
+
+    /// The name of the server is known and it's one that isn't checked. The name never changes later.
+    #[inline]
+    fn skips_server(&mut self) -> bool {
+        !self.server_name.is_empty() && self.config().valve_servers_only && !self.on_valve_server()
+    }
+
     fn advance_generation(&mut self, player_ent: EntityId, in_pvs_reset: bool) {
-        let p = self.players.entry(player_ent).or_default();
+        let p = player_state(&mut self.players, usize::from(player_ent));
         p.generation += 1;
         p.conflict_ticks = 0;
         p.post_reset_conflict_ticks = 0;
         p.witnessed_in_pvs_reset = in_pvs_reset;
+        p.loadout = None;
+    }
+
+    fn set_wearable(&mut self, entity: usize, new: WearableEntityState) {
+        let Some(wearable) = self.wearables.get_mut(entity) else { return };
+        if *wearable == new {
+            return;
+        }
+        for owner in [wearable.owner, new.owner] {
+            if let Some(p) = self.players.get_mut(usize::from(owner)) {
+                p.loadout = None;
+            }
+        }
+        *wearable = new;
+        self.last_wearable = self.last_wearable.max(entity);
+    }
+
+    /// Collects the active cosmetic wearables of a player for the given spawn generation.
+    fn loadout(wearables: &[WearableEntityState], config: &Config, entity: usize, generation: u32, sid: u64) -> Loadout {
+        let player_account_id = (sid & 0xFFFFFFFF) as u32;
+        let mut items: Vec<(u16, CosmeticInfo)> = Vec::new();
+        for w in wearables {
+            if usize::from(w.owner) == entity
+                && w.spawn_generation == generation
+                && !w.nodraw
+                && !w.is_disguise
+                && (w.account_id == 0 || w.account_id == player_account_id)
+                && !is_dummy_or_invalid(w.item_def_index)
+                && !is_weapon_wearable(w.item_def_index)
+                && !is_action_item(w.item_def_index)
+                && !items.iter().any(|(id, _)| *id == w.item_def_index)
+            {
+                if let Some(info) = get_cosmetic_info(w.item_def_index) {
+                    items.push((w.item_def_index, info));
+                }
+            }
+        }
+        items.sort_by_key(|(id, _)| *id);
+
+        // Check pairwise region conflicts
+        let mut has_conflict = false;
+        let mut conflicting_regions: Vec<&'static str> = Vec::new();
+        for (i, (_, info_a)) in items.iter().enumerate() {
+            for (_, info_b) in &items[i + 1..] {
+                if let Some(conflicts) = check_cosmetic_conflict(info_a, info_b, config.ignore_quickswitch) {
+                    has_conflict = true;
+                    conflicting_regions.extend(conflicts);
+                }
+            }
+        }
+        conflicting_regions.sort_unstable();
+        conflicting_regions.dedup();
+
+        let hat_cosmetics_count = items.iter().filter(|(_, info)| info.regions.iter().any(|r| *r == "hat")).count();
+        let is_preset_swap_candidate =
+            has_conflict && items.len() <= 3 && conflicting_regions == ["hat"] && hat_cosmetics_count == 2;
+        Loadout {
+            exceeds_limit: config.check_cosmetic_limit && items.len() > 3,
+            items,
+            has_conflict,
+            conflicting_regions,
+            is_preset_swap_candidate,
+        }
+    }
+
+    fn check_players(&mut self, state: &CheatAnalyserState, tick: u32) -> Vec<Detection> {
+        let is_valve_server = self.on_valve_server();
+        let Self { config, params, wearables, last_wearable, players, server_name, .. } = self;
+        let config = config.get_or_insert_with(|| Config::new(params));
+        if config.valve_servers_only && !is_valve_server {
+            return Vec::new();
+        }
+        let mut detections = Vec::new();
+        for (player, fast) in state.fast_players() {
+            if player.state != PlayerState::Alive || fast.is_bot || fast.sid == 0 {
+                continue;
+            }
+            let entity = usize::from(player.entity);
+            let p_state = player_state(players, entity);
+
+            // If player changed class, advance generation to invalidate previous class wearables
+            if p_state.current_class != player.class {
+                if p_state.current_class != Class::Other {
+                    p_state.generation += 1;
+                    p_state.conflict_ticks = 0;
+                    p_state.post_reset_conflict_ticks = 0;
+                    p_state.witnessed_in_pvs_reset = player.in_pvs;
+                    p_state.loadout = None;
+                }
+                p_state.current_class = player.class;
+            }
+            if p_state.loadout_sid != fast.sid {
+                p_state.loadout_sid = fast.sid;
+                p_state.loadout = None;
+            }
+            let generation = p_state.generation;
+            let loadout = p_state
+                .loadout
+                .get_or_insert_with(|| Self::loadout(&wearables[..=*last_wearable], config, entity, generation, fast.sid));
+
+            if !loadout.has_conflict && !loadout.exceeds_limit {
+                p_state.conflict_ticks = 0;
+                if player.in_pvs {
+                    p_state.post_reset_conflict_ticks = 0;
+                    p_state.witnessed_in_pvs_reset = false;
+                }
+                continue;
+            }
+
+            p_state.conflict_ticks += 1;
+            if player.in_pvs && p_state.witnessed_in_pvs_reset {
+                p_state.post_reset_conflict_ticks += 1;
+            }
+            let preset_swap = config.ignore_preset_swap && loadout.is_preset_swap_candidate;
+            let can_flag = if preset_swap {
+                p_state.witnessed_in_pvs_reset && p_state.post_reset_conflict_ticks >= config.min_persistence_ticks
+            } else {
+                p_state.conflict_ticks >= config.min_persistence_ticks
+            };
+            if !can_flag {
+                continue;
+            }
+            let loadout_key: Vec<u16> = loadout.items.iter().map(|(id, _)| *id).collect();
+            if !p_state.reported_loadouts.insert(loadout_key) {
+                continue;
+            }
+
+            let duration_ticks = if preset_swap { p_state.post_reset_conflict_ticks } else { p_state.conflict_ticks };
+            let violation_type = if loadout.has_conflict && loadout.exceeds_limit {
+                "equip_region_conflict_and_excess_cosmetics"
+            } else if loadout.has_conflict {
+                "equip_region_conflict"
+            } else {
+                "excess_cosmetic_count"
+            };
+            let items_data: Vec<_> = loadout
+                .items
+                .iter()
+                .map(|(id, info)| {
+                    json!({
+                        "id": id,
+                        "name": info.name,
+                        "regions": info.regions,
+                        "region_mask": format!("0x{:X}", info.region_mask),
+                    })
+                })
+                .collect();
+            detections.push(Detection {
+                tick,
+                algorithm: "fidoo/invalid_equip_region".to_string(),
+                player: fast.sid,
+                data: json!({
+                    "class": player.class_name(),
+                    "violation_type": violation_type,
+                    "conflicting_regions": loadout.conflicting_regions,
+                    "total_cosmetics": loadout.items.len(),
+                    "cosmetics": items_data,
+                    "duration_ticks": duration_ticks,
+                    "valve_server": is_valve_server,
+                    "server_name": server_name.clone(),
+                }),
+            });
+        }
+        detections
     }
 }
 
@@ -94,6 +356,7 @@ impl<'a> CheatAlgorithm<'a> for InvalidEquipRegion {
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
+        self.config = None;
         Some(&mut self.params)
     }
 
@@ -112,19 +375,82 @@ impl<'a> CheatAlgorithm<'a> for InvalidEquipRegion {
         ])
     }
 
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![PropInterest { class: is_wearable, props: WEARABLE_PROPS }])
+    }
+
+    fn on_entities(&mut self, frame: &Frame, _: &CheatAnalyserState, _: DemoTick) -> Result<Vec<Detection>, Error> {
+        if !self.config().enabled || self.skips_server() {
+            return Ok(Vec::new());
+        }
+        for &removed in frame.removed {
+            self.set_wearable(removed as usize, WearableEntityState::default());
+        }
+        self.codes.sync(frame.tables, WEARABLE_PROPS);
+        self.wearable_class.sync(frame.tables, is_wearable);
+        for entity in frame.entities {
+            let index = entity.index as usize;
+            if entity.update == UpdateType::Delete {
+                self.set_wearable(index, WearableEntityState::default());
+                continue;
+            }
+            if !self.wearable_class.get(entity.class) {
+                continue;
+            }
+            let mut owner_ent = None;
+            let mut item_def = None;
+            let Some(&known) = self.wearables.get(index) else { continue };
+            let mut w = known;
+            for prop in frame.props(entity) {
+                let code = self.codes.get(prop);
+                if code == 0 {
+                    continue;
+                }
+                let Some(val) = prop.value.int() else { continue };
+                match code {
+                    // 0x7FF is no owner
+                    1 | 2 => owner_ent = Some((val as u32 & 0x7FF) as u16).map(|ent| if ent == 0x7FF { 0 } else { ent }),
+                    3 => item_def = Some(val as u16),
+                    4 => w.account_id = val as u32,
+                    5 => w.is_disguise = val > 0,
+                    _ => w.nodraw = (val & 32) != 0, // EF_NODRAW
+                }
+            }
+            match owner_ent {
+                None => {}
+                Some(0) => w.owner = 0,
+                Some(owner) => {
+                    let entering = entity.update == UpdateType::Enter;
+                    // A PVS re-enter of an entity we already track with the same owner and
+                    // item is the same (possibly stale) wearable resent after the player was
+                    // out of PVS, not a freshly equipped one: keep its original generation so
+                    // leftovers from a previous class/loadout are not revived.
+                    let is_pvs_reenter = entering && owner == w.owner && item_def == Some(w.item_def_index);
+                    if owner != w.owner || (entering && !is_pvs_reenter) {
+                        w.owner = owner;
+                        w.spawn_generation = player_state(&mut self.players, usize::from(owner)).generation;
+                    }
+                }
+            }
+            if let Some(def) = item_def {
+                w.item_def_index = def;
+            }
+            self.set_wearable(index, w);
+        }
+        Ok(Vec::new())
+    }
+
     fn on_message(
         &mut self,
         message: &Message,
         state: &CheatAnalyserState,
-        pstate: &ParserState,
+        _: &ParserState,
         tick: DemoTick,
     ) -> Result<Vec<Detection>, Error> {
-        self.current_tick = u32::from(tick);
-
-        if !get_parameter_value::<bool>(&self.params, "enabled") {
+        crate::fast::expect_frames(message);
+        if !self.config().enabled {
             return Ok(vec![]);
         }
-
         match message {
             Message::ServerInfo(si) => {
                 if self.server_name.is_empty() {
@@ -140,345 +466,32 @@ impl<'a> CheatAlgorithm<'a> for InvalidEquipRegion {
             }
             Message::GameEvent(event_msg) => match &event_msg.event {
                 GameEvent::RoundStart(_) | GameEvent::TeamPlayRoundStart(_) => {
-                    self.wearables.clear();
+                    self.wearables.fill(WearableEntityState::default());
                     self.players.clear();
                 }
                 GameEvent::PlayerDeath(death) => {
-                    let victim_uid = u32::from(death.user_id);
-                    if let Some(player) = state.players.iter().find(|p| {
-                        p.info
-                            .as_ref()
-                            .is_some_and(|info| u32::from(info.user_id) == victim_uid)
-                    }) {
+                    if let Some(player) = player_by_userid(state, death.user_id) {
                         self.advance_generation(player.entity, false);
                     }
                 }
                 GameEvent::PlayerSpawn(spawn) => {
-                    let spawn_uid = u32::from(spawn.user_id);
-                    if let Some(player) = state.players.iter().find(|p| {
-                        p.info
-                            .as_ref()
-                            .is_some_and(|info| u32::from(info.user_id) == spawn_uid)
-                    }) {
-                        let in_pvs = player.in_pvs;
-                        self.advance_generation(player.entity, in_pvs);
+                    if let Some(player) = player_by_userid(state, spawn.user_id) {
+                        self.advance_generation(player.entity, player.in_pvs);
                     }
                 }
                 GameEvent::PostInventoryApplication(inv) => {
-                    let inv_uid = u32::from(inv.user_id);
-                    if let Some(player) = state.players.iter().find(|p| {
-                        p.info
-                            .as_ref()
-                            .is_some_and(|info| u32::from(info.user_id) == inv_uid)
-                    }) {
-                        let in_pvs = player.in_pvs;
-                        let p = self.players.entry(player.entity).or_default();
+                    if let Some(player) = player_by_userid(state, inv.user_id) {
+                        let p = player_state(&mut self.players, usize::from(player.entity));
                         p.conflict_ticks = 0;
                         p.post_reset_conflict_ticks = 0;
-                        p.witnessed_in_pvs_reset = in_pvs;
+                        p.witnessed_in_pvs_reset = player.in_pvs;
                     }
                 }
                 _ => {}
             },
-            Message::PacketEntities(msg) => {
-                for removed in &msg.removed_entities {
-                    self.wearables.remove(removed);
-                }
-
-                for entity in &msg.entities {
-                    let class_name = pstate
-                        .server_classes
-                        .get(usize::from(entity.server_class))
-                        .filter(|c| c.id == entity.server_class)
-                        .or_else(|| pstate.server_classes.iter().find(|c| c.id == entity.server_class))
-                        .map(|c| c.name.as_str())
-                        .unwrap_or("");
-
-                    if entity.update_type == UpdateType::Delete {
-                        self.wearables.remove(&entity.entity_index);
-                        continue;
-                    }
-
-                    if class_name.contains("Wearable") {
-                        let mut owner_ent = None;
-                        let mut item_def = None;
-                        let mut is_disguise_prop = None;
-                        let mut nodraw_prop = None;
-                        let mut account_id_prop = None;
-
-                        for prop in entity.props(pstate) {
-                            if let Some((_table, name)) = prop.identifier.names() {
-                                match name.as_str() {
-                                    "m_hOwnerEntity" | "m_hOwner" => {
-                                        if let Ok(val) = i64::try_from(&prop.value) {
-                                            let handle = val as u32;
-                                            let ent = EntityId::from(handle & 0x7FF);
-                                            if u32::from(ent) != 0x7FF && u32::from(ent) != 0 {
-                                                owner_ent = Some(ent);
-                                            } else {
-                                                owner_ent = Some(EntityId::from(0u32));
-                                            }
-                                        }
-                                    }
-                                    "m_iItemDefinitionIndex" => {
-                                        if let Ok(val) = i64::try_from(&prop.value) {
-                                            item_def = Some(val as u16);
-                                        }
-                                    }
-                                    "m_iAccountID" => {
-                                        if let Ok(val) = i64::try_from(&prop.value) {
-                                            account_id_prop = Some(val as u32);
-                                        }
-                                    }
-                                    "m_bDisguiseWearable" => {
-                                        if let Ok(val) = i64::try_from(&prop.value) {
-                                            is_disguise_prop = Some(val > 0);
-                                        }
-                                    }
-                                    "m_fEffects" => {
-                                        if let Ok(val) = i64::try_from(&prop.value) {
-                                            nodraw_prop = Some((val & 32) != 0); // EF_NODRAW
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        let tick_u32 = self.current_tick;
-                        let w = self.wearables.entry(entity.entity_index).or_insert_with(|| {
-                            WearableEntityState {
-                                owner: EntityId::from(0u32),
-                                item_def_index: 0,
-                                account_id: 0,
-                                is_disguise: false,
-                                nodraw: false,
-                                last_seen_tick: tick_u32,
-                                spawn_generation: 0,
-                            }
-                        });
-
-                        if let Some(owner) = owner_ent {
-                            if u32::from(owner) == 0 {
-                                w.owner = EntityId::from(0u32);
-                            } else {
-                                let p_state = self.players.entry(owner).or_default();
-                                // A PVS re-enter of an entity we already track with the same owner and
-                                // item is the same (possibly stale) wearable resent after the player was
-                                // out of PVS, not a freshly equipped one: keep its original generation so
-                                // leftovers from a previous class/loadout are not revived.
-                                let is_pvs_reenter = entity.update_type == UpdateType::Enter
-                                    && owner == w.owner
-                                    && item_def == Some(w.item_def_index);
-                                if owner != w.owner
-                                    || (entity.update_type == UpdateType::Enter && !is_pvs_reenter)
-                                {
-                                    w.owner = owner;
-                                    w.spawn_generation = p_state.generation;
-                                }
-                            }
-                        }
-                        if let Some(def) = item_def {
-                            w.item_def_index = def;
-                        }
-                        if let Some(acc) = account_id_prop {
-                            w.account_id = acc;
-                        }
-                        if let Some(disguise) = is_disguise_prop {
-                            w.is_disguise = disguise;
-                        }
-                        if let Some(nd) = nodraw_prop {
-                            w.nodraw = nd;
-                        }
-                        w.last_seen_tick = tick_u32;
-                    }
-                }
-            }
-            Message::NetTick(_) => {
-                let min_persistence_ticks =
-                    get_parameter_value::<i32>(&self.params, "min_persistence_ticks").max(1) as u32;
-                let check_cosmetic_limit =
-                    get_parameter_value::<bool>(&self.params, "check_cosmetic_limit");
-                let ignore_quickswitch =
-                    get_parameter_value::<bool>(&self.params, "ignore_quickswitch");
-                let valve_servers_only =
-                    get_parameter_value::<bool>(&self.params, "valve_servers_only");
-                let ignore_preset_swap =
-                    get_parameter_value::<bool>(&self.params, "ignore_preset_swap");
-                let is_valve_server = self.server_name.contains("Valve Matchmaking Server");
-
-                if valve_servers_only && !is_valve_server {
-                    return Ok(vec![]);
-                }
-
-                let mut detections = Vec::new();
-
-                for player in &state.players {
-                    if player.state != PlayerState::Alive {
-                        continue;
-                    }
-
-                    let steam_id64 = match &player.info {
-                        Some(info) => {
-                            if info.steam_id == "BOT" {
-                                continue;
-                            }
-                            SteamID::from_steam3(&info.steam_id)
-                                .map(u64::from)
-                                .unwrap_or(0)
-                        }
-                        None => continue,
-                    };
-
-                    if steam_id64 == 0 {
-                        continue;
-                    }
-
-                    let p_state = self.players.entry(player.entity).or_default();
-
-                    // If player changed class, advance generation to invalidate previous class wearables
-                    if p_state.current_class != Class::Other && p_state.current_class != player.class {
-                        p_state.generation += 1;
-                        p_state.conflict_ticks = 0;
-                        p_state.post_reset_conflict_ticks = 0;
-                        p_state.witnessed_in_pvs_reset = player.in_pvs;
-                    }
-                    p_state.current_class = player.class;
-
-                    let target_gen = p_state.generation;
-
-                    let player_account_id = (steam_id64 & 0xFFFFFFFF) as u32;
-
-                    // Collect active cosmetic wearables for current spawn generation
-                    let mut active_cosmetic_map: HashMap<u16, CosmeticInfo> = HashMap::new();
-                    for w in self.wearables.values() {
-                        if w.owner == player.entity
-                            && w.spawn_generation == target_gen
-                            && !w.nodraw
-                            && !w.is_disguise
-                            && (w.account_id == 0 || w.account_id == player_account_id)
-                            && !is_dummy_or_invalid(w.item_def_index)
-                            && !is_weapon_wearable(w.item_def_index)
-                            && !is_action_item(w.item_def_index)
-                        {
-                            if let Some(info) = get_cosmetic_info(w.item_def_index) {
-                                active_cosmetic_map.insert(w.item_def_index, info);
-                            }
-                        }
-                    }
-
-                    let mut active_items: Vec<(u16, CosmeticInfo)> =
-                        active_cosmetic_map.into_iter().collect();
-                    active_items.sort_by_key(|(id, _)| *id);
-                    let loadout_key: Vec<u16> = active_items.iter().map(|(id, _)| *id).collect();
-
-                    let mut has_conflict = false;
-                    let mut conflicting_region_names: HashSet<&'static str> = HashSet::new();
-
-                    // Check pairwise region conflicts
-                    for i in 0..active_items.len() {
-                        for j in (i + 1)..active_items.len() {
-                            let (_, ref info_a) = active_items[i];
-                            let (_, ref info_b) = active_items[j];
-
-                            if let Some(conflicts) = check_cosmetic_conflict(info_a, info_b, ignore_quickswitch) {
-                                has_conflict = true;
-                                for rname in conflicts {
-                                    conflicting_region_names.insert(rname);
-                                }
-                            }
-                        }
-                    }
-
-                    let exceeds_limit = check_cosmetic_limit && active_items.len() > 3;
-                    let is_violating = has_conflict || exceeds_limit;
-
-                    let hat_cosmetics_count = active_items
-                        .iter()
-                        .filter(|(_, info)| info.regions.iter().any(|r| *r == "hat"))
-                        .count();
-
-                    let is_preset_swap_candidate = has_conflict
-                        && active_items.len() <= 3
-                        && conflicting_region_names.len() == 1
-                        && conflicting_region_names.contains("hat")
-                        && hat_cosmetics_count == 2;
-
-                    if is_violating {
-                        p_state.conflict_ticks += 1;
-                        if player.in_pvs && p_state.witnessed_in_pvs_reset {
-                            p_state.post_reset_conflict_ticks += 1;
-                        }
-
-                        let can_flag = if ignore_preset_swap && is_preset_swap_candidate {
-                            p_state.witnessed_in_pvs_reset
-                                && p_state.post_reset_conflict_ticks >= min_persistence_ticks
-                        } else {
-                            p_state.conflict_ticks >= min_persistence_ticks
-                        };
-
-                        if can_flag && !p_state.reported_loadouts.contains(&loadout_key) {
-                            p_state.reported_loadouts.insert(loadout_key);
-
-                            let duration_ticks = if ignore_preset_swap && is_preset_swap_candidate {
-                                p_state.post_reset_conflict_ticks
-                            } else {
-                                p_state.conflict_ticks
-                            };
-
-                            let violation_type = if has_conflict && exceeds_limit {
-                                "equip_region_conflict_and_excess_cosmetics"
-                            } else if has_conflict {
-                                "equip_region_conflict"
-                            } else {
-                                "excess_cosmetic_count"
-                            };
-
-                            let items_data: Vec<_> = active_items
-                                .iter()
-                                .map(|(id, info)| {
-                                    json!({
-                                        "id": id,
-                                        "name": info.name,
-                                        "regions": info.regions,
-                                        "region_mask": format!("0x{:X}", info.region_mask),
-                                    })
-                                })
-                                .collect();
-
-                            let mut regions_vec: Vec<_> = conflicting_region_names.into_iter().collect();
-                            regions_vec.sort();
-
-                            detections.push(Detection {
-                                tick: self.current_tick,
-                                algorithm: "fidoo/invalid_equip_region".to_string(),
-                                player: steam_id64,
-                                data: json!({
-                                    "class": player.class_name(),
-                                    "violation_type": violation_type,
-                                    "conflicting_regions": regions_vec,
-                                    "total_cosmetics": active_items.len(),
-                                    "cosmetics": items_data,
-                                    "duration_ticks": duration_ticks,
-                                    "valve_server": is_valve_server,
-                                    "server_name": self.server_name.clone(),
-                                }),
-                            });
-                        }
-                    } else {
-                        p_state.conflict_ticks = 0;
-                        if player.in_pvs {
-                            p_state.post_reset_conflict_ticks = 0;
-                            p_state.witnessed_in_pvs_reset = false;
-                        }
-                    }
-                }
-
-                return Ok(detections);
-            }
+            Message::NetTick(_) => return Ok(self.check_players(state, u32::from(tick))),
             _ => {}
         }
-
         Ok(vec![])
     }
 }
@@ -525,23 +538,22 @@ mod tests {
         uinfo.player_info.steam_id = "[U:1:1]".to_string();
         p.info = Some(uinfo.into());
         state.players.push(p);
+        state.refresh_fast();
 
-        algo.wearables.insert(EntityId::from(101u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(101, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 378, // Team Captain (hat)
             account_id: 1,
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
-        algo.wearables.insert(EntityId::from(102u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(102, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 538, // Killer Exclusive (hat)
             account_id: 1,
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
 
@@ -576,23 +588,22 @@ mod tests {
         uinfo.player_info.steam_id = "[U:1:1]".to_string();
         p.info = Some(uinfo.into());
         state.players.push(p);
+        state.refresh_fast();
 
-        algo.wearables.insert(EntityId::from(101u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(101, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 378, // Team Captain (hat)
             account_id: 1,
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
-        algo.wearables.insert(EntityId::from(102u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(102, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 538, // Killer Exclusive (hat)
             account_id: 1,
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
 
@@ -628,26 +639,25 @@ mod tests {
         uinfo.player_info.steam_id = "[U:1:1271906326]".to_string();
         p.info = Some(uinfo.into());
         state.players.push(p);
+        state.refresh_fast();
 
         // Wearable 1: owned by player, def 940 (Ghostly Gibus, hat)
-        algo.wearables.insert(EntityId::from(101u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(101, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 940,
             account_id: player_account_id,
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
 
         // Wearable 2: orphaned entity with different account_id (e.g. 345727541 from disconnected player), def 471 (hat)
-        algo.wearables.insert(EntityId::from(102u32), WearableEntityState {
-            owner: player_ent,
+        algo.set_wearable(102, WearableEntityState {
+            owner: u32::from(player_ent) as u16,
             item_def_index: 471,
             account_id: 345727541, // Mismatch!
             is_disguise: false,
             nodraw: false,
-            last_seen_tick: 1,
             spawn_generation: 0,
         });
 

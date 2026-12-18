@@ -8,33 +8,35 @@
 //! computes kinematic and ballistic lead features for each event, aggregates them per player over the demo,
 //! and scores players with an embedded LightGBM model (`assets/ml_plain_projectile_model.json`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use steamid_ng::SteamID;
 use tf_demo_parser::demo::data::DemoTick;
 use tf_demo_parser::demo::gamevent::GameEvent;
 use tf_demo_parser::demo::message::packetentities::UpdateType;
 use tf_demo_parser::demo::message::{GameEventMessage, Message};
-use tf_demo_parser::demo::sendprop::{SendProp, SendPropIdentifier};
+use tf_demo_parser::demo::packet::stringtable::StringTableEntry;
+use tf_demo_parser::demo::sendprop::SendPropIdentifier;
 use tf_demo_parser::demo::vector::Vector;
 use tf_demo_parser::{MessageType, ParserState};
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState};
+use crate::fast::{
+    BoosterJson, ClassMap, Compare, Forest, Frame, PerPlayer, Prop, PropInterest, PropPattern, PropValue, TempFrame,
+    WeaponMap, NO_PID,
+};
 use crate::lib::algorithm::{CheatAlgorithm, Detection};
 use crate::lib::parameters::{get_parameter_value, Parameter, Parameters};
-use crate::util::helpers::{handle_to_entid, resolve_recorder_sid};
-use crate::util::nocrex::jankguard::JankGuard;
+use crate::util::helpers::{handle_to_entid, resolve_recorder_sid, FxHashMap};
 
 const TICKS_PER_SECOND: f32 = 66.67;
 const WORLD_GRAVITY: f32 = 800.0;
 const MAX_FLIGHT_TICKS: f32 = 100.0;
 const FL_DUCKING: u32 = 1 << 1;
-const SAMPLE_HISTORY: usize = 64;
-const POSITION_HISTORY: usize = 64;
+/// View samples and position records kept per player
+const HISTORY: usize = 64;
 const POST_EVENT_SAMPLES: usize = 6;
 const VELOCITY_TICKS: i64 = 6;
 const BODY_BOTTOM: f32 = 5.0;
@@ -55,6 +57,8 @@ const MAX_LAUNCH_DISTANCE: f32 = 250.0;
 /// Events of one player against the same target with gaps up to this many ticks form one incident
 /// (one detection per incident instead of one per projectile / flame burst)
 const INCIDENT_GAP_TICKS: u32 = 200;
+/// For comparing tangents of angles instead of the angles: far above the rounding error of `atan2`
+const TANGENT_MARGIN: f32 = 1.0001;
 
 static MODEL: OnceLock<Option<Model>> = OnceLock::new();
 
@@ -86,6 +90,7 @@ pub const EVENT_FEATURES: [&str; 24] = [
 ];
 
 const AGGREGATED: usize = 22;
+const UNIT_FEATURES: usize = AGGREGATED * 3 + 5 + 6;
 const IDX_ERR_LEAD_REL: usize = 2;
 const IDX_LEAD_ADV: usize = 4;
 const IDX_STEP_EVENT: usize = 11;
@@ -138,7 +143,7 @@ pub fn event_model_feature_names() -> Vec<String> {
     EVENT_FEATURES[..AGGREGATED].iter().map(|f| f.to_string()).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum WeaponKind {
     Rocket,
     DirectHit,
@@ -152,6 +157,7 @@ pub enum WeaponKind {
     Huntsman,
     Syringe,
     Flame,
+    #[default]
     Other,
 }
 
@@ -220,22 +226,21 @@ pub fn classify_weapon(name: &str) -> WeaponKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// One update of a player's view.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
-    pub tick: u32,
     pub sim_tick: i64,
-    pub yaw: f32,
+    pub tick: u32,
     pub pitch: f32,
+    /// View direction (x, y, z)
+    pub dir: (f32, f32, f32),
     pub eye: Vector,
     pub team: u8,
-    pub ducking: bool,
-    pub weapon_kind: WeaponKind,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PositionRecord {
     pub tick: u32,
-    pub sim_tick: i64,
     pub position: Vector,
     pub team: u8,
     pub ducking: bool,
@@ -260,40 +265,123 @@ pub struct UnitRecord {
     pub score: f32,
 }
 
+/// Number of `PendingEvent::weapon` for a flame hit of somebody who isn't among the players
+const FLAME_THROWER: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
 struct PendingEvent {
     tick: u32,
-    attacker: u64,
-    weapon: String,
+    attacker: u16,
+    /// Index in `FastState::weapon_names`, or `FLAME_THROWER`
+    weapon: u16,
     kind: WeaponKind,
-    target_hint: Option<u64>,
+    target_hint: Option<u16>,
+}
+
+trait Ticked: Copy + Default {
+    fn tick(&self) -> u32;
+}
+
+impl Ticked for Sample {
+    #[inline(always)]
+    fn tick(&self) -> u32 {
+        self.tick
+    }
+}
+
+impl Ticked for PositionRecord {
+    #[inline(always)]
+    fn tick(&self) -> u32 {
+        self.tick
+    }
+}
+
+/// The last `HISTORY` records of a player; index 0 is the oldest one.
+struct Ring<T> {
+    items: Box<[T; HISTORY]>,
+    /// Records pushed so far
+    pushed: usize,
+    /// Records pushed before the ticks restarted the last time: they never decrease after that. Signon
+    /// frames carry the server tick, so the ticks of the first records can be higher than those of the demo.
+    restart: usize,
+}
+
+impl<T: Ticked> Default for Ring<T> {
+    fn default() -> Self {
+        Ring { items: Box::new([T::default(); HISTORY]), pushed: 0, restart: 0 }
+    }
+}
+
+impl<T: Ticked> Ring<T> {
+    #[inline(always)]
+    fn push(&mut self, item: T) {
+        self.items[self.pushed % HISTORY] = item;
+        self.pushed += 1;
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.pushed.min(HISTORY)
+    }
+
+    #[inline(always)]
+    fn at(&self, index: usize) -> &T {
+        &self.items[(self.pushed - self.len() + index) % HISTORY]
+    }
+
+    #[inline(always)]
+    fn last(&self) -> Option<&T> {
+        (self.pushed > 0).then(|| &self.items[(self.pushed - 1) % HISTORY])
+    }
+
+    /// Index of the first record at or after `tick`.
+    #[inline]
+    fn first_from(&self, tick: i64) -> Option<usize> {
+        let len = self.len();
+        if self.pushed - self.restart < len {
+            return (0..len).find(|&index| i64::from(self.at(index).tick()) >= tick);
+        }
+        let mut first = len;
+        while first > 0 && i64::from(self.at(first - 1).tick()) >= tick {
+            first -= 1;
+        }
+        (first < len).then_some(first)
+    }
 }
 
 #[derive(Default)]
 struct PlayerHistory {
-    samples: VecDeque<Sample>,
-    positions: VecDeque<PositionRecord>,
+    samples: Ring<Sample>,
+    /// Empty for a SteamID that was never seen in the PVS
+    positions: Ring<PositionRecord>,
     last_sim_tick: Option<i64>,
-    last_seen_tick: u32,
+    last_tick: u32,
+    last_flame_hit: u32,
+    /// The player's events, as indices into `MlPlainProjectile::events`
+    events: Vec<u32>,
 }
 
 #[derive(Default)]
 pub struct MlPlainProjectile {
     params: Parameters,
-    jg: JankGuard,
-    players: HashMap<u64, PlayerHistory>,
+    /// SteamID of every player in `CheatAnalyserState::players` (see `player_pid`), rebuilt when
+    /// `pids_outdated` is set or the number of players changes
+    pids: Vec<u16>,
+    pids_outdated: bool,
+    players: PerPlayer<PlayerHistory>,
     pending: Vec<PendingEvent>,
-    flame_hits: HashMap<u64, u32>,
     /// (entity index, serial) of projectiles already seen: projectiles re-Enter the snapshot every
     /// tick while flickering at the PVS edge
-    seen_projectiles: HashMap<(u32, u32), u32>,
+    seen_projectiles: FxHashMap<(u32, u16), u32>,
+    /// Some key in `seen_projectiles` has the serial number 0, the one of every Delete update
+    seen_serial_zero: bool,
+    projectiles: ClassMap<WeaponKind>,
+    weapon_kinds: WeaponMap<WeaponKind>,
+    jumpers: WeaponMap<bool>,
     recorder: Option<u64>,
+    recorder_pid: u16,
     pub events: Vec<EventRecord>,
     pub units: Vec<UnitRecord>,
-}
-
-fn view_dir(yaw: f32, pitch: f32) -> (f32, f32, f32) {
-    let (y, p) = (yaw.to_radians(), pitch.to_radians());
-    (p.cos() * y.cos(), p.cos() * y.sin(), -p.sin())
 }
 
 fn angle_between(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
@@ -302,10 +390,17 @@ fn angle_between(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
     if la < 1e-6 || lb < 1e-6 {
         return 180.0;
     }
+    let (c, d) = cross_and_dot(a, b);
+    c.atan2(d).to_degrees()
+}
+
+/// Length of the cross product, and the dot product
+#[inline(always)]
+fn cross_and_dot(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32) {
     let cross = (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0);
     let c = (cross.0 * cross.0 + cross.1 * cross.1 + cross.2 * cross.2).sqrt();
     let d = a.0 * b.0 + a.1 * b.1 + a.2 * b.2;
-    c.atan2(d).to_degrees()
+    (c, d)
 }
 
 fn eye_position(player: &Player) -> Vector {
@@ -325,24 +420,23 @@ fn eye_position(player: &Player) -> Vector {
     }
 }
 
-fn position_at(positions: &VecDeque<PositionRecord>, tick: i64) -> Option<PositionRecord> {
-    let newer_idx = positions.iter().position(|r| r.tick as i64 >= tick)?;
-    let newer = positions[newer_idx];
-    if newer.tick as i64 == tick {
+fn position_at(positions: &Ring<PositionRecord>, tick: i64) -> Option<PositionRecord> {
+    let newer_idx = positions.first_from(tick)?;
+    let newer = *positions.at(newer_idx);
+    if i64::from(newer.tick) == tick {
         return Some(newer);
     }
     if newer_idx == 0 {
         return None;
     }
-    let older = positions[newer_idx - 1];
+    let older = positions.at(newer_idx - 1);
     let span = newer.tick.saturating_sub(older.tick);
     if span == 0 || span > 8 {
         return None;
     }
-    let f = (tick - older.tick as i64) as f32 / span as f32;
+    let f = (tick - i64::from(older.tick)) as f32 / span as f32;
     Some(PositionRecord {
         tick: tick as u32,
-        sim_tick: newer.sim_tick,
         position: Vector {
             x: older.position.x + (newer.position.x - older.position.x) * f,
             y: older.position.y + (newer.position.y - older.position.y) * f,
@@ -353,20 +447,20 @@ fn position_at(positions: &VecDeque<PositionRecord>, tick: i64) -> Option<Positi
     })
 }
 
-fn solve_ballistic_arc(eye: Vector, target: Vector, speed: f32, gravity: f32) -> Option<(f32, f32, f32)> {
+/// Launch pitch that hits the target, and the flight time in ticks
+fn solve_ballistic_arc(eye: Vector, target: Vector, speed: f32, gravity: f32) -> Option<(f32, f32)> {
     let dx = target.x - eye.x;
     let dy = target.y - eye.y;
     let x = dx.hypot(dy);
     if x < 16.0 {
         return None;
     }
-    let yaw = dy.atan2(dx).to_degrees();
     let y = target.z - eye.z;
     if gravity <= 1e-4 {
         let dist = (x * x + y * y).sqrt();
         let pitch = (-y).atan2(x).to_degrees();
         let flight_time = (dist / speed * TICKS_PER_SECOND).min(MAX_FLIGHT_TICKS);
-        return Some((pitch, yaw, flight_time));
+        return Some((pitch, flight_time));
     }
     let v2 = speed * speed;
     let disc = v2 * v2 - gravity * (gravity * x * x + 2.0 * y * v2);
@@ -377,11 +471,11 @@ fn solve_ballistic_arc(eye: Vector, target: Vector, speed: f32, gravity: f32) ->
     let pitch = -theta.to_degrees();
     let v_h = speed * theta.cos();
     let flight_time = if v_h > 1.0 { (x / v_h * TICKS_PER_SECOND).min(MAX_FLIGHT_TICKS) } else { MAX_FLIGHT_TICKS };
-    Some((pitch, yaw, flight_time))
+    Some((pitch, flight_time))
 }
 
-fn column_error(eye: Vector, yaw: f32, pitch: f32, target: Vector, bottom: f32, top: f32) -> Option<(f32, f32)> {
-    let dir = view_dir(yaw, pitch);
+/// Angle between the view and the closest point of the target's vertical axis
+fn column_error(eye: Vector, dir: (f32, f32, f32), target: Vector, bottom: f32, top: f32) -> Option<f32> {
     let dx = target.x - eye.x;
     let dy = target.y - eye.y;
     let horizontal = dx.hypot(dy);
@@ -390,16 +484,26 @@ fn column_error(eye: Vector, yaw: f32, pitch: f32, target: Vector, bottom: f32, 
         return None;
     }
     let ray_z = eye.z + dir.2 / dir_h * horizontal;
-    let z = ray_z.clamp(target.z + bottom, target.z + top);
-    let to = (dx, dy, z - eye.z);
-    Some((angle_between(dir, to), (horizontal * horizontal + to.2 * to.2).sqrt()))
+    let (low, high) = (target.z + bottom, target.z + top);
+    let z = if ray_z < low {
+        low
+    } else if ray_z > high {
+        high
+    } else {
+        ray_z
+    };
+    Some(angle_between(dir, (dx, dy, z - eye.z)))
 }
 
 fn quantile(v: &mut [f32], q: f32) -> f32 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted_quantile(v, q)
+}
+
+fn sorted_quantile(v: &[f32], q: f32) -> f32 {
     if v.is_empty() {
         return f32::NAN;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let idx = q * (v.len() - 1) as f32;
     let lo = idx.floor() as usize;
     let hi = idx.ceil() as usize;
@@ -415,323 +519,456 @@ fn median(v: &mut [f32]) -> f32 {
     quantile(v, 0.5)
 }
 
-fn player_sid(player: &Player, state: &CheatAnalyserState) -> Option<u64> {
-    let info = player.info.as_ref()?;
+/// The player's SteamID: the one of the user id, else the one in the user info. Not for bots.
+fn player_pid(index: usize, player: &Player, state: &CheatAnalyserState) -> u16 {
+    let Some(info) = player.info.as_ref() else {
+        return NO_PID;
+    };
     if info.steam_id == "BOT" {
+        return NO_PID;
+    }
+    match state.fast.pid_of_userid(u16::from(info.user_id)) {
+        Some(pid) if state.fast.sid(pid) != 0 => pid,
+        _ => state.fast.players.get(index).map_or(NO_PID, |fast| fast.pid),
+    }
+}
+
+const PIPEBOMB_TYPE: SendPropIdentifier = SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_iType");
+const THROWER: SendPropIdentifier = SendPropIdentifier::new("DT_BaseGrenade", "m_hThrower");
+const OWNER: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_hOwnerEntity");
+const PIPEBOMB_LAUNCHER: SendPropIdentifier = SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_hLauncher");
+const ROCKET_LAUNCHER: SendPropIdentifier = SendPropIdentifier::new("DT_TFBaseRocket", "m_hLauncher");
+const ROCKET_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_TFBaseRocket", "m_vecOrigin");
+const GRENADE_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_TFWeaponBaseGrenadeProj", "m_vecOrigin");
+const ENTITY_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_vecOrigin");
+
+const PROPS: &[PropPattern] = &[
+    PropPattern::Id(PIPEBOMB_TYPE),
+    PropPattern::Id(THROWER),
+    PropPattern::Id(OWNER),
+    PropPattern::Id(PIPEBOMB_LAUNCHER),
+    PropPattern::Id(ROCKET_LAUNCHER),
+    PropPattern::Id(ROCKET_ORIGIN),
+    PropPattern::Id(GRENADE_ORIGIN),
+    PropPattern::Id(ENTITY_ORIGIN),
+];
+
+/// The weapon of a projectile's server class (pipebombs can also be stickies), `Other` for all other entities
+fn projectile_kind(class: &str) -> WeaponKind {
+    match class {
+        "CTFBaseRocket" | "CTFProjectile_Rocket" | "CTFProjectile_EnergyBall" => WeaponKind::Rocket,
+        "CTFGrenadePipebombProjectile" | "CTFWeaponBaseGrenadeProj" | "CTFProjectile_Pipebomb" => WeaponKind::Pipe,
+        "CTFProjectile_Flare" => WeaponKind::Flare,
+        "CTFProjectile_Arrow" => WeaponKind::Huntsman,
+        "CTFProjectile_HealingBolt" => WeaponKind::Crossbow,
+        "CTFProjectile_Syringe" => WeaponKind::Syringe,
+        _ => WeaponKind::Other,
+    }
+}
+
+/// The value of the first of the props that exists with the right type
+fn find_prop<T>(props: &[Prop], ids: &[SendPropIdentifier], value: impl Fn(PropValue) -> Option<T>) -> Option<T> {
+    ids.iter()
+        .find_map(|id| props.iter().find(|prop| prop.identifier == *id).and_then(|prop| value(prop.value)))
+}
+
+/// Index of the projectile's owner in `CheatAnalyserState::players`
+fn owner_of(props: &[Prop], state: &CheatAnalyserState) -> Option<usize> {
+    let owners: [&[SendPropIdentifier]; 3] = [&[THROWER], &[OWNER], &[PIPEBOMB_LAUNCHER, ROCKET_LAUNCHER]];
+    owners.into_iter().find_map(|ids| {
+        let handle = find_prop(props, ids, PropValue::int)?;
+        state.fast.player_index(handle_to_entid(handle as u32))
+    })
+}
+
+/// Angles between the shooter's view and the predicted target position, computed when first needed
+struct LeadErrors<'a> {
+    samples: &'a Ring<Sample>,
+    predicted: Vector,
+    /// Index of the first sample in `errors`
+    first: usize,
+    known: u32,
+    errors: [f32; LEAD_ERRORS],
+}
+
+/// Samples up to 13 before and 2 after the event
+const LEAD_ERRORS: usize = 16;
+
+impl LeadErrors<'_> {
+    #[inline]
+    fn get(&mut self, index: usize) -> f32 {
+        let slot = (index - self.first) % LEAD_ERRORS;
+        if self.known & (1 << slot) == 0 {
+            let sample = self.samples.at(index);
+            let to = (
+                self.predicted.x - sample.eye.x,
+                self.predicted.y - sample.eye.y,
+                self.predicted.z - sample.eye.z,
+            );
+            self.known |= 1 << slot;
+            self.errors[slot] = angle_between(sample.dir, to);
+        }
+        self.errors[slot]
+    }
+}
+
+/// `at_idx` is the shooter's first sample at or after the event.
+fn evaluate_event(
+    kind: WeaponKind,
+    at_idx: usize,
+    shooter_samples: &Ring<Sample>,
+    target_positions: &Ring<PositionRecord>,
+) -> Option<[f32; EVENT_FEATURES.len()]> {
+    let physics = kind.physics()?;
+    if at_idx < 3 {
         return None;
     }
-    if let Some(sid) = state.get_id64_from_userid(info.user_id) {
-        if sid != 0 {
-            return Some(sid);
+    let s0 = *shooter_samples.at(at_idx);
+    let p0 = position_at(target_positions, i64::from(s0.tick))?;
+    let top = if p0.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING };
+    let bottom = if physics.splash { SPLASH_BOTTOM } else { BODY_BOTTOM };
+    let target_center = Vector { x: p0.position.x, y: p0.position.y, z: p0.position.z + (top + bottom) * 0.5 };
+    let dist = ((target_center.x - s0.eye.x).powi(2) + (target_center.y - s0.eye.y).powi(2) + (target_center.z - s0.eye.z).powi(2)).sqrt();
+    if dist < MIN_DISTANCE || dist > MAX_DISTANCE {
+        return None;
+    }
+    let err_direct = column_error(s0.eye, s0.dir, p0.position, bottom, top)?;
+
+    // Target velocity estimation
+    let p_old = position_at(target_positions, i64::from(s0.tick) - VELOCITY_TICKS).unwrap_or(p0);
+    let dt = (p0.tick.saturating_sub(p_old.tick)).max(1) as f32;
+    let vel = Vector {
+        x: (p0.position.x - p_old.position.x) / dt * TICKS_PER_SECOND,
+        y: (p0.position.y - p_old.position.y) / dt * TICKS_PER_SECOND,
+        z: (p0.position.z - p_old.position.z) / dt * TICKS_PER_SECOND,
+    };
+    let tgt_speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+
+    // Lead prediction with 2 iterations
+    let mut predicted = target_center;
+    let mut ballistic_pitch = None;
+    for _ in 0..2 {
+        let flight_ticks;
+        if kind == WeaponKind::Flame {
+            let d = (predicted.x - s0.eye.x).hypot(predicted.y - s0.eye.y);
+            flight_ticks = ((d - FLAME_START).max(0.0) / FLAME_SPEED * TICKS_PER_SECOND).min(MAX_FLIGHT_TICKS);
+        } else {
+            let (pitch, flight_time) = solve_ballistic_arc(s0.eye, predicted, physics.speed, physics.gravity)?;
+            flight_ticks = flight_time;
+            ballistic_pitch = Some(pitch);
+        }
+        let flight_sec = flight_ticks / TICKS_PER_SECOND;
+        predicted = Vector {
+            x: target_center.x + vel.x * flight_sec,
+            y: target_center.y + vel.y * flight_sec,
+            z: target_center.z + (if physics.gravity > 0.0 { 0.0 } else { vel.z * flight_sec }),
+        };
+    }
+
+    let len = shooter_samples.len();
+    let mut lead = LeadErrors {
+        samples: shooter_samples,
+        predicted,
+        first: at_idx.saturating_sub(13),
+        known: 0,
+        errors: [0.0; LEAD_ERRORS],
+    };
+    let err_lead = lead.get(at_idx);
+    let target_angular_size = (24.0f32 / dist).atan().to_degrees().max(0.2);
+    let err_lead_rel = err_lead / target_angular_size;
+    let err_lead_hu = (err_lead.to_radians().sin() * dist).abs();
+    let lead_adv = err_direct - err_lead;
+
+    let err_lead_m1 = lead.get(at_idx - 1);
+    let err_lead_m2 = lead.get(at_idx - 2);
+    let err_lead_m4 = if at_idx >= 4 { lead.get(at_idx - 4) } else { err_lead_m2 };
+    let err_lead_p1 = if at_idx + 1 < len { lead.get(at_idx + 1) } else { err_lead };
+    let err_lead_p2 = if at_idx + 2 < len { lead.get(at_idx + 2) } else { err_lead_p1 };
+
+    let ballistic_pitch_diff = ballistic_pitch.map_or(0.0, |pitch: f32| (s0.pitch - pitch).abs());
+
+    // View steps (degrees, sim ticks) into each sample from 9 before to 2 after the event
+    let pre_start = at_idx.saturating_sub(10);
+    let end = (at_idx + 3).min(len);
+    let mut angles = [0.0f32; 13];
+    let mut steps = [0.0f32; 13];
+    let mut previous = shooter_samples.at(pre_start);
+    for index in pre_start + 1..end {
+        let sample = shooter_samples.at(index);
+        // Equal directions: the cross product is exactly 0
+        let angle = if sample.dir == previous.dir { 0.0 } else { angle_between(previous.dir, sample.dir) };
+        let gap = (sample.sim_tick - previous.sim_tick).max(1) as f32;
+        angles[index - pre_start] = angle;
+        steps[index - pre_start] = angle / gap;
+        previous = sample;
+    }
+    let event = at_idx - pre_start;
+
+    // Kinematics around event
+    let step_event = steps[event];
+    let mut pre_steps = [0.0f32; 13];
+    let pre_steps = &mut pre_steps[..event - 1];
+    pre_steps.copy_from_slice(&steps[1..event]);
+    let step_pre_med = median(pre_steps);
+    let stillness = step_event / step_pre_med.max(MIN_STEP);
+    let max_step_pre = pre_steps.iter().copied().fold(0.0f32, f32::max);
+    let post_step = steps[event + 1..end - pre_start].iter().copied().fold(0.0f32, f32::max);
+
+    // Jerk: max 2nd difference of view direction
+    let mut jerk = 0.0f32;
+    let jerk_start = at_idx.saturating_sub(6) - pre_start;
+    for pair in angles[jerk_start + 1..end - pre_start].windows(2) {
+        jerk = jerk.max((pair[1] - pair[0]).abs());
+    }
+
+    // Ticks view stayed locked on lead
+    let mut t_on_lead = 0.0f32;
+    for i in (at_idx.saturating_sub(13)..=at_idx).rev() {
+        if lead.get(i) <= target_angular_size * 1.5 {
+            t_on_lead += (s0.tick.saturating_sub(shooter_samples.at(i).tick)).min(4) as f32;
+        } else {
+            break;
         }
     }
-    SteamID::from_steam3(&info.steam_id).ok().map(u64::from)
-}
 
-fn prop_int(props: &[SendProp], ids: &[(&str, &str)]) -> Option<i64> {
-    ids.iter().find_map(|(table, name)| {
-        let id = SendPropIdentifier::new(table, name);
-        props.iter().find(|p| p.identifier == id).and_then(|p| i64::try_from(&p.value).ok())
-    })
-}
+    // Counterstrafe & reaction detection
+    let mut counterstrafe_detected = 0.0f32;
+    let mut reaction_ticks = f32::NAN;
+    let mut tgt_accel_lat = 0.0f32;
+    let cs_window_start = i64::from(s0.tick) - 16;
+    if let (Some(p_cs_old), Some(p_cs_mid)) = (position_at(target_positions, cs_window_start), position_at(target_positions, i64::from(s0.tick) - 8)) {
+        let v_old = (p_cs_mid.position.x - p_cs_old.position.x, p_cs_mid.position.y - p_cs_old.position.y);
+        let v_curr = (p0.position.x - p_cs_mid.position.x, p0.position.y - p_cs_mid.position.y);
+        let l_old = (v_old.0 * v_old.0 + v_old.1 * v_old.1).sqrt();
+        let l_curr = (v_curr.0 * v_curr.0 + v_curr.1 * v_curr.1).sqrt();
+        if l_old > 40.0 && l_curr > 40.0 {
+            let dot = (v_old.0 * v_curr.0 + v_old.1 * v_curr.1) / (l_old * l_curr);
+            if dot < -0.2 {
+                counterstrafe_detected = 1.0;
+                tgt_accel_lat = (l_curr + l_old) / 8.0;
+                // Find how many ticks before event the shooter view stepped sharply towards new lead
+                let mut r_ticks = 16.0f32;
+                for i in (at_idx.saturating_sub(8)..=at_idx).rev() {
+                    if lead.get(i) < target_angular_size * 2.0 {
+                        r_ticks = (s0.tick.saturating_sub(shooter_samples.at(i).tick)) as f32;
+                    }
+                }
+                reaction_ticks = r_ticks;
+            }
+        }
+    }
 
-fn prop_vector(props: &[SendProp], ids: &[(&str, &str)]) -> Option<Vector> {
-    ids.iter().find_map(|(table, name)| {
-        let id = SendPropIdentifier::new(table, name);
-        props.iter().find(|p| p.identifier == id).and_then(|p| Vector::try_from(&p.value).ok())
-    })
-}
+    // Tracking residual vs predicted motion
+    let trk_lead_resid = (err_lead - err_lead_m2).abs();
 
-fn owner_of(props: &[SendProp], state: &CheatAnalyserState) -> Option<u32> {
-    let thrower = prop_int(props, &[("DT_BaseGrenade", "m_hThrower")]).map(|h| u32::from(handle_to_entid(h as u32)));
-    let owner = prop_int(props, &[("DT_BaseEntity", "m_hOwnerEntity")]).map(|h| u32::from(handle_to_entid(h as u32)));
-    let launcher = prop_int(props, &[("DT_TFProjectile_Pipebomb", "m_hLauncher"), ("DT_TFBaseRocket", "m_hLauncher")]).map(|h| u32::from(handle_to_entid(h as u32)));
-    [thrower, owner, launcher].into_iter().flatten().find(|&e| state.players.iter().any(|p| u32::from(p.entity) == e))
+    Some([
+        err_lead,
+        err_direct,
+        err_lead_rel,
+        err_lead_hu,
+        lead_adv,
+        err_lead_m1,
+        err_lead_m2,
+        err_lead_m4,
+        err_lead_p1,
+        err_lead_p2,
+        ballistic_pitch_diff,
+        step_event,
+        step_pre_med,
+        stillness,
+        jerk,
+        max_step_pre,
+        post_step,
+        t_on_lead,
+        tgt_accel_lat,
+        counterstrafe_detected,
+        reaction_ticks,
+        trk_lead_resid,
+        dist,
+        tgt_speed,
+    ])
 }
 
 impl MlPlainProjectile {
     pub fn new() -> Self {
         Self {
-            params: HashMap::from([
+            params: Parameters::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
                 ("min_score".to_string(), Parameter::Float(0.52)),
                 ("min_events".to_string(), Parameter::Int(5)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),
+            pids_outdated: true,
+            recorder_pid: NO_PID,
             ..Default::default()
         }
     }
 
-    fn evaluate_event(
-        &self,
-        event: &PendingEvent,
-        shooter_samples: &VecDeque<Sample>,
-        target_positions: &VecDeque<PositionRecord>,
-    ) -> Option<[f32; EVENT_FEATURES.len()]> {
-        let physics = event.kind.physics()?;
-        let at_idx = shooter_samples.iter().position(|s| s.tick >= event.tick)?;
-        if at_idx < 3 {
-            return None;
-        }
-        let s0 = shooter_samples[at_idx];
-        let p0 = position_at(target_positions, s0.tick as i64)?;
-        let top = if p0.ducking { BODY_TOP_DUCKING } else { BODY_TOP_STANDING };
-        let bottom = if physics.splash { SPLASH_BOTTOM } else { BODY_BOTTOM };
-        let target_center = Vector { x: p0.position.x, y: p0.position.y, z: p0.position.z + (top + bottom) * 0.5 };
-        let dist = ((target_center.x - s0.eye.x).powi(2) + (target_center.y - s0.eye.y).powi(2) + (target_center.z - s0.eye.z).powi(2)).sqrt();
-        if dist < MIN_DISTANCE || dist > MAX_DISTANCE {
-            return None;
-        }
-
-        // Target velocity estimation
-        let p_old = position_at(target_positions, s0.tick as i64 - VELOCITY_TICKS).unwrap_or(p0);
-        let dt = (p0.tick.saturating_sub(p_old.tick)).max(1) as f32;
-        let vel = Vector {
-            x: (p0.position.x - p_old.position.x) / dt * TICKS_PER_SECOND,
-            y: (p0.position.y - p_old.position.y) / dt * TICKS_PER_SECOND,
-            z: (p0.position.z - p_old.position.z) / dt * TICKS_PER_SECOND,
-        };
-        let tgt_speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
-
-        // Lead prediction with 2 iterations
-        let mut predicted = target_center;
-        let mut ballistic_opt = None;
-        for _ in 0..2 {
-            let flight_ticks;
-            if event.kind == WeaponKind::Flame {
-                let d = (predicted.x - s0.eye.x).hypot(predicted.y - s0.eye.y);
-                flight_ticks = ((d - FLAME_START).max(0.0) / FLAME_SPEED * TICKS_PER_SECOND).min(MAX_FLIGHT_TICKS);
-            } else if let Some((p, y, ft)) = solve_ballistic_arc(s0.eye, predicted, physics.speed, physics.gravity) {
-                flight_ticks = ft;
-                ballistic_opt = Some((p, y));
-            } else {
-                return None;
-            }
-            let flight_sec = flight_ticks / TICKS_PER_SECOND;
-            predicted = Vector {
-                x: target_center.x + vel.x * flight_sec,
-                y: target_center.y + vel.y * flight_sec,
-                z: target_center.z + (if physics.gravity > 0.0 { 0.0 } else { vel.z * flight_sec }),
+    /// Notes the recorder as soon as the state knows who it is.
+    #[inline]
+    fn find_recorder(&mut self, state: &CheatAnalyserState) {
+        if self.recorder.is_none() && !state.is_stv {
+            self.recorder = match state.local_entity {
+                // `resolve_recorder_sid` without parsing the SteamID
+                Some(local) => state
+                    .fast
+                    .player_index(local)
+                    .and_then(|index| state.fast.players.get(index))
+                    .map(|fast| fast.sid)
+                    .filter(|&sid| sid >= 76561197960265728),
+                None => resolve_recorder_sid(state),
             };
         }
-
-        let dir_view = view_dir(s0.yaw, s0.pitch);
-        let to_lead = (predicted.x - s0.eye.x, predicted.y - s0.eye.y, predicted.z - s0.eye.z);
-        let err_lead = angle_between(dir_view, to_lead);
-        let err_direct = column_error(s0.eye, s0.yaw, s0.pitch, p0.position, bottom, top)?.0;
-        let target_angular_size = (24.0f32 / dist).atan().to_degrees().max(0.2);
-        let err_lead_rel = err_lead / target_angular_size;
-        let err_lead_hu = (err_lead.to_radians().sin() * dist).abs();
-        let lead_adv = err_direct - err_lead;
-
-        let sample_lead_err = |s: &Sample| -> f32 {
-            let to = (predicted.x - s.eye.x, predicted.y - s.eye.y, predicted.z - s.eye.z);
-            angle_between(view_dir(s.yaw, s.pitch), to)
-        };
-
-        let err_lead_m1 = at_idx.checked_sub(1).map_or(err_lead, |i| sample_lead_err(&shooter_samples[i]));
-        let err_lead_m2 = at_idx.checked_sub(2).map_or(err_lead_m1, |i| sample_lead_err(&shooter_samples[i]));
-        let err_lead_m4 = at_idx.checked_sub(4).map_or(err_lead_m2, |i| sample_lead_err(&shooter_samples[i]));
-        let err_lead_p1 = shooter_samples.get(at_idx + 1).map_or(err_lead, sample_lead_err);
-        let err_lead_p2 = shooter_samples.get(at_idx + 2).map_or(err_lead_p1, sample_lead_err);
-
-        let ballistic_pitch_diff = if let Some((bp, _)) = ballistic_opt {
-            (s0.pitch - bp).abs()
-        } else {
-            0.0
-        };
-
-        // Kinematics around event
-        let s_prev = shooter_samples[at_idx - 1];
-        let sim_gap = (s0.sim_tick - s_prev.sim_tick).max(1) as f32;
-        let step_event = angle_between(view_dir(s_prev.yaw, s_prev.pitch), view_dir(s0.yaw, s0.pitch)) / sim_gap;
-
-        let mut pre_steps = Vec::new();
-        let pre_start = at_idx.saturating_sub(10);
-        for w in shooter_samples.range(pre_start..at_idx).collect::<Vec<_>>().windows(2) {
-            let gap = (w[1].sim_tick - w[0].sim_tick).max(1) as f32;
-            pre_steps.push(angle_between(view_dir(w[0].yaw, w[0].pitch), view_dir(w[1].yaw, w[1].pitch)) / gap);
-        }
-        let step_pre_med = if pre_steps.is_empty() { step_event } else { median(&mut pre_steps) };
-        let stillness = step_event / step_pre_med.max(MIN_STEP);
-        let max_step_pre = pre_steps.iter().copied().fold(0.0f32, f32::max);
-
-        let mut post_steps = Vec::new();
-        let post_end = (at_idx + 3).min(shooter_samples.len());
-        for w in shooter_samples.range(at_idx..post_end).collect::<Vec<_>>().windows(2) {
-            let gap = (w[1].sim_tick - w[0].sim_tick).max(1) as f32;
-            post_steps.push(angle_between(view_dir(w[0].yaw, w[0].pitch), view_dir(w[1].yaw, w[1].pitch)) / gap);
-        }
-        let post_step = post_steps.iter().copied().fold(0.0f32, f32::max);
-
-        // Jerk: max 2nd difference of view direction
-        let mut jerk = 0.0f32;
-        let jerk_start = at_idx.saturating_sub(6);
-        let jerk_end = (at_idx + 3).min(shooter_samples.len());
-        let j_samples: Vec<_> = shooter_samples.range(jerk_start..jerk_end).copied().collect();
-        if j_samples.len() >= 3 {
-            for w in j_samples.windows(3) {
-                let d1 = angle_between(view_dir(w[0].yaw, w[0].pitch), view_dir(w[1].yaw, w[1].pitch));
-                let d2 = angle_between(view_dir(w[1].yaw, w[1].pitch), view_dir(w[2].yaw, w[2].pitch));
-                jerk = jerk.max((d2 - d1).abs());
+        if self.recorder_pid == NO_PID {
+            if let Some(sid) = self.recorder {
+                self.recorder_pid = state.fast.pid(sid);
             }
         }
+    }
 
-        // Ticks view stayed locked on lead
-        let mut t_on_lead = 0.0f32;
-        for i in (0..=at_idx).rev() {
-            let s = &shooter_samples[i];
-            if sample_lead_err(s) <= target_angular_size * 1.5 {
-                t_on_lead += (s0.tick.saturating_sub(s.tick)).min(4) as f32;
-            } else {
-                break;
-            }
-            if at_idx - i > 12 {
-                break;
+    #[inline]
+    fn update_pids(&mut self, state: &CheatAnalyserState) {
+        if self.pids_outdated || self.pids.len() != state.players.len() {
+            self.pids_outdated = false;
+            self.pids.clear();
+            self.pids.extend(state.players.iter().enumerate().map(|(index, player)| player_pid(index, player, state)));
+        }
+    }
+
+    /// The player an event is aimed at: the one who was hit, else the closest to the view direction.
+    fn find_target(&self, pending: &PendingEvent, s0: &Sample, state: &CheatAnalyserState) -> Option<u16> {
+        if let Some(hint) = pending.target_hint.filter(|&hint| hint != pending.attacker) {
+            if self.players.get(hint).is_some_and(|history| history.positions.pushed > 0) {
+                return Some(hint);
             }
         }
-
-        // Counterstrafe & reaction detection
-        let mut counterstrafe_detected = 0.0f32;
-        let mut reaction_ticks = f32::NAN;
-        let mut tgt_accel_lat = 0.0f32;
-        let cs_window_start = s0.tick as i64 - 16;
-        if let (Some(p_cs_old), Some(p_cs_mid)) = (position_at(target_positions, cs_window_start), position_at(target_positions, s0.tick as i64 - 8)) {
-            let v_old = Vector {
-                x: p_cs_mid.position.x - p_cs_old.position.x,
-                y: p_cs_mid.position.y - p_cs_old.position.y,
-                z: 0.0,
-            };
-            let v_curr = Vector {
-                x: p0.position.x - p_cs_mid.position.x,
-                y: p0.position.y - p_cs_mid.position.y,
-                z: 0.0,
-            };
-            let l_old = (v_old.x * v_old.x + v_old.y * v_old.y).sqrt();
-            let l_curr = (v_curr.x * v_curr.x + v_curr.y * v_curr.y).sqrt();
-            if l_old > 40.0 && l_curr > 40.0 {
-                let dot = (v_old.x * v_curr.x + v_old.y * v_curr.y) / (l_old * l_curr);
-                if dot < -0.2 {
-                    counterstrafe_detected = 1.0;
-                    tgt_accel_lat = (l_curr + l_old) / 8.0;
-                    // Find how many ticks before event the shooter view stepped sharply towards new lead
-                    let mut r_ticks = 16.0f32;
-                    for i in (at_idx.saturating_sub(8)..=at_idx).rev() {
-                        let s = &shooter_samples[i];
-                        if sample_lead_err(s) < target_angular_size * 2.0 {
-                            r_ticks = (s0.tick.saturating_sub(s.tick)) as f32;
-                        }
-                    }
-                    reaction_ticks = r_ticks;
-                }
+        // Exact angle ties are common (players stay in `players` at their last position, and two players
+        // can share one), so they are broken by the fresher position record, then the lower SteamID.
+        let mut best_target = None;
+        let mut best_angle = 45.0f32;
+        let mut best_tie_key = (0u32, 0u64);
+        // Tangent of the best angle with a margin: above it the exact angle can't matter
+        let mut max_tangent = TANGENT_MARGIN;
+        for (pid, history) in self.players.iter() {
+            let Some(p) = history.positions.last() else { continue };
+            if pid == pending.attacker || (p.team == s0.team && pending.kind != WeaponKind::Crossbow) {
+                continue;
+            }
+            let to = (p.position.x - s0.eye.x, p.position.y - s0.eye.y, p.position.z - s0.eye.z);
+            let dist = (to.0 * to.0 + to.1 * to.1 + to.2 * to.2).sqrt();
+            if dist > MAX_DISTANCE || dist < MIN_DISTANCE {
+                continue;
+            }
+            let (cross, dot) = cross_and_dot(s0.dir, to);
+            if dot <= 0.0 || cross > max_tangent * dot {
+                continue;
+            }
+            let ang = angle_between(s0.dir, to);
+            let tie_key = (p.tick, state.fast.sid(pid));
+            let wins_tie = best_target.is_some()
+                && ang == best_angle
+                && (tie_key.0 > best_tie_key.0 || (tie_key.0 == best_tie_key.0 && tie_key.1 < best_tie_key.1));
+            if ang < best_angle || wins_tie {
+                best_angle = ang;
+                best_target = Some(pid);
+                best_tie_key = tie_key;
+                max_tangent = cross / dot * TANGENT_MARGIN;
             }
         }
-
-        // Tracking residual vs predicted motion
-        let trk_lead_resid = (err_lead - err_lead_m2).abs();
-
-        Some([
-            err_lead,
-            err_direct,
-            err_lead_rel,
-            err_lead_hu,
-            lead_adv,
-            err_lead_m1,
-            err_lead_m2,
-            err_lead_m4,
-            err_lead_p1,
-            err_lead_p2,
-            ballistic_pitch_diff,
-            step_event,
-            step_pre_med,
-            stillness,
-            jerk,
-            max_step_pre,
-            post_step,
-            t_on_lead,
-            tgt_accel_lat,
-            counterstrafe_detected,
-            reaction_ticks,
-            trk_lead_resid,
-            dist,
-            tgt_speed,
-        ])
+        best_target
     }
 
     fn flush_pending(&mut self, state: &CheatAnalyserState) {
         let current_tick = u32::from(state.tick);
-        let mut remaining = Vec::new();
-
-        for pending in std::mem::take(&mut self.pending) {
-            let Some(pdata) = self.players.get(&pending.attacker) else { continue };
-            let has_post = pdata.samples.back().is_some_and(|s| s.tick >= pending.tick + POST_EVENT_SAMPLES as u32);
+        let mut remaining = 0;
+        for index in 0..self.pending.len() {
+            let pending = self.pending[index];
+            let Some(shooter) = self.players.get(pending.attacker).filter(|history| history.positions.pushed > 0) else {
+                continue;
+            };
+            let has_post = shooter
+                .samples
+                .last()
+                .is_some_and(|s| s.tick >= pending.tick.wrapping_add(POST_EVENT_SAMPLES as u32));
             if !has_post && current_tick.saturating_sub(pending.tick) < 30 {
-                remaining.push(pending);
+                self.pending[remaining] = pending;
+                remaining += 1;
                 continue;
             }
-
-            let s0 = match pdata.samples.iter().find(|s| s.tick >= pending.tick) {
-                Some(s) => *s,
-                None => continue,
+            let Some(at_idx) = shooter.samples.first_from(i64::from(pending.tick)) else {
+                continue;
             };
-
-            // Find best target. Exact angle ties are common (players stay in `players` at their last
-            // position, and two players can share one), so they are broken by the fresher position
-            // record, then the lower SteamID, not by the random hash map order.
-            let mut best_target = None;
-            let mut best_angle = 45.0f32;
-            let mut best_tie_key = (0u32, 0u64);
-
-            for (&target_sid, target_hist) in &self.players {
-                if target_sid == pending.attacker {
-                    continue;
-                }
-                if let Some(hint) = pending.target_hint {
-                    if target_sid == hint {
-                        best_target = Some(target_sid);
-                        break;
-                    }
-                }
-                let Some(p) = target_hist.positions.back() else { continue };
-                if p.team == s0.team && pending.kind != WeaponKind::Crossbow {
-                    continue;
-                }
-                let dx = p.position.x - s0.eye.x;
-                let dy = p.position.y - s0.eye.y;
-                let dz = p.position.z - s0.eye.z;
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                if dist > MAX_DISTANCE || dist < MIN_DISTANCE {
-                    continue;
-                }
-                let ang = angle_between(view_dir(s0.yaw, s0.pitch), (dx, dy, dz));
-                let tie_key = (p.tick, target_sid);
-                let wins_tie = best_target.is_some()
-                    && ang == best_angle
-                    && (tie_key.0 > best_tie_key.0 || (tie_key.0 == best_tie_key.0 && tie_key.1 < best_tie_key.1));
-                if ang < best_angle || wins_tie {
-                    best_angle = ang;
-                    best_target = Some(target_sid);
-                    best_tie_key = tie_key;
-                }
-            }
-
-            let Some(target_sid) = best_target else { continue };
-            let Some(target_hist) = self.players.get(&target_sid) else { continue };
-
-            if let Some(features) = self.evaluate_event(&pending, &pdata.samples, &target_hist.positions) {
-                self.events.push(EventRecord {
+            let Some(target) = self.find_target(&pending, shooter.samples.at(at_idx), state) else {
+                continue;
+            };
+            let Some(target_history) = self.players.get(target) else {
+                continue;
+            };
+            if let Some(features) = evaluate_event(pending.kind, at_idx, &shooter.samples, &target_history.positions) {
+                let weapon = state.fast.weapon_names.get(usize::from(pending.weapon));
+                let record = EventRecord {
                     tick: pending.tick,
-                    attacker: pending.attacker,
-                    target: target_sid,
-                    weapon: pending.weapon,
+                    attacker: state.fast.sid(pending.attacker),
+                    target: state.fast.sid(target),
+                    weapon: weapon.map_or("Flame Thrower", |name| name.as_str()).to_string(),
                     kind: pending.kind,
                     features,
                     score: f32::NAN,
-                });
+                };
+                self.players.entry(pending.attacker).events.push(self.events.len() as u32);
+                self.events.push(record);
             }
         }
+        self.pending.truncate(remaining);
+    }
 
-        self.pending = remaining;
+    /// A projectile entered the snapshot.
+    fn projectile_entered(
+        &mut self,
+        class_kind: WeaponKind,
+        key: (u32, u16),
+        own_props: &[Prop],
+        props: &[Prop],
+        state: &CheatAnalyserState,
+        tick: u32,
+    ) {
+        let kind = match class_kind {
+            WeaponKind::Pipe => match find_prop(own_props, &[PIPEBOMB_TYPE], PropValue::int) {
+                Some(1) | Some(2) => WeaponKind::Sticky,
+                _ => WeaponKind::Pipe,
+            },
+            kind => kind,
+        };
+        let Some(owner) = owner_of(own_props, state) else {
+            return;
+        };
+        self.update_pids(state);
+        let (Some(player), Some(fast), Some(&pid)) = (state.players.get(owner), state.fast.players.get(owner), self.pids.get(owner)) else {
+            return;
+        };
+        if pid == NO_PID || pid == self.recorder_pid || !player.in_pvs || player.state != PlayerState::Alive {
+            return;
+        }
+        // a key seen recently: the projectile re-entered the PVS
+        if self.seen_projectiles.get(&key).is_some_and(|&first| tick.saturating_sub(first) < KEY_EXPIRY_TICKS) {
+            return;
+        }
+        self.seen_projectiles.insert(key, tick);
+        self.seen_serial_zero |= key.1 == 0;
+        let origin = find_prop(props, &[ROCKET_ORIGIN, GRENADE_ORIGIN, ENTITY_ORIGIN], PropValue::vector);
+        let eye = eye_position(player);
+        if origin.is_some_and(|o| ((o.x - eye.x).powi(2) + (o.y - eye.y).powi(2) + (o.z - eye.z).powi(2)).sqrt() > MAX_LAUNCH_DISTANCE) {
+            return;
+        }
+        // Rocket / Sticky Jumper launches deal no damage (rocket jumps, not aimed at enemies)
+        if self.jumpers.get(state, fast.weapon, is_jumper_weapon) {
+            return;
+        }
+        let actual_kind = match self.weapon_kinds.get(state, fast.weapon, classify_weapon) {
+            WeaponKind::Other => kind,
+            kind => kind,
+        };
+        self.pending.push(PendingEvent { tick, attacker: pid, weapon: fast.weapon, kind: actual_kind, target_hint: None });
     }
 }
 
@@ -758,11 +995,16 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
+        // TempEntities only for `find_recorder`
         Ok(vec![
             MessageType::PacketEntities,
             MessageType::GameEvent,
             MessageType::TempEntities,
         ])
+    }
+
+    fn fast_props(&self) -> Option<Vec<PropInterest>> {
+        Some(vec![PropInterest { class: |name| projectile_kind(name) != WeaponKind::Other, props: PROPS }])
     }
 
     fn init(&mut self) -> Result<(), Error> {
@@ -772,173 +1014,115 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
         Ok(())
     }
 
-    fn on_message(
-        &mut self,
-        message: &Message,
-        state: &CheatAnalyserState,
-        parser_state: &ParserState,
-        tick: DemoTick,
-    ) -> Result<Vec<Detection>, Error> {
-        self.jg.on_message(message, state, parser_state, tick);
-        let tick_u32 = u32::from(tick);
+    fn on_string_entry(&mut self, table: &str, _: usize, _: &StringTableEntry, _: &CheatAnalyserState) -> Result<Vec<Detection>, Error> {
+        self.pids_outdated |= table == "userinfo";
+        Ok(Vec::new())
+    }
 
-        if self.recorder.is_none() {
-            self.recorder = resolve_recorder_sid(state);
-        }
-
-        match message {
-            Message::PacketEntities(packet) => {
-                for entity in &packet.entities {
-                    let key = (u32::from(entity.entity_index), entity.serial_number);
-                    if entity.update_type == UpdateType::Delete {
-                        self.seen_projectiles.remove(&key);
-                        continue;
+    fn on_entities(&mut self, frame: &Frame, state: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        self.find_recorder(state);
+        self.projectiles.sync(frame.tables, projectile_kind);
+        for entity in frame.entities {
+            match entity.update {
+                UpdateType::Preserve | UpdateType::Leave => {}
+                UpdateType::Enter => {
+                    let kind = self.projectiles.get(entity.class);
+                    if kind != WeaponKind::Other {
+                        let key = (entity.index, entity.serial);
+                        self.projectile_entered(kind, key, frame.own_props(entity), frame.props(entity), state, u32::from(tick));
                     }
-                    if entity.update_type != UpdateType::Enter {
-                        continue;
+                }
+                UpdateType::Delete => {
+                    if self.seen_serial_zero {
+                        self.seen_projectiles.remove(&(entity.index, entity.serial));
                     }
-                    let Some(class) = parser_state.server_classes.get(usize::from(entity.server_class)).map(|c| c.name.as_str()) else {
-                        continue;
-                    };
-                    let kind = match class {
-                        "CTFBaseRocket" | "CTFProjectile_Rocket" | "CTFProjectile_EnergyBall" => WeaponKind::Rocket,
-                        "CTFGrenadePipebombProjectile" | "CTFWeaponBaseGrenadeProj" | "CTFProjectile_Pipebomb" => {
-                            match prop_int(&entity.props, &[("DT_TFProjectile_Pipebomb", "m_iType")]) {
-                                Some(1) | Some(2) => WeaponKind::Sticky,
-                                _ => WeaponKind::Pipe,
-                            }
-                        }
-                        "CTFProjectile_Flare" => WeaponKind::Flare,
-                        "CTFProjectile_Arrow" => WeaponKind::Huntsman,
-                        "CTFProjectile_HealingBolt" => WeaponKind::Crossbow,
-                        "CTFProjectile_Syringe" => WeaponKind::Syringe,
-                        _ => continue,
-                    };
-
-                    let Some(owner_ent) = owner_of(&entity.props, state) else {
-                        continue;
-                    };
-
-                    let Some(player) = state.players.iter().find(|p| u32::from(p.entity) == owner_ent) else {
-                        continue;
-                    };
-                    let Some(sid) = player_sid(player, state) else {
-                        continue;
-                    };
-                    if self.recorder == Some(sid) || !player.in_pvs || player.state != PlayerState::Alive {
-                        continue;
-                    }
-                    // a key seen recently: the projectile re-entered the PVS
-                    if self.seen_projectiles.get(&key).is_some_and(|&first| tick_u32.saturating_sub(first) < KEY_EXPIRY_TICKS) {
-                        continue;
-                    }
-                    self.seen_projectiles.insert(key, tick_u32);
-                    let merged: Vec<SendProp> = entity.props(parser_state).collect();
-                    let origin = prop_vector(&merged, &[("DT_TFBaseRocket", "m_vecOrigin"), ("DT_TFWeaponBaseGrenadeProj", "m_vecOrigin"), ("DT_BaseEntity", "m_vecOrigin")]);
-                    let eye = eye_position(player);
-                    if origin.is_some_and(|o| ((o.x - eye.x).powi(2) + (o.y - eye.y).powi(2) + (o.z - eye.z).powi(2)).sqrt() > MAX_LAUNCH_DISTANCE) {
-                        continue;
-                    }
-
-                    let weapon = state.get_player_weapon(player);
-                    // Rocket / Sticky Jumper launches deal no damage (rocket jumps, not aimed at enemies)
-                    if is_jumper_weapon(&weapon) {
-                        continue;
-                    }
-                    let actual_kind = match classify_weapon(&weapon) {
-                        WeaponKind::Other => kind,
-                        k => k,
-                    };
-
-                    self.pending.push(PendingEvent {
-                        tick: tick_u32,
-                        attacker: sid,
-                        weapon,
-                        kind: actual_kind,
-                        target_hint: None,
-                    });
                 }
             }
-            Message::GameEvent(GameEventMessage { event: GameEvent::PlayerHurt(hurt), .. }) => {
-                if hurt.weapon_id == WEAPON_ID_FLAMETHROWER && hurt.attacker != hurt.user_id {
-                    if let (Some(attacker), Some(victim)) = (
-                        state.get_id64_from_userid(hurt.attacker.into()),
-                        state.get_id64_from_userid(hurt.user_id.into()),
-                    ) {
-                        if self.recorder != Some(attacker) {
-                            let last = self.flame_hits.entry(attacker).or_insert(0);
-                            if tick_u32.saturating_sub(*last) >= 8 {
-                                *last = tick_u32;
-                                let weapon = state.players.iter().find(|p| player_sid(p, state) == Some(attacker)).map_or_else(|| "Flame Thrower".to_string(), |p| state.get_player_weapon(p));
-                                self.pending.push(PendingEvent {
-                                    tick: tick_u32,
-                                    attacker,
-                                    weapon,
-                                    kind: WeaponKind::Flame,
-                                    target_hint: Some(victim),
-                                });
-                            }
-                        }
-                    }
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_temp_entities(&mut self, _: &TempFrame, state: &CheatAnalyserState, _: DemoTick) -> Result<Vec<Detection>, Error> {
+        self.find_recorder(state);
+        Ok(Vec::new())
+    }
+
+    fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, _: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
+        crate::fast::expect_frames(message);
+        self.find_recorder(state);
+        let Message::GameEvent(GameEventMessage { event, .. }) = message else {
+            return Ok(Vec::new());
+        };
+        match event {
+            GameEvent::PlayerConnectClient(_) => self.pids_outdated = true,
+            GameEvent::PlayerHurt(hurt) if hurt.weapon_id == WEAPON_ID_FLAMETHROWER && hurt.attacker != hurt.user_id => {
+                let (Some(attacker), Some(victim)) = (state.fast.pid_of_userid(hurt.attacker), state.fast.pid_of_userid(hurt.user_id)) else {
+                    return Ok(Vec::new());
+                };
+                if attacker == self.recorder_pid {
+                    return Ok(Vec::new());
+                }
+                let tick = u32::from(tick);
+                let history = self.players.entry(attacker);
+                if tick.saturating_sub(history.last_flame_hit) >= 8 {
+                    history.last_flame_hit = tick;
+                    self.update_pids(state);
+                    let player = self.pids.iter().position(|&pid| pid == attacker).and_then(|index| state.fast.players.get(index));
+                    self.pending.push(PendingEvent {
+                        tick,
+                        attacker,
+                        weapon: player.map_or(FLAME_THROWER, |player| player.weapon),
+                        kind: WeaponKind::Flame,
+                        target_hint: Some(victim),
+                    });
                 }
             }
             _ => {}
         }
-
-        Ok(vec![])
+        Ok(Vec::new())
     }
 
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
         let tick = u32::from(state.tick);
+        self.update_pids(state);
 
-        for player in &state.players {
-            let Some(sid) = player_sid(player, state) else {
-                continue;
-            };
-            if !player.in_pvs {
+        for ((player, fast), &pid) in state.fast_players().zip(&self.pids) {
+            if !player.in_pvs || pid == NO_PID {
                 continue;
             }
-
-            let pdata = self.players.entry(sid).or_default();
-            pdata.last_seen_tick = tick;
-
-            pdata.positions.push_back(PositionRecord {
+            let history = self.players.entry(pid);
+            if tick < history.last_tick {
+                history.positions.restart = history.positions.pushed;
+                history.samples.restart = history.samples.pushed;
+            }
+            history.last_tick = tick;
+            let team = player.team as u8;
+            history.positions.push(PositionRecord {
                 tick,
-                sim_tick: state.sim_tick(player),
                 position: player.position,
-                team: player.team as u8,
+                team,
                 ducking: player.flags & FL_DUCKING != 0,
             });
-            while pdata.positions.len() > POSITION_HISTORY {
-                pdata.positions.pop_front();
-            }
 
-            let sim_tick = state.sim_tick(player);
-            if pdata.last_sim_tick == Some(sim_tick) {
+            let sim_tick = state.fast_sim_tick(player, fast);
+            if history.last_sim_tick == Some(sim_tick) {
                 continue;
             }
-            pdata.last_sim_tick = Some(sim_tick);
-
-            let weapon = state.get_player_weapon(player);
-            let weapon_kind = classify_weapon(&weapon);
-
-            pdata.samples.push_back(Sample {
-                tick,
+            history.last_sim_tick = Some(sim_tick);
+            history.samples.push(Sample {
                 sim_tick,
-                yaw: player.view_angle,
+                tick,
                 pitch: player.pitch_angle,
+                dir: (fast.eye.2, fast.eye.0, -fast.eye.1),
                 eye: eye_position(player),
-                team: player.team as u8,
-                ducking: player.flags & FL_DUCKING != 0,
-                weapon_kind,
+                team,
             });
-            while pdata.samples.len() > SAMPLE_HISTORY {
-                pdata.samples.pop_front();
-            }
         }
 
-        self.flush_pending(state);
-        Ok(vec![])
+        if !self.pending.is_empty() {
+            self.flush_pending(state);
+        }
+        Ok(Vec::new())
     }
 
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
@@ -947,147 +1131,142 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
         let min_events: i32 = get_parameter_value(&self.params, "min_events");
         let max_detections: i32 = get_parameter_value(&self.params, "max_detections");
 
-        // Group events by attacker (ordered, so `units` come out in the same order on every run)
-        let mut by_player: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (idx, ev) in self.events.iter().enumerate() {
-            by_player.entry(ev.attacker).or_default().push(idx);
-        }
+        // Events by attacker, ordered by SteamID, so `units` come out in the same order on every run
+        let mut by_player: Vec<(u64, Vec<u32>)> = self
+            .players
+            .iter_mut()
+            .filter_map(|(_, history)| {
+                let events = std::mem::take(&mut history.events);
+                let first = self.events.get(*events.first()? as usize)?;
+                Some((first.attacker, events))
+            })
+            .collect();
+        by_player.sort_unstable_by_key(|(attacker, _)| *attacker);
 
-        let model = MODEL.get_or_init(load_model);
-        // every event is scored by the event model; the unit model uses aggregates of these scores
+        let model = MODEL.get_or_init(load_model).as_ref();
         for ev in &mut self.events {
-            ev.score = model.as_ref().map_or(f32::NAN, |m| m.event.predict(&event_model_input(&ev.features)));
+            ev.score = model.map_or(f32::NAN, |m| m.event.probability(&event_model_input(&ev.features)));
         }
+        let mut detections = Vec::new();
 
-        for (&player, event_indices) in &by_player {
+        for (player, event_indices) in &by_player {
             if event_indices.len() < min_events as usize {
                 continue;
             }
 
-            let mut cols: [Vec<f32>; AGGREGATED] = Default::default();
-            let mut snap_count = 0;
-            let mut precise_count = 0;
-            let mut lead_dom_count = 0;
-            let mut instant_reaction_count = 0;
-            let mut cs_count = 0;
-            let mut corner_osc_count = 0;
+            let mut u_features = Vec::with_capacity(UNIT_FEATURES);
+            own_unit_features(&self.events, event_indices, &mut u_features);
+            let p_events: Vec<&EventRecord> = event_indices.iter().map(|&i| &self.events[i as usize]).collect();
+            let mut incidents = group_incidents(&p_events);
+            score_unit_features(&p_events, &incidents, &mut u_features);
 
-            for &idx in event_indices {
-                let ev = &self.events[idx];
-                for i in 0..AGGREGATED {
-                    let v = ev.features[i];
-                    if !v.is_nan() {
-                        cols[i].push(v);
-                    }
-                }
-
-                if ev.features[IDX_STILLNESS] >= 4.0 && ev.features[IDX_STEP_EVENT] >= 2.0 && ev.features[IDX_ERR_LEAD_REL] <= 1.0 {
-                    snap_count += 1;
-                }
-                if ev.features[IDX_ERR_LEAD_REL] <= 0.4 {
-                    precise_count += 1;
-                }
-                if ev.features[IDX_LEAD_ADV] >= 1.0 {
-                    lead_dom_count += 1;
-                }
-                if ev.features[IDX_CS_DETECTED] > 0.5 {
-                    cs_count += 1;
-                    if ev.features[IDX_REACTION_TICKS] <= 3.0 {
-                        instant_reaction_count += 1;
-                    }
-                }
-                if ev.features[IDX_JERK] >= 8.0 && ev.features[0] <= 3.0 {
-                    corner_osc_count += 1;
+            let score = model.map_or(f32::NAN, |m| m.unit.probability(&u_features));
+            if enabled && !(score < min_score) {
+                incidents.sort_by(|a, b| {
+                    let (ra, rb) = (if a.rank.is_nan() { f32::NEG_INFINITY } else { a.rank }, if b.rank.is_nan() { f32::NEG_INFINITY } else { b.rank });
+                    rb.total_cmp(&ra).then(a.start.cmp(&b.start))
+                });
+                for inc in incidents.into_iter().take(max_detections as usize) {
+                    let ev = p_events[inc.best];
+                    detections.push(Detection {
+                        tick: ev.tick,
+                        algorithm: self.algorithm_name().to_string(),
+                        player: *player,
+                        data: json!({
+                            "score": score,
+                            "events": event_indices.len(),
+                            "weapon": ev.weapon,
+                            "target": ev.target,
+                            "incident_start_tick": inc.start,
+                            "incident_end_tick": inc.end,
+                            "incident_events": inc.n,
+                            "incident_score": inc.rank,
+                            "event_score": ev.score,
+                            "err_lead_deg": ev.features[0],
+                            "err_direct_deg": ev.features[1],
+                            "lead_adv_deg": ev.features[4],
+                            "stillness": ev.features[13],
+                            "jerk": ev.features[14],
+                            "reaction_ticks": ev.features[20],
+                            "dist": ev.features[22],
+                        }),
+                    });
                 }
             }
-
-            let n = event_indices.len() as f32;
-            let mut u_features = Vec::with_capacity(77);
-
-            for col in &mut cols {
-                u_features.push(median(col));
-            }
-            for col in &mut cols {
-                u_features.push(quantile(col, 0.10));
-            }
-            for col in &mut cols {
-                u_features.push(quantile(col, 0.90));
-            }
-
-            u_features.push(snap_count as f32 / n);
-            u_features.push(precise_count as f32 / n);
-            u_features.push(lead_dom_count as f32 / n);
-            u_features.push(if cs_count > 0 { instant_reaction_count as f32 / cs_count as f32 } else { 0.0 });
-            u_features.push(corner_osc_count as f32 / n);
-
-            let mut es: Vec<f32> = event_indices.iter().map(|&i| self.events[i].score).filter(|v| !v.is_nan()).collect();
-            let es_mean = if es.is_empty() { f32::NAN } else { es.iter().sum::<f32>() / es.len() as f32 };
-            u_features.push(median(&mut es));
-            u_features.push(quantile(&mut es, 0.90));
-            u_features.push(es_mean);
-            // `es` is sorted by the quantile calls
-            let top = &es[es.len().saturating_sub(3)..];
-            u_features.push(if top.is_empty() { f32::NAN } else { top.iter().sum::<f32>() / top.len() as f32 });
-            let p_events: Vec<&EventRecord> = event_indices.iter().map(|&i| &self.events[i]).collect();
-            let mut inc_scores: Vec<f32> = group_incidents(&p_events).iter().filter(|i| i.n >= 2).map(|i| i.rank).filter(|v| !v.is_nan()).collect();
-            u_features.push(inc_scores.iter().copied().fold(f32::NAN, f32::max));
-            u_features.push(median(&mut inc_scores));
-
-            let score = model.as_ref().map_or(f32::NAN, |m| m.predict_unit(&u_features));
-
             self.units.push(UnitRecord {
-                player,
+                player: *player,
                 n_events: event_indices.len(),
                 features: u_features,
                 score,
             });
         }
 
-        if !enabled {
-            return Ok(vec![]);
-        }
-
-        let mut detections = Vec::new();
-        for u in &self.units {
-            if u.score < min_score {
-                continue;
-            }
-            let p_events: Vec<&EventRecord> = self.events.iter().filter(|e| e.attacker == u.player).collect();
-            let mut incidents = group_incidents(&p_events);
-            incidents.sort_by(|a, b| {
-                let (ra, rb) = (if a.rank.is_nan() { f32::NEG_INFINITY } else { a.rank }, if b.rank.is_nan() { f32::NEG_INFINITY } else { b.rank });
-                rb.total_cmp(&ra).then(a.start.cmp(&b.start))
-            });
-            for inc in incidents.into_iter().take(max_detections as usize) {
-                let ev = p_events[inc.best];
-                detections.push(Detection {
-                    tick: ev.tick.into(),
-                    algorithm: self.algorithm_name().to_string(),
-                    player: u.player,
-                    data: json!({
-                        "score": u.score,
-                        "events": u.n_events,
-                        "weapon": ev.weapon,
-                        "target": ev.target,
-                        "incident_start_tick": inc.start,
-                        "incident_end_tick": inc.end,
-                        "incident_events": inc.n,
-                        "incident_score": inc.rank,
-                        "event_score": ev.score,
-                        "err_lead_deg": ev.features[0],
-                        "err_direct_deg": ev.features[1],
-                        "lead_adv_deg": ev.features[4],
-                        "stillness": ev.features[13],
-                        "jerk": ev.features[14],
-                        "reaction_ticks": ev.features[20],
-                        "dist": ev.features[22],
-                    }),
-                });
-            }
-        }
-
         Ok(detections)
     }
+}
+
+/// Unit features that only need the events' own features: quantiles of the columns and shares of events
+fn own_unit_features(events: &[EventRecord], event_indices: &[u32], u_features: &mut Vec<f32>) {
+    let mut snap_count = 0;
+    let mut precise_count = 0;
+    let mut lead_dom_count = 0;
+    let mut instant_reaction_count = 0;
+    let mut cs_count = 0;
+    let mut corner_osc_count = 0;
+    for &index in event_indices {
+        let features = &events[index as usize].features;
+        if features[IDX_STILLNESS] >= 4.0 && features[IDX_STEP_EVENT] >= 2.0 && features[IDX_ERR_LEAD_REL] <= 1.0 {
+            snap_count += 1;
+        }
+        if features[IDX_ERR_LEAD_REL] <= 0.4 {
+            precise_count += 1;
+        }
+        if features[IDX_LEAD_ADV] >= 1.0 {
+            lead_dom_count += 1;
+        }
+        if features[IDX_CS_DETECTED] > 0.5 {
+            cs_count += 1;
+            if features[IDX_REACTION_TICKS] <= 3.0 {
+                instant_reaction_count += 1;
+            }
+        }
+        if features[IDX_JERK] >= 8.0 && features[0] <= 3.0 {
+            corner_osc_count += 1;
+        }
+    }
+
+    u_features.resize(AGGREGATED * 3, f32::NAN);
+    let mut column = Vec::with_capacity(event_indices.len());
+    for i in 0..AGGREGATED {
+        column.clear();
+        column.extend(event_indices.iter().map(|&index| events[index as usize].features[i]).filter(|v| !v.is_nan()));
+        column.sort_unstable_by(f32::total_cmp);
+        u_features[i] = sorted_quantile(&column, 0.5);
+        u_features[AGGREGATED + i] = sorted_quantile(&column, 0.10);
+        u_features[AGGREGATED * 2 + i] = sorted_quantile(&column, 0.90);
+    }
+
+    let n = event_indices.len() as f32;
+    u_features.push(snap_count as f32 / n);
+    u_features.push(precise_count as f32 / n);
+    u_features.push(lead_dom_count as f32 / n);
+    u_features.push(if cs_count > 0 { instant_reaction_count as f32 / cs_count as f32 } else { 0.0 });
+    u_features.push(corner_osc_count as f32 / n);
+}
+
+/// Unit features made of the event model's scores
+fn score_unit_features(events: &[&EventRecord], incidents: &[Incident], u_features: &mut Vec<f32>) {
+    let mut es: Vec<f32> = events.iter().map(|ev| ev.score).filter(|v| !v.is_nan()).collect();
+    let es_mean = if es.is_empty() { f32::NAN } else { es.iter().sum::<f32>() / es.len() as f32 };
+    u_features.push(median(&mut es));
+    // `es` is sorted now
+    u_features.push(sorted_quantile(&es, 0.90));
+    u_features.push(es_mean);
+    let top = &es[es.len().saturating_sub(3)..];
+    u_features.push(if top.is_empty() { f32::NAN } else { top.iter().sum::<f32>() / top.len() as f32 });
+    let mut inc_scores: Vec<f32> = incidents.iter().filter(|i| i.n >= 2).map(|i| i.rank).filter(|v| !v.is_nan()).collect();
+    u_features.push(inc_scores.iter().copied().fold(f32::NAN, f32::max));
+    u_features.push(median(&mut inc_scores));
 }
 
 /// Consecutive events of one player against the same target (gaps up to `INCIDENT_GAP_TICKS`)
@@ -1107,7 +1286,7 @@ fn group_incidents(events: &[&EventRecord]) -> Vec<Incident> {
     let mut order: Vec<usize> = (0..events.len()).collect();
     order.sort_by_key(|&i| (events[i].tick, i));
     let mut incidents: Vec<Incident> = Vec::new();
-    let mut open: HashMap<u64, usize> = HashMap::new();
+    let mut open: FxHashMap<u64, usize> = FxHashMap::default();
     for i in order {
         let ev = events[i];
         match open.get(&ev.target).copied() {
@@ -1132,72 +1311,16 @@ fn group_incidents(events: &[&EventRecord]) -> Vec<Incident> {
     incidents
 }
 
-// Model evaluator (same semantics as LightGBM and `predict_flat` in scripts/ml_plain_projectile_train.py)
-#[derive(Deserialize)]
-struct FlatTree {
-    feature: Vec<usize>,
-    threshold: Vec<f64>,
-    left: Vec<i32>,
-    right: Vec<i32>,
-    default_left: Vec<bool>,
-    /// 0 none (NaN -> 0), 1 zero, 2 NaN
-    missing: Vec<u8>,
-    leaf: Vec<f64>,
-}
-
-impl FlatTree {
-    fn eval(&self, x: &[f32]) -> f64 {
-        if self.feature.is_empty() {
-            return self.leaf.first().copied().unwrap_or(0.0);
-        }
-        let mut node = 0i32;
-        while node >= 0 {
-            let n = node as usize;
-            let mut v = f64::from(x[self.feature[n]]);
-            let missing = self.missing[n];
-            let go_default = match missing {
-                2 => v.is_nan(),
-                1 => v.is_nan() || v.abs() <= 1e-35,
-                _ => false,
-            };
-            if missing != 2 && v.is_nan() {
-                v = 0.0;
-            }
-            let left = if go_default { self.default_left[n] } else { v <= self.threshold[n] };
-            node = if left { self.left[n] } else { self.right[n] };
-        }
-        self.leaf[(!node) as usize]
-    }
-}
-
-#[derive(Deserialize)]
-struct FlatBooster {
-    features: Vec<String>,
-    trees: Vec<FlatTree>,
-}
-
-impl FlatBooster {
-    fn predict(&self, x: &[f32]) -> f32 {
-        let sum: f64 = self.trees.iter().map(|t| t.eval(x)).sum();
-        (1.0 / (1.0 + (-sum).exp())) as f32
-    }
-}
-
 #[derive(Deserialize)]
 struct ModelJson {
-    unit: Option<FlatBooster>,
-    event: Option<FlatBooster>,
+    unit: Option<BoosterJson>,
+    event: Option<BoosterJson>,
 }
 
+/// LightGBM models, same semantics as `predict_flat` in scripts/ml_plain_projectile_train.py
 struct Model {
-    unit: FlatBooster,
-    event: FlatBooster,
-}
-
-impl Model {
-    fn predict_unit(&self, x: &[f32]) -> f32 {
-        self.unit.predict(x)
-    }
+    unit: Forest,
+    event: Forest,
 }
 
 fn load_model() -> Option<Model> {
@@ -1208,7 +1331,10 @@ fn load_model() -> Option<Model> {
     if unit.features != unit_feature_names() || event.features != event_model_feature_names() {
         return None;
     }
-    Some(Model { unit, event })
+    Some(Model {
+        unit: Forest::new(&unit.trees, UNIT_FEATURES, Compare::F64)?,
+        event: Forest::new(&event.trees, AGGREGATED, Compare::F64)?,
+    })
 }
 
 #[cfg(test)]

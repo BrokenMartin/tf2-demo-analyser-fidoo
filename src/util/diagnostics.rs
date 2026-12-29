@@ -50,7 +50,7 @@ pub fn log_environment() {
     debug_log!("=== Demo Analysis {} debug log ===", env!("CARGO_PKG_VERSION"));
     debug_log!("Started: {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z"));
     debug_log!("OS: {} {}", std::env::consts::OS, std::env::consts::ARCH);
-    debug_log!("Arguments: {:?}", std::env::args().skip(1).collect::<Vec<_>>());
+    debug_log!("Extra diagnostics: {}", crate::util::debug_log::diagnostics_enabled());
     debug_log!("Executable: {:?}", std::env::current_exe());
     debug_log!("Working folder: {:?}", std::env::current_dir());
     debug_log!(

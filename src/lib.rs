@@ -53,6 +53,8 @@ pub mod lib {
     pub mod algorithm;
     pub mod algorithm_costs;
     pub mod general_settings;
+    #[cfg(any(feature = "gui", test))]
+    pub mod gui_config;
     pub mod live_scan;
     pub mod parameters;
     pub mod recording_date;

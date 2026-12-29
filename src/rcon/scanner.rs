@@ -154,6 +154,22 @@ pub fn parse_status_players(text: &str) -> Vec<(u64, String)> {
     players
 }
 
+/// Reads raw bytes from `path` starting at `start`, up to `max_bytes` (or EOF if `None`), in shared read mode.
+fn read_log_bytes(path: &Path, start: u64, max_bytes: Option<u64>) -> Option<Vec<u8>> {
+    let mut file = open_recording_file(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    match max_bytes {
+        Some(limit) => {
+            file.take(limit).read_to_end(&mut buf).ok()?;
+        }
+        None => {
+            file.read_to_end(&mut buf).ok()?;
+        }
+    }
+    Some(buf)
+}
+
 /// Reads the bytes appended to `console.log` since `from_pos` (shared read mode).
 fn read_log_since(path: &Path, from_pos: u64) -> Option<String> {
     let mut file = open_recording_file(path).ok()?;
@@ -184,6 +200,7 @@ pub enum RealTimeScanEvent {
         /// `LiveScanGate::epoch` when the scan started: the results are outdated by a manual rescan
         /// that finished after that.
         epoch: u64,
+        revision: u64,
     },
     RconStatus(String),
     RconConnected(bool),
@@ -210,6 +227,99 @@ pub fn find_tf2_root_dir() -> Option<PathBuf> {
     }
 }
 
+/// Compares two demo paths, treating path separators and ASCII casing as equivalent on Windows.
+fn same_demo_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let strip = |p: &Path| {
+            let s = p.to_string_lossy();
+            let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            PathBuf::from(trimmed)
+        };
+        let pa = strip(a);
+        let pb = strip(b);
+        let mut ca = pa.components();
+        let mut cb = pb.components();
+        loop {
+            match (ca.next(), cb.next()) {
+                (None, None) => return true,
+                (Some(x), Some(y)) => {
+                    if !x
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy())
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Number of newest `.dem` files per directory always re-checked with live `path.metadata()`
+/// even if their directory-entry timestamp looks older than the trace window, because Windows NTFS
+/// `FindNextFileW` can cache stale size (`0`) and stale mtime for an open write handle.
+const FALLBACK_ALWAYS_STAT_NEWEST: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemoHeaderState {
+    /// Valid `HL2DEMO\0` header with zero playback ticks and frames (actively recording or crashed).
+    Active,
+    /// Valid `HL2DEMO\0` header with non-zero playback ticks or frames (recording finished).
+    Finished,
+    /// Fewer than 1072 bytes or non-matching magic.
+    IncompleteOrInvalid,
+    /// Could not be opened in shared mode.
+    Unreadable,
+}
+
+fn inspect_demo_header(path: &Path) -> DemoHeaderState {
+    let Ok(mut file) = open_recording_file(path) else {
+        return DemoHeaderState::Unreadable;
+    };
+    let mut header = [0u8; 1072];
+    if file.read_exact(&mut header).is_err() || &header[0..8] != b"HL2DEMO\0" {
+        return DemoHeaderState::IncompleteOrInvalid;
+    }
+    // playback_time f32 at 1056, playback_ticks i32 at 1060, playback_frames i32 at 1064
+    let ticks = i32::from_le_bytes(header[1060..1064].try_into().unwrap());
+    let frames = i32::from_le_bytes(header[1064..1068].try_into().unwrap());
+    if ticks > 0 || frames > 0 {
+        DemoHeaderState::Finished
+    } else {
+        DemoHeaderState::Active
+    }
+}
+
+fn is_demo_actively_recording(path: &Path) -> bool {
+    matches!(inspect_demo_header(path), DemoHeaderState::Active)
+}
+
+fn is_dem_filename(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dem"))
+}
+
+fn demo_search_dirs_from_tf_dir(tf_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let demos_sub = tf_dir.join("demos");
+    if demos_sub.is_dir() {
+        dirs.push(demos_sub);
+    }
+    dirs.push(tf_dir.to_path_buf());
+    dirs
+}
+
 /// Searches the standard TF2 demo directories for a `.dem` file actively being recorded.
 /// A file is considered "actively being recorded" if it:
 /// 1. Has at least 1072 bytes (valid header size)
@@ -217,88 +327,143 @@ pub fn find_tf2_root_dir() -> Option<PathBuf> {
 /// 3. Was modified within the last 60 seconds
 /// 4. Has not been finished (see `is_demo_recording_finished`)
 pub fn find_recording_demo() -> Option<PathBuf> {
-    find_recording_demo_traced(&mut |_| {})
+    let search_dirs = find_tf2_root_dir()
+        .map(|d| demo_search_dirs_from_tf_dir(&d))
+        .unwrap_or_default();
+    find_recording_demo_in_dirs(&search_dirs, None)
 }
 
 /// `find_recording_demo`, reporting the folders searched and why recent demos were skipped.
 pub fn find_recording_demo_traced(trace: &mut dyn FnMut(String)) -> Option<PathBuf> {
-    let mut search_dirs = Vec::new();
-    if let Some(demos_dir) = find_default_tf2_dir() {
-        search_dirs.push(demos_dir.clone());
-        if demos_dir
-            .file_name()
-            .map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case("demos"))
-        {
-            if let Some(parent) = demos_dir.parent() {
-                search_dirs.push(parent.to_path_buf());
-            }
-        } else {
-            let demos_sub = demos_dir.join("demos");
-            if demos_sub.is_dir() {
-                search_dirs.push(demos_sub);
-            }
-        }
-    }
+    let search_dirs = find_tf2_root_dir()
+        .map(|d| demo_search_dirs_from_tf_dir(&d))
+        .unwrap_or_default();
+    find_recording_demo_in_dirs(&search_dirs, Some(trace))
+}
 
+fn find_recording_demo_in_dirs(
+    search_dirs: &[PathBuf],
+    mut trace: Option<&mut dyn FnMut(String)>,
+) -> Option<PathBuf> {
     let mut newest_candidate: Option<(PathBuf, std::time::SystemTime)> = None;
 
     if search_dirs.is_empty() {
-        trace("Recording search: TF2 folder not found".to_string());
+        if let Some(t) = trace.as_deref_mut() {
+            t("Recording search: TF2 folder not found".to_string());
+        }
+        return None;
     }
+
     for dir in search_dirs {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
-                trace(format!("Recording search: cannot list {}: {e}", dir.display()));
+                if let Some(t) = trace.as_deref_mut() {
+                    t(format!("Recording search: cannot list {}: {e}", dir.display()));
+                }
                 continue;
             }
         };
-        trace(format!("Recording search: looking in {}", dir.display()));
+        if let Some(t) = trace.as_deref_mut() {
+            t(format!("Recording search: looking in {}", dir.display()));
+        }
+
+        // Pass 1: filter using directory-entry metadata (`FindNextFileW` on Windows, avoiding
+        // per-file disk seeks/opens across thousands of historical demos on an HDD).
+        // Because Windows NTFS may report stale `len == 0` / stale `modified` in directory
+        // enumeration for a file whose write handle is still open, we keep:
+        // - any `.dem` whose directory-entry modified/created time is within the last 10 minutes,
+        // - any recent (24h) zero-byte `.dem` entry (typical of an open NTFS handle),
+        // - plus the `FALLBACK_ALWAYS_STAT_NEWEST` newest remaining `.dem` entries.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut newest_others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
 
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .map_or(false, |ext| ext.eq_ignore_ascii_case("dem"))
-            {
-                if let Ok(meta) = path.metadata() {
-                    // Only demos changed in the last 10 minutes are reported, the others are old ones
-                    if meta.modified().ok().and_then(|m| m.elapsed().ok()).map_or(false, |e| e.as_secs() <= 600) {
-                        trace(format!(
-                            "  {}: {} bytes, modified {}s ago, finished={}, shared open={}",
-                            path.display(),
-                            meta.len(),
-                            meta.modified().ok().and_then(|m| m.elapsed().ok()).map_or(0, |e| e.as_secs()),
-                            is_demo_recording_finished(&path),
-                            match open_recording_file(&path) {
-                                Ok(_) => "OK".to_string(),
-                                Err(e) => format!("FAILED ({e})"),
-                            }
-                        ));
+            if !is_dem_filename(&entry.file_name()) {
+                continue;
+            }
+            let Ok(dir_meta) = entry.metadata() else {
+                continue;
+            };
+            if !dir_meta.is_file() {
+                continue;
+            }
+
+            let dir_mod = dir_meta.modified().ok();
+            let dir_created = dir_meta.created().ok();
+            let dir_time = match (dir_mod, dir_created) {
+                (Some(m), Some(c)) => Some(m.max(c)),
+                (Some(m), None) => Some(m),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            let dir_elapsed_secs = dir_time
+                .and_then(|t| t.elapsed().ok())
+                .map(|e| e.as_secs());
+
+            let recent_in_dir = dir_elapsed_secs.is_some_and(|s| s <= 600);
+            let open_zero_len = dir_meta.len() == 0 && dir_elapsed_secs.map_or(true, |s| s <= 86_400);
+            if recent_in_dir || open_zero_len {
+                candidates.push(entry.path());
+            } else if let Some(t) = dir_time {
+                if newest_others.len() < FALLBACK_ALWAYS_STAT_NEWEST {
+                    newest_others.push((t, entry.path()));
+                } else if let Some((min_idx, (min_t, _))) = newest_others
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                {
+                    if t > *min_t {
+                        newest_others[min_idx] = (t, entry.path());
                     }
-                    if meta.len() >= 1072 && !is_demo_recording_finished(&path) {
-                        if let Ok(modified) = meta.modified() {
-                            if let Ok(elapsed) = modified.elapsed() {
-                                if elapsed.as_secs() <= 60 {
-                                    // Verify header magic
-                                    if let Ok(mut f) = open_recording_file(&path) {
-                                        let mut magic = [0u8; 8];
-                                        if f.read_exact(&mut magic).is_ok() && &magic == b"HL2DEMO\0" {
-                                            match &newest_candidate {
-                                                Some((_, prev_mod)) if modified > *prev_mod => {
-                                                    newest_candidate = Some((path, modified));
-                                                }
-                                                None => {
-                                                    newest_candidate = Some((path, modified));
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                }
+            }
+        }
+        candidates.extend(newest_others.into_iter().map(|(_, p)| p));
+
+        // Pass 2: query live file metadata (`GetFileAttributesExW` on Windows) only for the small
+        // candidate set, and open/read the 1072-byte header ONCE only for files modified recently.
+        for path in candidates {
+            let Ok(meta) = path.metadata() else {
+                continue;
+            };
+            let modified = meta.modified().ok();
+            let elapsed_secs = modified.and_then(|m| m.elapsed().ok()).map(|e| e.as_secs());
+            let is_recording_window = meta.len() >= 1072 && elapsed_secs.is_some_and(|s| s <= 60);
+            let should_trace = trace.is_some() && elapsed_secs.is_some_and(|s| s <= 600);
+
+            if !is_recording_window && !should_trace {
+                continue;
+            }
+
+            let state = inspect_demo_header(&path);
+            if let Some(t) = trace.as_deref_mut() {
+                if should_trace {
+                    let state_str = match state {
+                        DemoHeaderState::Active => "active (OK)",
+                        DemoHeaderState::Finished => "finished (OK)",
+                        DemoHeaderState::IncompleteOrInvalid => "incomplete/invalid header (OK)",
+                        DemoHeaderState::Unreadable => "shared open FAILED",
+                    };
+                    t(format!(
+                        "  {}: {} bytes, modified {}s ago, state={state_str}",
+                        path.display(),
+                        meta.len(),
+                        elapsed_secs.unwrap_or(0),
+                    ));
+                }
+            }
+
+            if is_recording_window && state == DemoHeaderState::Active {
+                if let Some(modified) = modified {
+                    match &newest_candidate {
+                        Some((_, prev_mod)) if modified > *prev_mod => {
+                            newest_candidate = Some((path, modified));
                         }
+                        None => {
+                            newest_candidate = Some((path, modified));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -312,17 +477,7 @@ pub fn find_recording_demo_traced(trace: &mut dyn FnMut(String)) -> Option<PathB
 /// time, ticks and frames when the recording starts and fills them in (and appends the stop
 /// frame) only when it stops, so they stay zero while it is being recorded (and after a crash).
 pub fn is_demo_recording_finished(path: &Path) -> bool {
-    let Ok(mut file) = open_recording_file(path) else {
-        return false;
-    };
-    let mut header = [0u8; 1072];
-    if file.read_exact(&mut header).is_err() || &header[0..8] != b"HL2DEMO\0" {
-        return false;
-    }
-    // playback_time f32 at 1056, playback_ticks i32 at 1060, playback_frames i32 at 1064
-    let ticks = i32::from_le_bytes(header[1060..1064].try_into().unwrap());
-    let frames = i32::from_le_bytes(header[1064..1068].try_into().unwrap());
-    ticks > 0 || frames > 0
+    matches!(inspect_demo_header(path), DemoHeaderState::Finished)
 }
 
 /// Reads the player (recorder) nickname stored inside the demo header.
@@ -371,13 +526,46 @@ pub fn read_recording_demo_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Caches the resolved TF2 root directory (`tf`) so the 600 ms scanner loop does not re-read the
+/// Windows registry, `libraryfolders.vdf`, and secondary drives several times per second.
+struct CachedTf2Dir {
+    tf_dir: Option<PathBuf>,
+    last_refresh: Instant,
+    override_gen: u64,
+}
+
+impl CachedTf2Dir {
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+    fn new() -> Self {
+        Self {
+            tf_dir: None,
+            last_refresh: Instant::now() - Self::REFRESH_INTERVAL,
+            override_gen: crate::util::helpers::tf2_dir_override_generation(),
+        }
+    }
+
+    fn get(&mut self) -> Option<PathBuf> {
+        let gen = crate::util::helpers::tf2_dir_override_generation();
+        let needs_refresh = gen != self.override_gen
+            || self.last_refresh.elapsed() >= Self::REFRESH_INTERVAL
+            || self.tf_dir.as_ref().is_none_or(|d| !d.is_dir());
+        if needs_refresh {
+            self.override_gen = gen;
+            self.last_refresh = Instant::now();
+            self.tf_dir = find_tf2_root_dir();
+        }
+        self.tf_dir.clone()
+    }
+}
+
 /// Follows `console.log` to know which demo TF2 is recording: demo support (and `record`) prints
 /// `Recording to demos\<name>.dem...` when a recording starts and `Completed demo, ...` when it ends.
 /// Unlike the demo file's modification time this is correct right away, also when the recording
 /// has been running for a long time before the scanner was turned on.
 #[derive(Default)]
 struct ConsoleDemoTracker {
-    /// `console.log` position up to which the lines were processed (None: not read yet)
+    /// Raw byte offset in `console.log` up to which complete lines were processed (None: not read yet)
     pos: Option<u64>,
     /// Demo the console says is being recorded (path as printed by the game)
     recording: Option<String>,
@@ -386,6 +574,10 @@ struct ConsoleDemoTracker {
 impl ConsoleDemoTracker {
     /// Largest part of the log looked through when the scanner starts.
     const MAX_INITIAL_WINDOW: u64 = 64 * 1024 * 1024;
+    /// Initial chunk size when walking backwards from EOF.
+    const INITIAL_CHUNK: u64 = 1024 * 1024;
+    /// Maximum single chunk read during backward scan.
+    const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 
     /// Processes what was added to the log since the last call; returns the demo that is being
     /// recorded, if the file exists, is a demo and has not been finished.
@@ -395,37 +587,88 @@ impl ConsoleDemoTracker {
         match self.pos {
             Some(pos) if len >= pos => {
                 if len > pos {
-                    if let Some(text) = read_log_since(&log_path, pos) {
-                        // Only whole lines; the game may be in the middle of writing one
-                        let complete = text.rfind('\n').map_or(0, |i| i + 1);
-                        self.process(&text[..complete]);
-                        self.pos = Some(pos + text[..complete].len() as u64);
+                    if let Some(buf) = read_log_bytes(&log_path, pos, None) {
+                        // Compute line boundaries on RAW bytes so invalid UTF-8 sequences
+                        // (which `from_utf8_lossy` expands to 3-byte U+FFFD) never push `pos`
+                        // past EOF and trigger repeated full tail re-reads.
+                        let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                        if complete > 0 {
+                            let text = String::from_utf8_lossy(&buf[..complete]);
+                            self.process(&text);
+                            self.pos = Some(pos + complete as u64);
+                        }
                     }
                 }
             }
             _ => {
-                // First read (or the log was replaced): look back until a recording event shows up
+                // First read (or the log was truncated/replaced): walk backward in non-overlapping
+                // chunks from EOF until a recording event shows up or `MAX_INITIAL_WINDOW` is reached.
+                let started = Instant::now();
                 self.recording = None;
-                let mut window: u64 = 1024 * 1024;
-                loop {
-                    let start = len.saturating_sub(window);
-                    let Some(text) = read_log_since(&log_path, start) else { break };
-                    // Skip the (possibly cut) first line
-                    let begin = if start > 0 { text.find('\n').map_or(text.len(), |i| i + 1) } else { 0 };
-                    let complete = text.rfind('\n').map_or(0, |i| i + 1).max(begin);
-                    let found = self.process(&text[begin..complete]);
-                    if found || start == 0 || window >= Self::MAX_INITIAL_WINDOW {
-                        self.pos = Some(start + complete as u64);
+                let floor = len.saturating_sub(Self::MAX_INITIAL_WINDOW);
+                let mut chunk_end = len;
+                let mut chunk_size = Self::INITIAL_CHUNK;
+                let mut tail_complete_pos: Option<u64> = None;
+                let mut total_bytes_read: u64 = 0;
+
+                while chunk_end > floor {
+                    let chunk_start = chunk_end.saturating_sub(chunk_size).max(floor);
+                    let to_read = chunk_end - chunk_start;
+                    let Some(buf) = read_log_bytes(&log_path, chunk_start, Some(to_read)) else {
+                        break;
+                    };
+                    total_bytes_read += buf.len() as u64;
+
+                    let begin = if chunk_start > 0 {
+                        buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1)
+                    } else {
+                        0
+                    };
+                    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                    if tail_complete_pos.is_none() {
+                        // Track exact raw byte offset of the last complete newline at EOF.
+                        tail_complete_pos = Some(chunk_start + complete as u64);
+                    }
+
+                    let slice_end = complete.max(begin);
+                    let found = if slice_end > begin {
+                        let text = String::from_utf8_lossy(&buf[begin..slice_end]);
+                        self.process(&text)
+                    } else {
+                        false
+                    };
+                    if found || chunk_start == floor {
                         break;
                     }
-                    window *= 4;
+                    // Overlap only the single cut line at `chunk_start..chunk_start+begin` so a
+                    // recording event straddling a chunk boundary is never missed.
+                    let next_end = chunk_start + begin as u64;
+                    if next_end >= chunk_end {
+                        // A single line longer than `chunk_size` had no newline at all; step back cleanly.
+                        chunk_end = chunk_start;
+                    } else {
+                        chunk_end = next_end;
+                    }
+                    chunk_size = (chunk_size * 2).min(Self::MAX_CHUNK);
+                }
+
+                // If the log was empty or contained no newline at all in the scanned window, start at `len`
+                // only when nothing readable remained, or at `0` for a tiny partial first line.
+                let new_pos = tail_complete_pos.unwrap_or(0).min(len);
+                self.pos = Some(new_pos);
+                if started.elapsed() >= Duration::from_millis(100) {
+                    debug_log!(
+                        "[Live Scanner] Initial console.log scan read {} KB in {} ms (recording={:?})",
+                        total_bytes_read / 1024,
+                        started.elapsed().as_millis(),
+                        self.recording
+                    );
                 }
             }
         }
         let name = self.recording.as_deref()?;
         let path = tf_dir.join(name);
-        let meta = path.metadata().ok()?;
-        (meta.len() >= 1072 && has_demo_magic(&path) && !is_demo_recording_finished(&path)).then_some(path)
+        is_demo_actively_recording(&path).then_some(path)
     }
 
     /// Returns whether a recording event was seen.
@@ -447,12 +690,6 @@ impl ConsoleDemoTracker {
         }
         found
     }
-}
-
-fn has_demo_magic(path: &Path) -> bool {
-    let Ok(mut f) = open_recording_file(path) else { return false };
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && &magic == b"HL2DEMO\0"
 }
 
 /// Strips optional console timestamps (e.g. `10/12/2026 - 01:55:17: `) from log lines.
@@ -541,6 +778,9 @@ impl DeathTracker {
             // Log file was truncated/cleared
             self.last_seek_pos = 0;
         }
+        if file_len == self.last_seek_pos {
+            return false;
+        }
 
         if file.seek(SeekFrom::Start(self.last_seek_pos)).is_err() {
             return false;
@@ -551,13 +791,13 @@ impl DeathTracker {
             return false;
         }
 
-        self.last_seek_pos += buf.len() as u64;
-
-        if buf.is_empty() {
+        let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if complete == 0 {
             return false;
         }
+        self.last_seek_pos += complete as u64;
 
-        let text = String::from_utf8_lossy(&buf);
+        let text = String::from_utf8_lossy(&buf[..complete]);
         let mut died = false;
 
         for line in text.lines() {
@@ -893,12 +1133,31 @@ fn verify_rcon_console(rcon_client: &mut RconClient) {
     );
 }
 
+/// Publish enabled states, thresholds and filtering together so a scan sees a single revision.
+#[derive(Default)]
+pub struct LiveSettings {
+    pub revision: u64,
+    pub algos: HashMap<String, bool>,
+    pub params: HashMap<String, Parameters>,
+}
+
+impl LiveSettings {
+    pub fn update(&mut self, algos: HashMap<String, bool>, mut params: HashMap<String, Parameters>) {
+        params.retain(|name, _| name == "general_settings" || algos.get(name) == Some(&true));
+        params.insert("general_settings".into(), GeneralSettings::from_config(&params).to_parameters());
+        if self.algos != algos || self.params != params {
+            self.revision += 1;
+            self.algos = algos;
+            self.params = params;
+        }
+    }
+}
+
 /// Background worker managing real-time demo detection, death tracking, scanning, and RCON notifications.
 pub struct RealTimeScanner {
     enabled: Arc<AtomicBool>,
     config: Arc<Mutex<RealTimeScanConfig>>,
-    algos: Arc<Mutex<std::collections::HashMap<String, bool>>>,
-    params: Arc<Mutex<std::collections::HashMap<String, Parameters>>>,
+    settings: Arc<Mutex<LiveSettings>>,
     reported_ids: Arc<Mutex<HashSet<u64>>>,
     /// Players announced in party chat when they are on the server: steam id → their tags
     /// (e.g. attributes from TF2BD playerlists).
@@ -912,8 +1171,7 @@ impl RealTimeScanner {
     pub fn new(
         enabled: Arc<AtomicBool>,
         config: Arc<Mutex<RealTimeScanConfig>>,
-        algos: Arc<Mutex<std::collections::HashMap<String, bool>>>,
-        params: Arc<Mutex<std::collections::HashMap<String, Parameters>>>,
+        settings: Arc<Mutex<LiveSettings>>,
         reported_ids: Arc<Mutex<HashSet<u64>>>,
         tagged_players: Arc<Mutex<std::collections::HashMap<u64, String>>>,
         gate: Arc<LiveScanGate>,
@@ -922,13 +1180,116 @@ impl RealTimeScanner {
         Self {
             enabled,
             config,
-            algos,
-            params,
+            settings,
             reported_ids,
             tagged_players,
             gate,
             tx,
         }
+    }
+
+    /// Attempts to establish an RCON connection and configure `con_logfile console.log`.
+    fn try_connect_rcon(
+        &self,
+        rcon_client: &mut RconClient,
+        last_reconnect_attempt: &mut Instant,
+        reconnect_backoff: &mut Duration,
+        has_pending_alerts: bool,
+    ) -> bool {
+        *last_reconnect_attempt = Instant::now();
+        match rcon_client.connect() {
+            Ok(()) => {
+                debug_log!("[Live Scanner] RCON connected to {}", rcon_client.config.server_address);
+                if let Err(e) = rcon_client.send_command("con_logfile console.log") {
+                    debug_log!("[Live Scanner] Sending con_logfile failed: {e}");
+                }
+                if crate::util::debug_log::diagnostics_enabled() && rcon_client.is_connected() {
+                    verify_rcon_console(rcon_client);
+                }
+                let _ = self.tx.send(RealTimeScanEvent::RconStatus("Connected ✓".to_string()));
+                *reconnect_backoff = Duration::from_secs(5);
+                true
+            }
+            Err(e) if e.contains("invalid password") => {
+                // TF2 bans 127.0.0.1 from RCON (until it is restarted) after a few wrong
+                // passwords, so a wrong one is only retried once the password or port changes.
+                *reconnect_backoff = Duration::MAX;
+                live_elog!("[Live Scanner] {e} — not retrying until the RCON settings change");
+                let _ = self.tx.send(RealTimeScanEvent::RconStatus(format!(
+                    "Disconnected: {e} (not retried until the RCON settings change)"
+                )));
+                false
+            }
+            Err(e) => {
+                let max_backoff = if has_pending_alerts {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(30)
+                };
+                *reconnect_backoff = reconnect_backoff.saturating_mul(2).min(max_backoff);
+                live_elog!("[Live Scanner] RCON connection failed: {e}");
+                let _ = self.tx.send(RealTimeScanEvent::RconStatus(format!(
+                    "Disconnected (retry in {}s): {}",
+                    reconnect_backoff.as_secs(),
+                    e
+                )));
+                false
+            }
+        }
+    }
+
+    /// Flushes queued cheat alerts and vote summaries to TF2 party chat. If the RCON socket
+    /// dropped during a scan (e.g. idle close or HDD hitch) and alerts are still pending,
+    /// attempts one immediate reconnect before leaving remaining alerts queued for retry.
+    #[allow(clippy::too_many_arguments)]
+    fn flush_pending_party_messages(
+        &self,
+        cfg: &RealTimeScanConfig,
+        ignored_recorder: Option<u64>,
+        alert_queue: &mut PartyAlertQueue,
+        pending_vote_lines: &mut VecDeque<String>,
+        rcon_client: &mut RconClient,
+        prev_rcon_connected: &mut Option<bool>,
+        last_reconnect_attempt: &mut Instant,
+        reconnect_backoff: &mut Duration,
+    ) -> usize {
+        let was_connected = rcon_client.is_connected();
+        let mut sent_alerts = 0usize;
+        if cfg.party_chat_alerts {
+            sent_alerts += alert_queue.flush_rcon(rcon_client, ignored_recorder);
+        }
+        if cfg.vote_notifications {
+            flush_party_lines(rcon_client, pending_vote_lines);
+        }
+
+        let still_pending = (cfg.party_chat_alerts && alert_queue.pending_len() > 0)
+            || (cfg.vote_notifications && !pending_vote_lines.is_empty());
+
+        let can_retry_now = was_connected
+            || last_reconnect_attempt.elapsed() >= (*reconnect_backoff).min(Duration::from_secs(5));
+        if still_pending
+            && !rcon_client.is_connected()
+            && can_retry_now
+            && !cfg.password.trim().is_empty()
+            && *reconnect_backoff != Duration::MAX
+        {
+            debug_log!(
+                "[Live Scanner] RCON disconnected with {} pending alert(s) / {} pending vote line(s) — attempting immediate reconnect",
+                alert_queue.pending_len(),
+                pending_vote_lines.len()
+            );
+            if self.try_connect_rcon(rcon_client, last_reconnect_attempt, reconnect_backoff, true) {
+                if cfg.party_chat_alerts {
+                    sent_alerts += alert_queue.flush_rcon(rcon_client, ignored_recorder);
+                }
+                if cfg.vote_notifications {
+                    flush_party_lines(rcon_client, pending_vote_lines);
+                }
+            }
+        }
+
+        sync_rcon_connected_event(&self.tx, rcon_client, prev_rcon_connected);
+        sent_alerts
     }
 
     /// Takes over the results of a manual rescan of `demo_path`, if there are any: they replace all
@@ -946,14 +1307,26 @@ impl RealTimeScanner {
         alert_queue: &mut PartyAlertQueue,
         rcon_client: &mut RconClient,
         prev_rcon_connected: &mut Option<bool>,
+        last_reconnect_attempt: &mut Instant,
+        reconnect_backoff: &mut Duration,
     ) {
-        let Some(mut rescan) = self.gate.take_rescan() else {
+        // Consume the handover if it matches `demo_path` OR if it was a manual scan of a finished
+        // (non-recording) demo; leave a newer actively-recording demo's handover untouched until
+        // discovery switches `active_demo` to it.
+        let Some(mut rescan) = self.gate.take_rescan_if(|r| {
+            same_demo_path(&r.demo_path, demo_path) || !is_demo_actively_recording(&r.demo_path)
+        }) else {
             return;
         };
-        if rescan.demo_path != demo_path {
+        let general_settings = {
+            let saved = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            if rescan.revision != saved.revision { return; }
+            GeneralSettings::from_config(&saved.params)
+        };
+        if !same_demo_path(&rescan.demo_path, demo_path) {
             return;
         }
-        println!(
+        live_log!(
             "[Live Scanner] Manual rescan adopted ({} detections, up to tick {})",
             rescan.detections.len(),
             rescan.analysed_until
@@ -979,10 +1352,6 @@ impl RealTimeScanner {
             pending_vote_lines.extend(vote_lines);
         }
 
-        let general_settings = {
-            let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
-            GeneralSettings::from_config(&p_map)
-        };
         let filtered = general_settings.filter_detections(&live_progress.raw_detections);
         alert_queue.sync_detections(
             &filtered,
@@ -991,16 +1360,19 @@ impl RealTimeScanner {
             cfg.party_chat_alerts,
         );
 
-        if cfg.party_chat_alerts {
-            let sent = alert_queue.flush_rcon(rcon_client, ignored_recorder);
-            if sent > 0 {
-                let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(sent));
-            }
+        let sent = self.flush_pending_party_messages(
+            cfg,
+            ignored_recorder,
+            alert_queue,
+            pending_vote_lines,
+            rcon_client,
+            prev_rcon_connected,
+            last_reconnect_attempt,
+            reconnect_backoff,
+        );
+        if sent > 0 {
+            let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(sent));
         }
-        if cfg.vote_notifications {
-            flush_party_lines(rcon_client, pending_vote_lines);
-        }
-        sync_rcon_connected_event(&self.tx, rcon_client, prev_rcon_connected);
     }
 
     /// Spawns the background scanner thread.
@@ -1058,6 +1430,9 @@ impl RealTimeScanner {
         // (console.log position before `status` was sent, time it was sent)
         let mut pending_status: Option<(u64, Instant)> = None;
         let mut console_demo_tracker = ConsoleDemoTracker::default();
+        let mut tf2_dir_cache = CachedTf2Dir::new();
+        let mut last_fallback_search = Instant::now() - Duration::from_secs(60);
+        let mut fallback_search_cooldown = Duration::ZERO;
         // `--debug`: last logged states, so the log only gets a line when something changes
         let mut dbg_enabled: Option<bool> = None;
         let mut dbg_config = String::new();
@@ -1098,12 +1473,14 @@ impl RealTimeScanner {
                 warned_tagged.clear();
                 pending_status = None;
                 console_demo_tracker = ConsoleDemoTracker::default();
+                fallback_search_cooldown = Duration::ZERO;
                 reconnect_backoff = Duration::from_secs(5);
                 last_reconnect_attempt = Instant::now() - Duration::from_secs(60);
                 continue;
             }
 
             let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let tf_dir = tf2_dir_cache.get();
             if crate::util::debug_log::enabled() {
                 let summary = format!(
                     "port={} password={} scan_on_death={} scan_periodic_too={} interval={}s party_chat_alerts={} \
@@ -1122,7 +1499,6 @@ impl RealTimeScanner {
                     debug_log!("[Live Scanner] Settings: {summary}");
                     dbg_config = summary;
                 }
-                let tf_dir = find_tf2_root_dir();
                 if dbg_tf_dir.as_ref() != Some(&tf_dir) {
                     debug_log!("[Live Scanner] TF2 folder: {:?}", tf_dir);
                     dbg_tf_dir = Some(tf_dir.clone());
@@ -1152,6 +1528,12 @@ impl RealTimeScanner {
                 vote_notifier = None;
                 pending_vote_lines.clear();
             }
+            let revision = self.settings.lock().unwrap_or_else(|e| e.into_inner()).revision;
+            if live_progress.use_revision(revision) {
+                // Invalidate queued provisional alerts, preserving already sent notifications.
+                alert_queue.clear_pending();
+                debug_log!("[Live Scanner] Updated settings, next scan starts at tick 0");
+            }
             if !cfg.party_chat_alerts {
                 alert_queue.clear_pending();
             }
@@ -1169,58 +1551,81 @@ impl RealTimeScanner {
                 last_reconnect_attempt = Instant::now() - Duration::from_secs(60);
             }
 
+            let has_pending_alerts = (cfg.party_chat_alerts && alert_queue.pending_len() > 0)
+                || (cfg.vote_notifications && !pending_vote_lines.is_empty());
+
             if !rcon_client.is_connected() {
                 if cfg.password.trim().is_empty() {
                     if prev_rcon_connected != Some(false) {
                         debug_log!("[Live Scanner] No RCON password configured: not connecting (scans fall back to the interval)");
                         let _ = self.tx.send(RealTimeScanEvent::RconStatus("No password configured".to_string()));
                     }
-                } else if last_reconnect_attempt.elapsed() >= reconnect_backoff {
-                    last_reconnect_attempt = Instant::now();
-                    match rcon_client.connect() {
-                        Ok(()) => {
-                            debug_log!("[Live Scanner] RCON connected to {}", rcon_client.config.server_address);
-                            if let Err(e) = rcon_client.send_command("con_logfile console.log") {
-                                debug_log!("[Live Scanner] Sending con_logfile failed: {e}");
-                            }
-                            if crate::util::debug_log::enabled() && rcon_client.is_connected() {
-                                verify_rcon_console(&mut rcon_client);
-                            }
-                            let _ = self.tx.send(RealTimeScanEvent::RconStatus("Connected ✓".to_string()));
-                            reconnect_backoff = Duration::from_secs(5);
-                        }
-                        Err(e) if e.contains("invalid password") => {
-                            // TF2 bans 127.0.0.1 from RCON (until it is restarted) after a few wrong
-                            // passwords, so a wrong one is only retried once the password or port changes.
-                            reconnect_backoff = Duration::MAX;
-                            live_elog!("[Live Scanner] {e} — not retrying until the RCON settings change");
-                            let _ = self.tx.send(RealTimeScanEvent::RconStatus(format!(
-                                "Disconnected: {e} (not retried until the RCON settings change)"
-                            )));
-                        }
-                        Err(e) => {
-                            reconnect_backoff = reconnect_backoff.saturating_mul(2).min(Duration::from_secs(30));
-                            live_elog!("[Live Scanner] RCON connection failed: {e}");
-                            let _ = self.tx.send(RealTimeScanEvent::RconStatus(format!(
-                                "Disconnected (retry in {}s): {}",
-                                reconnect_backoff.as_secs(),
-                                e
-                            )));
-                        }
+                } else {
+                    let effective_backoff = if has_pending_alerts && reconnect_backoff != Duration::MAX {
+                        reconnect_backoff.min(Duration::from_secs(5))
+                    } else {
+                        reconnect_backoff
+                    };
+                    if last_reconnect_attempt.elapsed() >= effective_backoff {
+                        self.try_connect_rcon(
+                            &mut rcon_client,
+                            &mut last_reconnect_attempt,
+                            &mut reconnect_backoff,
+                            has_pending_alerts,
+                        );
                     }
                 }
             }
 
+            sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
+
+            // Adopt any manual rescan for the active demo right away so party chat alerts are
+            // delivered without waiting behind status polling or demo directory discovery.
+            if let Some(ref active_path) = active_demo {
+                self.adopt_manual_rescan(
+                    &mut live_progress,
+                    active_path,
+                    &cfg,
+                    &mut recorder_id_from_demo,
+                    &mut vote_notifier,
+                    &mut pending_vote_lines,
+                    &mut alert_queue,
+                    &mut rcon_client,
+                    &mut prev_rcon_connected,
+                    &mut last_reconnect_attempt,
+                    &mut reconnect_backoff,
+                );
+            }
+
+            // Flush any queued party alerts / vote summaries whenever RCON is connected,
+            // including right after a reconnect or while a manual rescan holds the scan gate.
             let currently_connected =
                 sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
+            if currently_connected {
+                let flushed = self.flush_pending_party_messages(
+                    &cfg,
+                    ignored_recorder,
+                    &mut alert_queue,
+                    &mut pending_vote_lines,
+                    &mut rcon_client,
+                    &mut prev_rcon_connected,
+                    &mut last_reconnect_attempt,
+                    &mut reconnect_backoff,
+                );
+                if flushed > 0 {
+                    let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(flushed));
+                }
+            }
 
             // Warn about marked cheaters and tagged players present on the server
+            let currently_connected =
+                sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
             let watch_tagged = !self.tagged_players.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if !currently_connected || !(cfg.warn_marked_cheaters || watch_tagged) {
                 warned_marked.clear();
                 warned_tagged.clear();
                 pending_status = None;
-            } else if let Some(log_path) = find_tf2_root_dir().map(|d| d.join("console.log")) {
+            } else if let Some(log_path) = tf_dir.as_ref().map(|d| d.join("console.log")) {
                 if let Some((pos, sent_at)) = pending_status {
                     if sent_at.elapsed() >= STATUS_REPLY_DELAY {
                         pending_status = None;
@@ -1295,26 +1700,10 @@ impl RealTimeScanner {
                     }
                 }
             }
-
-            // Flush any queued party alerts / vote summaries whenever RCON is connected,
-            // including right after a reconnect or while a manual rescan holds the scan gate.
-            let currently_connected =
-                sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
-            if currently_connected {
-                if cfg.party_chat_alerts {
-                    let flushed = alert_queue.flush_rcon(&mut rcon_client, ignored_recorder);
-                    if flushed > 0 {
-                        let _ = self.tx.send(RealTimeScanEvent::PartyAlertsSent(flushed));
-                    }
-                }
-                if cfg.vote_notifications {
-                    flush_party_lines(&mut rcon_client, &mut pending_vote_lines);
-                }
-            }
             sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
 
             // The demo the console says is being recorded (right from the start, whatever the file's age)
-            let console_demo = find_tf2_root_dir().and_then(|dir| console_demo_tracker.poll(&dir));
+            let console_demo = tf_dir.as_deref().and_then(|dir| console_demo_tracker.poll(dir));
             if dbg_console_demo.as_ref() != Some(&console_demo) {
                 debug_log!(
                     "[Live Scanner] console.log says recording: {:?} (last 'Recording to' line: {:?})",
@@ -1328,11 +1717,11 @@ impl RealTimeScanner {
             let still_recording = if let Some(ref path) = active_demo {
                 if let Ok(meta) = path.metadata() {
                     // A newer recording announced in the console replaces the active one
-                    console_demo.as_ref().map_or(true, |c| c == path)
+                    console_demo.as_ref().map_or(true, |c| same_demo_path(c, path))
                         && meta.len() >= 1072
-                        && (console_demo.as_ref() == Some(path)
+                        && (console_demo.as_ref().is_some_and(|c| same_demo_path(c, path))
                             || meta.modified().map_or(false, |m| m.elapsed().map_or(false, |e| e.as_secs() <= 90)))
-                        && !is_demo_recording_finished(path)
+                        && is_demo_actively_recording(path)
                 } else {
                     false
                 }
@@ -1364,15 +1753,37 @@ impl RealTimeScanner {
             let current_demo = if still_recording {
                 active_demo.clone()
             } else {
-                // Console output first, the newest demo file being written as fallback
+                // Console output first, then the newest demo file being written as fallback
                 console_demo.clone().or_else(|| {
+                    if last_fallback_search.elapsed() < fallback_search_cooldown {
+                        return None;
+                    }
+                    let search_dirs = tf_dir
+                        .as_deref()
+                        .map(demo_search_dirs_from_tf_dir)
+                        .unwrap_or_default();
+                    let started = Instant::now();
                     let trace_now = crate::util::debug_log::enabled()
                         && dbg_last_search_trace.elapsed() >= Duration::from_secs(30);
                     let found = if trace_now {
                         dbg_last_search_trace = Instant::now();
-                        find_recording_demo_traced(&mut |line| debug_log!("[Live Scanner] {line}"))
+                        find_recording_demo_in_dirs(
+                            &search_dirs,
+                            Some(&mut |line| debug_log!("[Live Scanner] {line}")),
+                        )
                     } else {
-                        find_recording_demo()
+                        find_recording_demo_in_dirs(&search_dirs, None)
+                    };
+                    let elapsed = started.elapsed();
+                    last_fallback_search = Instant::now();
+                    fallback_search_cooldown = if elapsed > Duration::from_millis(150) {
+                        debug_log!(
+                            "[Live Scanner] Fallback demo directory scan took {} ms — throttling next fallback check",
+                            elapsed.as_millis()
+                        );
+                        (elapsed * 2).min(Duration::from_secs(5))
+                    } else {
+                        Duration::ZERO
                     };
                     if dbg_fallback_demo.as_ref() != Some(&found) {
                         debug_log!("[Live Scanner] Recording demo by file time: {:?}", found);
@@ -1381,6 +1792,19 @@ impl RealTimeScanner {
                     found
                 })
             };
+
+            // If a manual rescan finished for an actively recording demo before discovery picked
+            // it up, recognize it immediately so its party chat alerts are not delayed.
+            let current_demo = current_demo.or_else(|| {
+                let rescan_path = self.gate.peek_rescan_path()?;
+                if is_demo_actively_recording(&rescan_path) {
+                    Some(rescan_path)
+                } else {
+                    // Discard manual rescans of finished (non-recording) demos.
+                    let _ = self.gate.take_rescan_if(|r| same_demo_path(&r.demo_path, &rescan_path));
+                    None
+                }
+            });
 
             let demo_path = match current_demo {
                 Some(p) => p,
@@ -1392,7 +1816,7 @@ impl RealTimeScanner {
             };
 
             // If a new recording demo was started:
-            if active_demo.as_ref() != Some(&demo_path) {
+            if !active_demo.as_ref().is_some_and(|p| same_demo_path(p, &demo_path)) {
                 active_demo = Some(demo_path.clone());
                 alert_queue.clear();
                 pending_vote_lines.clear();
@@ -1402,7 +1826,7 @@ impl RealTimeScanner {
                 recorder_name = get_demo_recorder_name(&demo_path);
                 recorder_id_from_demo = None;
 
-                if let Some(tf_dir) = find_tf2_root_dir() {
+                if let Some(ref tf_dir) = tf_dir {
                     let log_path = tf_dir.join("console.log");
                     death_tracker = Some(DeathTracker::new(log_path));
                 }
@@ -1414,6 +1838,8 @@ impl RealTimeScanner {
                     demo_path: demo_path.clone(),
                     recorder_name: recorder_name.clone(),
                 });
+            } else if recorder_name.is_none() {
+                recorder_name = get_demo_recorder_name(&demo_path);
             }
 
             // A manual rescan of the whole demo (Analyse button) replaces everything found so far.
@@ -1428,6 +1854,8 @@ impl RealTimeScanner {
                 &mut alert_queue,
                 &mut rcon_client,
                 &mut prev_rcon_connected,
+                &mut last_reconnect_attempt,
+                &mut reconnect_backoff,
             );
             let currently_connected = rcon_client.is_connected();
 
@@ -1488,6 +1916,8 @@ impl RealTimeScanner {
                     &mut alert_queue,
                     &mut rcon_client,
                     &mut prev_rcon_connected,
+                    &mut last_reconnect_attempt,
+                    &mut reconnect_backoff,
                 );
                 let scan_epoch = self.gate.epoch();
 
@@ -1503,19 +1933,18 @@ impl RealTimeScanner {
                     }
                 };
 
-                let general_settings = {
-                    let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
-                    GeneralSettings::from_config(&p_map)
-                };
-
-                let (mut algorithms, votes_enabled_by_user) = {
-                    let a_map = self.algos.lock().unwrap_or_else(|e| e.into_inner());
-                    let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut algorithms, votes_enabled_by_user, general_settings, revision) = {
+                    let saved = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     (
-                        build_configured_algorithms(&a_map, &p_map),
-                        a_map.get(VOTE_ALGORITHM).copied().unwrap_or(false),
+                        build_configured_algorithms(&saved.algos, &saved.params),
+                        saved.algos.get(VOTE_ALGORITHM).copied().unwrap_or(false),
+                        GeneralSettings::from_config(&saved.params),
+                        saved.revision,
                     )
                 };
+                if live_progress.use_revision(revision) {
+                    alert_queue.clear_pending();
+                }
                 if vote_notifier.is_some() {
                     ensure_vote_algorithm(&mut algorithms);
                 }
@@ -1541,6 +1970,7 @@ impl RealTimeScanner {
                     pending_vote_lines.clear();
                     vote_notifier = cfg.vote_notifications.then(VoteNotifier::new);
                 }
+                live_progress.use_revision(revision);
                 let from_tick = live_progress.next_start_tick(&algorithm_names);
 
                 println!(
@@ -1574,6 +2004,11 @@ impl RealTimeScanner {
                             .or_else(|| panic.downcast_ref::<String>().cloned())
                             .unwrap_or_else(|| "unknown error".to_string())
                     ),
+                }
+                if self.settings.lock().unwrap_or_else(|e| e.into_inner()).revision != revision {
+                    debug_log!("[Live Scanner] Discarded results from outdated settings");
+                    scan_pending = true;
+                    continue;
                 }
                 if let Ok(Ok(mut analyser)) = scan_res {
                     // Still in the signon data: the next scan starts from the beginning again
@@ -1624,19 +2059,22 @@ impl RealTimeScanner {
                         cfg.party_chat_alerts,
                     );
 
-                    // Send party chat alerts through RCON ONLY if enabled and RCON is connected;
-                    // unsent alerts remain queued in `alert_queue` and are delivered on reconnect.
-                    let sent_count = if cfg.party_chat_alerts {
-                        alert_queue.flush_rcon(&mut rcon_client, ignored_recorder)
-                    } else {
-                        0
-                    };
-                    let alerts_sent = sent_count > 0;
                     if cfg.vote_notifications {
                         pending_vote_lines.extend(vote_lines);
-                        flush_party_lines(&mut rcon_client, &mut pending_vote_lines);
                     }
-                    sync_rcon_connected_event(&self.tx, &rcon_client, &mut prev_rcon_connected);
+                    // Send party chat alerts through RCON ONLY if enabled; if the socket dropped
+                    // during the scan, attempt one immediate reconnect so flags are not delayed.
+                    let sent_count = self.flush_pending_party_messages(
+                        &cfg,
+                        ignored_recorder,
+                        &mut alert_queue,
+                        &mut pending_vote_lines,
+                        &mut rcon_client,
+                        &mut prev_rcon_connected,
+                        &mut last_reconnect_attempt,
+                        &mut reconnect_backoff,
+                    );
+                    let alerts_sent = sent_count > 0;
 
                     println!(
                         "[Live Scanner] Scan finished ({} detections, {} new notifications, alerts_sent={}, pending_alerts={})",
@@ -1651,6 +2089,7 @@ impl RealTimeScanner {
                         new_notifications,
                         alerts_sent,
                         epoch: scan_epoch,
+                        revision,
                     });
                 }
 
@@ -1674,6 +2113,30 @@ impl RealTimeScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_revision_only_changes_for_scan_inputs() {
+        let mut settings = LiveSettings::default();
+        let mut enabled = HashMap::from([("example".to_string(), true)]);
+        let mut params = HashMap::from([
+            ("general_settings".into(), GeneralSettings::default().to_parameters()),
+            ("example".into(), Parameters::from([("min_hits".into(), Parameter::Int(3))])),
+        ]);
+        settings.update(enabled.clone(), params.clone());
+        let first = settings.revision;
+        params.get_mut("general_settings").unwrap().insert("ui_scale".into(), Parameter::Int(150));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first);
+        params.get_mut("example").unwrap().insert("min_hits".into(), Parameter::Int(8));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first + 1);
+        params.get_mut("general_settings").unwrap().insert("sliding_window_ticks".into(), Parameter::Int(50));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first + 2);
+        enabled.insert("example".into(), false);
+        settings.update(enabled, params);
+        assert_eq!(settings.revision, first + 3);
+    }
 
     #[test]
     fn test_strip_console_timestamp() {
@@ -1980,5 +2443,182 @@ mod tests {
                 "[Analyser] No (1): B",
             ]
         );
+    }
+
+    fn write_demo_header(path: &Path, finished: bool) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut header = vec![0u8; 1100];
+        header[..8].copy_from_slice(b"HL2DEMO\0");
+        if finished {
+            header[1060..1064].copy_from_slice(&4000i32.to_le_bytes());
+            header[1064..1068].copy_from_slice(&3900i32.to_le_bytes());
+        }
+        std::fs::write(path, &header).unwrap();
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "demo_analysis_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn console_demo_tracker_handles_invalid_utf8_without_overshooting_pos() {
+        use std::io::Write;
+
+        let tf_dir = unique_temp_dir("console_utf8");
+        let demo1 = tf_dir.join("demos").join("live1.dem");
+        let demo2 = tf_dir.join("demos").join("live2.dem");
+        write_demo_header(&demo1, false);
+        write_demo_header(&demo2, false);
+
+        let log_path = tf_dir.join("console.log");
+        let mut initial = Vec::new();
+        // Raw invalid UTF-8 bytes (e.g. non-UTF8 player names) expand 1 -> 3 bytes under from_utf8_lossy
+        initial.extend_from_slice(b"Chat: \xff\xfe\x80\x81 invalid name\n");
+        initial.extend_from_slice(b"Recording to demos\\live1.dem...\n");
+        initial.extend_from_slice(b"More chat \xff\xff\xff\n");
+        std::fs::write(&log_path, &initial).unwrap();
+
+        let mut tracker = ConsoleDemoTracker::default();
+        let found1 = tracker.poll(&tf_dir).expect("should detect live1.dem");
+        assert!(same_demo_path(&found1, &demo1));
+        // Cursor must match exact raw file length, never inflated by U+FFFD replacement chars
+        assert_eq!(tracker.pos, Some(initial.len() as u64));
+
+        // Append more invalid UTF-8 + completion + a brand new recording right after
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        let part2 = b"Player \xff\xfe killed Foo with scattergun.\nCompleted demo, 100 frames.\n";
+        f.write_all(part2).unwrap();
+        f.flush().unwrap();
+        assert!(tracker.poll(&tf_dir).is_none());
+        assert_eq!(tracker.pos, Some((initial.len() + part2.len()) as u64));
+
+        // Next line must NOT be skipped due to cursor overshoot
+        let part3 = b"Recording to demos\\live2.dem...\n";
+        f.write_all(part3).unwrap();
+        f.flush().unwrap();
+        let found2 = tracker.poll(&tf_dir).expect("should detect live2.dem immediately");
+        assert!(same_demo_path(&found2, &demo2));
+        assert_eq!(tracker.pos, Some((initial.len() + part2.len() + part3.len()) as u64));
+
+        let _ = std::fs::remove_dir_all(&tf_dir);
+    }
+
+    #[test]
+    fn console_demo_tracker_backward_chunk_scan_finds_event_past_first_chunk() {
+        let tf_dir = unique_temp_dir("console_chunks");
+        let demo = tf_dir.join("demos").join("longmatch.dem");
+        write_demo_header(&demo, false);
+
+        let log_path = tf_dir.join("console.log");
+        let mut bytes = Vec::with_capacity(1_500_000);
+        bytes.extend_from_slice(b"Init line\nRecording to demos\\longmatch.dem...\n");
+        // Pad > 1.2 MiB of noisy lines (including invalid UTF-8) after the recording line
+        let noise = b"10/12/2026 - 01:55:17: \xff noisy console spam line for padding\n";
+        while bytes.len() < 1_300_000 {
+            bytes.extend_from_slice(noise);
+        }
+        std::fs::write(&log_path, &bytes).unwrap();
+
+        let mut tracker = ConsoleDemoTracker::default();
+        let found = tracker.poll(&tf_dir).expect("should find recording line in earlier chunk");
+        assert!(same_demo_path(&found, &demo));
+        assert_eq!(tracker.pos, Some(bytes.len() as u64));
+
+        let _ = std::fs::remove_dir_all(&tf_dir);
+    }
+
+    #[test]
+    fn find_recording_demo_in_dirs_finds_open_active_demo_among_many_finished() {
+        use std::io::Write;
+
+        let dir = unique_temp_dir("find_rec_open");
+        for i in 0..50 {
+            write_demo_header(&dir.join(format!("finished_{i:03}.dem")), true);
+        }
+        std::fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+        std::fs::write(dir.join("too_small.dem"), b"HL2DEMO\0").unwrap();
+
+        // Keep the active demo open for writing (simulating TF2 on Windows NTFS where
+        // FindNextFileW may report stale len == 0 until the handle is closed).
+        let active_path = dir.join("active_recording.dem");
+        let mut active_file = {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .share_mode(7)
+                    .open(&active_path)
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::File::create(&active_path).unwrap()
+            }
+        };
+        let mut header = vec![0u8; 2048];
+        header[..8].copy_from_slice(b"HL2DEMO\0");
+        active_file.write_all(&header).unwrap();
+        active_file.flush().unwrap();
+
+        let found = find_recording_demo_in_dirs(&[dir.clone()], None)
+            .expect("should detect actively open recording demo");
+        assert!(same_demo_path(&found, &active_path));
+
+        drop(active_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_demo_path_handles_separators_and_windows_case() {
+        assert!(same_demo_path(
+            Path::new(r"C:\Steam\tf\demos\a.dem"),
+            Path::new(r"C:\Steam\tf\demos\a.dem")
+        ));
+        #[cfg(windows)]
+        {
+            assert!(same_demo_path(
+                Path::new(r"D:\Steam\tf\demos/match.dem"),
+                Path::new(r"d:\steam\tf\demos\MATCH.DEM")
+            ));
+            assert!(!same_demo_path(
+                Path::new(r"D:\Steam\tf\demos\a.dem"),
+                Path::new(r"D:\Steam\tf\demos\b.dem")
+            ));
+        }
+    }
+
+    #[test]
+    fn death_tracker_waits_for_complete_newline() {
+        use std::io::Write;
+
+        let dir = unique_temp_dir("death_partial");
+        let log_path = dir.join("console.log");
+        std::fs::write(&log_path, b"").unwrap();
+        let mut dt = DeathTracker::new(log_path.clone());
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(b"Enemy killed ").unwrap();
+        f.flush().unwrap();
+        assert!(!dt.check_death("Recorder"));
+
+        f.write_all(b"Recorder with sniperrifle.\n").unwrap();
+        f.flush().unwrap();
+        assert!(dt.check_death("Recorder"));
+        assert!(!dt.check_death("Recorder"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -106,8 +106,29 @@ impl RecordingDateView {
         }
     }
 
-    /// Draws the date (right-aligned, with the method in small text below). Call inside a
-    /// right-to-left layout at the end of the file name row.
+    /// Draws the file name heading on the left (wrapping onto additional lines when needed) and
+    /// the recording date + estimation method right-aligned on the right (always single-line).
+    pub fn show_filename_row(&mut self, ui: &mut egui::Ui, filename: &str, width: f32) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::right_to_left(egui::Align::TOP),
+            |ui| {
+                self.show(ui);
+                let name_width = ui.available_width().max(50.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(filename).heading()).wrap());
+                    },
+                );
+            },
+        );
+    }
+
+    /// Draws the date on a single line (right-aligned, with the single-line method in small text
+    /// below). Call inside a right-to-left layout before the file name so the date keeps its
+    /// single-line width.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
         let Some(state) = &self.state else { return };
@@ -115,22 +136,27 @@ impl RecordingDateView {
             ui.spacing_mut().item_spacing.y = 0.0;
             match state {
                 State::Pending => {
-                    ui.label(egui::RichText::new("Estimating date...").weak());
+                    ui.add(egui::Label::new(egui::RichText::new("Estimating date...").weak()).extend());
                 }
                 State::Failed(e) => {
-                    ui.label(egui::RichText::new("Date unknown").weak()).on_hover_text(e.as_str());
+                    ui.add(egui::Label::new(egui::RichText::new("Date unknown").weak()).extend())
+                        .on_hover_text(e.as_str());
                 }
                 State::Done(None) => {
-                    ui.label(egui::RichText::new("Date unknown").weak())
+                    ui.add(egui::Label::new(egui::RichText::new("Date unknown").weak()).extend())
                         .on_hover_text("The demo has no items with real item IDs (e.g. only bots or stock items).");
                 }
                 State::Done(Some(date)) => {
-                    let main = ui.label(egui::RichText::new(Self::date_text(date)).strong());
+                    let main = ui.add(
+                        egui::Label::new(egui::RichText::new(Self::date_text(date)).strong()).extend(),
+                    );
                     let mut method = Self::method_text(date).to_string();
                     if date.api_note.is_some() {
                         method.push_str(" ⚠");
                     }
-                    let sub = ui.label(egui::RichText::new(method).small().weak());
+                    let sub = ui.add(
+                        egui::Label::new(egui::RichText::new(method).small().weak()).extend(),
+                    );
                     let hover = Self::hover_text(date);
                     main.on_hover_text(&hover);
                     sub.on_hover_text(&hover);
@@ -174,5 +200,175 @@ impl RecordingDateView {
             text.push_str(note);
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_date(method: DateMethod, latest: Option<i64>, api_note: Option<&str>) -> RecordingDate {
+        RecordingDate {
+            method,
+            estimate: 1_760_000_000,
+            earliest: 1_759_900_000,
+            latest,
+            detail: "test detail".to_string(),
+            api_note: api_note.map(str::to_string),
+        }
+    }
+
+    fn collect_text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, usize, egui::Rect)> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, usize, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    out.push((text.galley.text().to_string(), text.galley.rows.len(), rect));
+                }
+                egui::epaint::Shape::Vec(vec) => {
+                    for s in vec {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_row(filename: &str, state: Option<State>, window_width: f32) -> Vec<(String, usize, egui::Rect)> {
+        let ctx = egui::Context::default();
+        let mut view = RecordingDateView::new();
+        view.state = state;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(window_width, 800.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let right_edge = ui.ctx().screen_rect().max.x - 8.0;
+                let width = (right_edge - ui.cursor().min.x).max(50.0);
+                view.show_filename_row(ui, filename, width);
+                ui.label("Doubleclick steamid to open profile");
+            });
+        });
+        collect_text_shapes(&output.shapes)
+    }
+
+    #[test]
+    fn long_filename_wraps_without_squishing_recording_date() {
+        let filename = "original_2_swap3_playerY_Hamnisu_external_76561197994760255_new.dem";
+        let date = sample_date(DateMethod::Extrapolated, None, Some("rate limited"));
+        let expected_date = RecordingDateView::date_text(&date);
+        let expected_method = format!("{} ⚠", RecordingDateView::method_text(&date));
+        let window_width = 624.0;
+
+        let texts = render_row(filename, Some(State::Done(Some(date))), window_width);
+
+        let (_, name_rows, name_rect) = texts.iter().find(|(t, _, _)| t == filename).expect("filename drawn");
+        let (_, date_rows, date_rect) = texts.iter().find(|(t, _, _)| t == &expected_date).expect("date drawn");
+        let (_, method_rows, method_rect) =
+            texts.iter().find(|(t, _, _)| t == &expected_method).expect("method drawn");
+        let (_, hint_rows, hint_rect) = texts
+            .iter()
+            .find(|(t, _, _)| t == "Doubleclick steamid to open profile")
+            .expect("hint drawn");
+
+        assert_eq!(*date_rows, 1, "recording date must stay on a single line");
+        assert_eq!(*method_rows, 1, "estimation method must stay on a single line");
+        assert_eq!(*hint_rows, 1);
+        assert!(*name_rows >= 2, "long filename should wrap onto a 2nd line, got {name_rows} row(s)");
+
+        let right_edge = window_width - 8.0;
+        assert!(name_rect.left() <= 10.0, "filename should start near left edge: {name_rect:?}");
+        assert!(date_rect.right() <= right_edge + 1.0, "date overflows right edge: {date_rect:?}");
+        assert!(method_rect.right() <= right_edge + 1.0, "method overflows right edge: {method_rect:?}");
+
+        let date_block_left = date_rect.left().min(method_rect.left());
+        assert!(
+            name_rect.right() < date_block_left,
+            "filename ({name_rect:?}) must not overlap date block (left={date_block_left})"
+        );
+
+        let row_bottom = name_rect.bottom().max(method_rect.bottom());
+        assert!(
+            hint_rect.top() - row_bottom < 20.0,
+            "unexpected vertical gap between filename row (bottom={row_bottom}) and hint (top={})",
+            hint_rect.top()
+        );
+    }
+
+    #[test]
+    fn short_filename_stays_single_line_with_right_aligned_date() {
+        let filename = "match.dem";
+        let date = sample_date(DateMethod::ItemDrop, Some(1_760_100_000), None);
+        let expected_date = RecordingDateView::date_text(&date);
+        let expected_method = RecordingDateView::method_text(&date);
+        let window_width = 624.0;
+
+        let texts = render_row(filename, Some(State::Done(Some(date))), window_width);
+
+        let (_, name_rows, name_rect) = texts.iter().find(|(t, _, _)| t == filename).expect("filename drawn");
+        let (_, date_rows, date_rect) = texts.iter().find(|(t, _, _)| t == &expected_date).expect("date drawn");
+        let (_, method_rows, method_rect) =
+            texts.iter().find(|(t, _, _)| t == expected_method).expect("method drawn");
+
+        assert_eq!(*name_rows, 1);
+        assert_eq!(*date_rows, 1);
+        assert_eq!(*method_rows, 1);
+        assert!(name_rect.left() <= 10.0, "short filename should stay left-aligned: {name_rect:?}");
+        assert!(
+            (date_rect.right() - (window_width - 8.0)).abs() <= 2.0,
+            "date should be flush right: {date_rect:?}"
+        );
+        assert!(
+            (method_rect.right() - (window_width - 8.0)).abs() <= 2.0,
+            "method should be flush right: {method_rect:?}"
+        );
+        assert!(name_rect.right() < date_rect.left().min(method_rect.left()));
+    }
+
+    #[test]
+    fn unbroken_long_filename_wraps_cleanly() {
+        let filename = "a".repeat(80) + ".dem";
+        let date = sample_date(DateMethod::TradeHold, None, None);
+        let expected_date = RecordingDateView::date_text(&date);
+        let expected_method = RecordingDateView::method_text(&date);
+
+        let texts = render_row(&filename, Some(State::Done(Some(date))), 624.0);
+
+        let (_, name_rows, name_rect) = texts.iter().find(|(t, _, _)| t == &filename).expect("filename drawn");
+        let (_, date_rows, date_rect) = texts.iter().find(|(t, _, _)| t == &expected_date).expect("date drawn");
+        let (_, method_rows, method_rect) =
+            texts.iter().find(|(t, _, _)| t == expected_method).expect("method drawn");
+
+        assert_eq!(*date_rows, 1);
+        assert_eq!(*method_rows, 1);
+        assert!(*name_rows >= 2);
+        assert!(name_rect.right() < date_rect.left().min(method_rect.left()));
+    }
+
+    #[test]
+    fn pending_and_missing_states_keep_single_line_and_wrap_filename() {
+        let filename = "original_2_swap3_playerY_Hamnisu_external_76561197994760255_new.dem";
+        let window_width = 624.0;
+
+        let texts = render_row(filename, Some(State::Pending), window_width);
+        let (_, name_rows, name_rect) = texts.iter().find(|(t, _, _)| t == filename).expect("filename drawn");
+        let (_, pending_rows, pending_rect) =
+            texts.iter().find(|(t, _, _)| t == "Estimating date...").expect("pending drawn");
+        assert_eq!(*pending_rows, 1);
+        assert!(*name_rows >= 2);
+        assert!(name_rect.right() < pending_rect.left());
+
+        let texts = render_row(filename, None, window_width);
+        let (_, name_rows, name_rect) = texts.iter().find(|(t, _, _)| t == filename).expect("filename drawn");
+        assert!(*name_rows >= 2);
+        assert!(name_rect.left() <= 10.0);
+        assert!(name_rect.right() <= window_width - 8.0 + 1.0);
     }
 }

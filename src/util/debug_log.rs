@@ -1,9 +1,4 @@
-//! Opt-in debug log, turned on by launching the GUI with `--debug`.
-//!
-//! Without the flag nothing is written anywhere: `debug_log!` only checks an atomic flag. With it,
-//! every launch truncates the log file and writes timestamped lines from all threads, flushed
-//! right away so the log survives a crash or a killed process.
-
+//! One diagnostic log per GUI launch. Active diagnostics still require --debug.
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +7,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 pub const DEBUG_FLAG: &str = "--debug";
-pub const LOG_FILE_NAME: &str = "demo_analysis_debug.log";
+const PREFIX: &str = "demo_analysis_debug_";
+const KEEP: usize = 10;
+static DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
+pub fn diagnostics_enabled() -> bool {
+    DIAGNOSTICS.load(Ordering::Relaxed)
+}
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -30,32 +30,58 @@ pub fn path() -> Option<&'static Path> {
     PATH.get().map(|p| p.as_path())
 }
 
-/// Turns debug logging on. The log goes next to the executable or, when that folder cannot be
-/// written (e.g. Program Files), into the temp folder. An existing log is overwritten.
-pub fn init() -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        candidates.push(dir.join(LOG_FILE_NAME));
-    }
-    candidates.push(std::env::temp_dir().join(LOG_FILE_NAME));
-
-    let mut errors = Vec::new();
-    for candidate in candidates {
-        match File::create(&candidate) {
-            Ok(file) => {
-                *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
-                let _ = PATH.set(candidate.clone());
-                START.get_or_init(Instant::now);
-                ENABLED.store(true, Ordering::Relaxed);
-                if !errors.is_empty() {
-                    write(format_args!("Could not create the log at: {}", errors.join("; ")));
-                }
-                return Ok(candidate);
+fn create_log(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    std::fs::create_dir_all(dir)?;
+    let now = chrono::Utc::now().format("%Y%m%d_%H%M%S_%9f").to_string();
+    let (path, file) = (0..)
+        .find_map(|i| {
+            let path = dir.join(format!("{PREFIX}{now}_{}_{i:04}.log", std::process::id()));
+            match File::create_new(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                result => Some(result.map(|file| (path, file))),
             }
-            Err(e) => errors.push(format!("{} ({e})", candidate.display())),
+        })
+        .unwrap()?;
+    let mut previous = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(stamp) = name
+            .strip_prefix(PREFIX)
+            .and_then(|s| s.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        let parts: Vec<_> = stamp.split('_').collect();
+        if parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 6
+            && parts[2].len() == 9
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && entry.path() != path
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            previous.push(entry.path());
         }
     }
-    Err(errors.join("; "))
+    previous.sort_unstable_by(|a, b| b.cmp(a));
+    for old in previous.into_iter().skip(KEEP - 1) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok((path, file))
+}
+
+pub fn init(dir: &Path, diagnostics: bool) -> Result<PathBuf, String> {
+    let (path, file) =
+        create_log(dir).map_err(|e| format!("Cannot create a log in {}: {e}", dir.display()))?;
+    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+    let _ = PATH.set(path.clone());
+    let _ = START.set(Instant::now());
+    DIAGNOSTICS.store(diagnostics, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
+    Ok(path)
 }
 
 /// Writes one line; use `debug_log!` instead, which skips the formatting when logging is off.
@@ -74,7 +100,7 @@ pub fn write(args: std::fmt::Arguments) {
     }
 }
 
-/// Writes a line to the debug log when the program was started with `--debug`.
+/// Writes a line if the GUI log is open.
 #[macro_export]
 macro_rules! debug_log {
     ($($arg:tt)*) => {
@@ -82,4 +108,26 @@ macro_rules! debug_log {
             $crate::util::debug_log::write(format_args!($($arg)*));
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keeps_ten_newest_session_logs_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "tf2da_logs_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        let mut paths = Vec::new();
+        for _ in 0..13 {
+            let (path, _) = super::create_log(&dir).unwrap();
+            paths.push(path);
+            std::fs::write(dir.join("demo_analysis_debug_custom.log"), "keep").unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 11);
+        assert!(paths[..3].iter().all(|p| !p.exists()));
+        assert!(paths[3..].iter().all(|p| p.exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -771,12 +771,19 @@ fn resolve_tf2_demos_dir(tf_dir: std::path::PathBuf) -> std::path::PathBuf {
 
 /// Manual TF2 folder override (set from the GUI); takes priority over `TF2_DIR` and auto-detection.
 static TF2_DIR_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+static TF2_DIR_OVERRIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever `set_tf2_dir_override` is called, so caches can invalidate immediately.
+pub fn tf2_dir_override_generation() -> u64 {
+    TF2_DIR_OVERRIDE_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Sets (or clears, with `None`/empty) the manual TF2 folder override.
 pub fn set_tf2_dir_override(dir: Option<std::path::PathBuf>) {
     let dir = dir.filter(|p| !p.as_os_str().is_empty());
     if let Ok(mut guard) = TF2_DIR_OVERRIDE.lock() {
         *guard = dir;
+        TF2_DIR_OVERRIDE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 

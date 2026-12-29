@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use steamid_ng::SteamID;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Parameter {
     Float(f32),
     Int(i32),

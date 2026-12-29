@@ -11,14 +11,15 @@ use analysis_template::{
         algorithm::{analyse_bytes_with_settings_and_threads, analyse_with_settings, get_algorithms, is_experimental_algorithm_name, CheatAlgorithm, Detection},
         general_settings::{format_hex_rgb, parse_hex_rgb, ColorSettings, GeneralSettings, ThreadLimitSettings, UiScaleSettings},
         live_scan::LiveRescan,
-        parameters::{strip_session_only_parameters, Parameter, Parameters},
+        gui_config::{self, Loaded, Profile, Profiles, Storage},
+        parameters::{Config, Parameter, Parameters},
     },
 };
 #[cfg(feature = "rcon")]
 use analysis_template::lib::live_scan::LiveScanGate;
 #[cfg(feature = "rcon")]
 use analysis_template::rcon::{
-    ensure_vote_algorithm, vote_notifier::VOTE_ALGORITHM, RealTimeScanConfig, RealTimeScanEvent, RealTimeScanner,
+    ensure_vote_algorithm, vote_notifier::VOTE_ALGORITHM, RealTimeScanConfig, RealTimeScanEvent, RealTimeScanner, LiveSettings,
 };
 #[cfg(feature = "tf2bd")]
 use analysis_template::{tf2bd::Tf2bdSettings, tf2bd_view::Tf2bdUi};
@@ -40,54 +41,33 @@ use steamid_ng::SteamID;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
-    #[cfg(algo_cost_learning)]
-    let (log_file, log_file_clone) = {
-        let mut log_path = std::env::current_exe().unwrap_or_default();
-        log_path.pop();
-        let file = log_path.join("gui_debug.log");
-        let _ = std::fs::write(&file, "main started\n");
-        (Some(file.clone()), Some(file))
-    };
-    #[cfg(not(algo_cost_learning))]
-    let (log_file, log_file_clone): (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
+    if let Err(message) = run_gui() {
+        debug_log!("Startup failed: {message}");
+        rfd::MessageDialog::new().set_title("Demo Analysis").set_description(&message)
+            .set_level(rfd::MessageLevel::Error).show();
+    }
+}
 
-    // `--debug`: write a debug log (overwritten on every launch); nothing is written without it
-    let debug_log_path = if std::env::args().skip(1).any(|a| a == debug_log::DEBUG_FLAG) {
-        match debug_log::init() {
-            Ok(path) => {
-                analysis_template::util::diagnostics::log_environment();
-                debug_log!("Debug log file: {}", path.display());
-                debug_log!("params.json: {} (exists: {})", Gui::params_path().display(), Gui::params_path().is_file());
-                Some(path)
-            }
-            Err(e) => {
-                eprintln!("Could not create the debug log: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    std::panic::set_hook({
-        let log_file = log_file.clone();
-        Box::new(move |info| {
-            eprintln!("GUI PANIC: {:?}", info);
-            debug_log!("PANIC: {info}
-{}", std::backtrace::Backtrace::force_capture());
-            if let Some(ref file) = log_file {
-                let _ = std::fs::write(file, format!("PANIC: {:#?}\n", info));
-            }
-            let _ = std::fs::write("gui_panic.log", format!("{:#?}\n", info));
-        })
-    });
+fn run_gui() -> Result<(), String> {
+    let storage = Storage::discover()?;
+    analysis_template::lib::algorithm_costs::use_gui_cache(storage.root.join("cache"));
+    let diagnostics = std::env::args_os().skip(1).any(|a| a == debug_log::DEBUG_FLAG);
+    let log_result = debug_log::init(&storage.logs(), diagnostics);
+    analysis_template::util::diagnostics::log_environment();
+    debug_log!("Settings folder: {}", storage.root.display());
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("GUI PANIC: {info}");
+        debug_log!("PANIC: {info}\n{}", std::backtrace::Backtrace::force_capture());
+    }));
+    let mut loaded = storage.load()?;
+    if let Err(e) = log_result { loaded.notices.push(e); }
 
     println!("Initializing eframe...");
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/app_icon.png"))
         .ok();
 
     // The window is created before egui's zoom factor is set, so its size is given already scaled
-    let startup_scale = Gui::load_ui_scale_percent() as f32 / 100.0;
+    let startup_scale = UiScaleSettings::from_config(&loaded.profiles.base).percent as f32 / 100.0;
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([BASE_WINDOW_SIZE.x * startup_scale, BASE_WINDOW_SIZE.y * startup_scale])
         .with_min_inner_size([BASE_WINDOW_SIZE.x * startup_scale, BASE_WINDOW_SIZE.y * startup_scale])
@@ -101,7 +81,7 @@ fn main() {
         viewport,
         ..Default::default()
     };
-    let title = match &debug_log_path {
+    let title = match debug_log::path().filter(|_| diagnostics) {
         Some(path) => format!("Demo Analysis [debug mode, log: {}]", path.display()),
         None => "Demo Analysis".to_string(),
     };
@@ -110,33 +90,18 @@ fn main() {
         options,
         Box::new(move |cc| {
             install_fallback_fonts(&cc.egui_ctx);
-            if let Some(ref file) = log_file_clone {
-                let _ = std::fs::write(file, "creating Gui::new()\n");
-            }
-            println!("Calling Gui::new()...");
-            let gui = Gui::new();
+            let gui = Gui::new(storage, loaded);
             debug_log!("GUI created");
-            if debug_log::enabled() {
+            if debug_log::diagnostics_enabled() {
                 gui.start_debug_diagnostics();
             }
             gui.start_update_check(cc.egui_ctx.clone());
             cc.egui_ctx.set_zoom_factor(gui.applied_ui_scale as f32 / 100.0);
-            if let Some(ref file) = log_file_clone {
-                let _ = std::fs::write(file, "Gui::new() created successfully\n");
-            }
-            println!("Gui::new() finished");
             Ok(Box::new(gui))
         }),
     );
     debug_log!("GUI closed ({})", if res.is_ok() { "ok" } else { "error" });
-    if let Err(e) = res {
-        eprintln!("GUI eframe error: {:#?}", e);
-        debug_log!("eframe error: {e:#?}");
-        if let Some(ref file) = log_file {
-            let _ = std::fs::write(file, format!("eframe error: {:#?}\n", e));
-        }
-        let _ = std::fs::write("gui_error.log", format!("{:#?}\n", e));
-    }
+    res.map_err(|e| format!("Failed to start the GUI: {e}"))
 }
 
 /// Player names can contain any Unicode (CJK, Cyrillic, Thai, Arabic, emoji, symbols...), but egui's bundled
@@ -469,6 +434,7 @@ struct BulkScanProgress {
     error: std::sync::Mutex<Option<String>>,
     /// "demo: reason" for every demo that could not be analysed or moved.
     failures: std::sync::Mutex<Vec<String>>,
+    report: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 /// Everything a bulk scan needs, copied from the GUI when it starts.
@@ -641,20 +607,14 @@ fn analyse_bulk_scan_demo(
     }
 }
 
-/// Writes the flagged demos of a bulk scan without moving to `bulk_scan_flagged_<date>.txt` next to
-/// the analyser. The header holds the scan date, the enabled algorithms and the demo folder;
-/// every following line is "<demo name> - <flag count>". Returns the written path.
+/// Store user-facing reports alongside the scanned demos.
 fn write_flagged_report(
     job: &BulkScanJob,
     flagged: &[(String, usize)],
     scan_start: chrono::DateTime<chrono::Local>,
     cancelled: bool,
 ) -> Result<std::path::PathBuf, String> {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .ok_or_else(|| "cannot locate the analyser's directory".to_string())?;
-    let path = dir.join(format!("bulk_scan_flagged_{}.txt", scan_start.format("%Y-%m-%d_%H-%M-%S")));
+    let path = job.dir.join(format!("bulk_scan_flagged_{}.txt", scan_start.format("%Y-%m-%d_%H-%M-%S%.3f")));
     let algorithms = job
         .algos
         .iter()
@@ -684,6 +644,9 @@ fn write_flagged_report(
 fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, ctx: egui::Context) {
     use std::sync::atomic::Ordering;
     let finish = |error: Option<String>| {
+        debug_log!("Bulk scan finished: {} completed, {} flagged, {} failed, error={error:?}",
+            progress.done.load(Ordering::Relaxed), progress.flagged.load(Ordering::Relaxed),
+            progress.failed.load(Ordering::Relaxed));
         if let Some(e) = error {
             *progress.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
         }
@@ -846,13 +809,14 @@ fn run_bulk_scan(job: BulkScanJob, progress: std::sync::Arc<BulkScanProgress>, c
         analysis_template::CANCEL_ANALYSIS.store(false, Ordering::Relaxed);
     }
     if !job.move_demos {
-        if let Err(e) = write_flagged_report(&job, &flagged_demos, scan_start, cancelled) {
-            progress
-                .failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(format!("flagged demo list: {e}"));
-            progress.failed.fetch_add(1, Ordering::Relaxed);
+        match write_flagged_report(&job, &flagged_demos, scan_start, cancelled) {
+            Ok(path) => *progress.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
+            Err(e) => {
+                debug_log!("Failed to write bulk report: {e}");
+                progress.failures.lock().unwrap_or_else(|e| e.into_inner())
+                    .push(format!("flagged demo list: {e}"));
+                progress.failed.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     finish(None);
@@ -1101,9 +1065,6 @@ fn custom_visuals(text: egui::Color32, bg: egui::Color32, selected: egui::Color3
     v
 }
 
-/// Serialized parameters per algorithm/section, as written to params.json.
-type SettingsSnapshot = HashMap<String, HashMap<String, serde_json::Value>>;
-
 /// Normalizes session-only player identifier parameters (`recorder_id`, `target_player`) to
 /// strings, matching how the parameters UI stores and edits them.
 fn normalize_algo_param(key: &str, value: Parameter) -> Parameter {
@@ -1209,8 +1170,14 @@ fn fetch_available_update() -> Option<AvailableUpdate> {
 }
 
 struct Gui {
-    algos: HashMap<String, bool>,
-    params: HashMap<String, Parameters>,
+    storage: Storage,
+    profiles: Profiles,
+    saved: Profiles,
+    initial_save_pending: bool,
+    editing: Profile,
+    confirm_reset: Option<Profile>,
+    imported: bool,
+    notices: Vec<String>,
     default_algo_params: HashMap<String, Parameters>,
     algo_tooltips: HashMap<String, &'static str>,
     file: Option<std::path::PathBuf>,
@@ -1247,8 +1214,6 @@ struct Gui {
     param_search: String,
     /// Algorithm whose parameters the cogwheel asked to scroll to
     scroll_to_algo: Option<String>,
-    /// Parameters and algorithm states as last saved, to highlight unsaved changes.
-    saved_state: std::cell::RefCell<SettingsSnapshot>,
     show_exit_prompt: bool,
     allow_close: bool,
 
@@ -1262,9 +1227,7 @@ struct Gui {
     #[cfg(feature = "rcon")]
     rt_config: std::sync::Arc<std::sync::Mutex<RealTimeScanConfig>>,
     #[cfg(feature = "rcon")]
-    rt_algos: std::sync::Arc<std::sync::Mutex<HashMap<String, bool>>>,
-    #[cfg(feature = "rcon")]
-    rt_params: std::sync::Arc<std::sync::Mutex<HashMap<String, Parameters>>>,
+    rt_settings: std::sync::Arc<std::sync::Mutex<LiveSettings>>,
     #[cfg(feature = "rcon")]
     rt_reported_ids: std::sync::Arc<std::sync::Mutex<HashSet<u64>>>,
     /// Players announced in party chat when seen on the server (TF2BD notifications).
@@ -1278,7 +1241,7 @@ struct Gui {
     rt_gate: std::sync::Arc<LiveScanGate>,
     /// The running analysis is such a rescan.
     #[cfg(feature = "rcon")]
-    live_rescan_running: bool,
+    live_rescan_revision: Option<u64>,
     /// Live scans that started before the last rescan finished are outdated by it and ignored.
     #[cfg(feature = "rcon")]
     rt_min_scan_epoch: u64,
@@ -1353,7 +1316,7 @@ impl Gui {
     /// thread, so a slow drive or network folder does not hold the window up.
     fn start_debug_diagnostics(&self) {
         #[cfg(feature = "rcon")]
-        let password = match self.params.get("rcon").and_then(|p| p.get("password")) {
+        let password = match self.profiles.base.get("rcon").and_then(|p| p.get("password")) {
             Some(Parameter::String(s)) => Some(s.clone()),
             _ => None,
         };
@@ -1362,8 +1325,8 @@ impl Gui {
         #[cfg(feature = "rcon")]
         debug_log!(
             "RCON settings: live scanning={}, port={:?}",
-            matches!(self.params.get("rcon").and_then(|p| p.get("real_time_scanning")), Some(Parameter::Bool(true))),
-            self.params.get("rcon").and_then(|p| p.get("port")),
+            matches!(self.profiles.base.get("rcon").and_then(|p| p.get("real_time_scanning")), Some(Parameter::Bool(true))),
+            self.profiles.base.get("rcon").and_then(|p| p.get("port")),
         );
         #[cfg(not(feature = "rcon"))]
         debug_log!("RCON / live scanning: not part of this build");
@@ -1373,32 +1336,8 @@ impl Gui {
         });
     }
 
-    fn params_path() -> std::path::PathBuf {
-        if let Ok(mut exe_path) = std::env::current_exe() {
-            exe_path.pop();
-            let p = exe_path.join("params.json");
-            return p;
-        }
-        std::path::PathBuf::from("params.json")
-    }
-
-    fn reported_ids_path() -> std::path::PathBuf {
-        if let Ok(mut exe_path) = std::env::current_exe() {
-            exe_path.pop();
-            let p = exe_path.join("reported_ids.txt");
-            return p;
-        }
-        std::path::PathBuf::from("reported_ids.txt")
-    }
-
-    fn recent_files_path() -> std::path::PathBuf {
-        let mut path = Self::params_path();
-        path.set_file_name("recent_demos.txt");
-        path
-    }
-
-    fn load_recent_files() -> Vec<std::path::PathBuf> {
-        std::fs::read_to_string(Self::recent_files_path())
+    fn load_recent_files(storage: &Storage) -> Vec<std::path::PathBuf> {
+        std::fs::read_to_string(storage.recent())
             .map(|content| {
                 content
                     .lines()
@@ -1416,111 +1355,64 @@ impl Gui {
         self.recent_files.retain(|p| p != path);
         self.recent_files.insert(0, path.to_path_buf());
         self.recent_files.truncate(MAX_RECENT_FILES);
-        let content = self.recent_files.iter().map(|p| p.to_string_lossy()).join("
-");
-        let _ = std::fs::write(Self::recent_files_path(), content);
+        let content = self.recent_files.iter().map(|p| p.to_string_lossy()).join("\n");
+        if let Err(e) = gui_config::atomic_write(&self.storage.recent(), content.as_bytes()) {
+            debug_log!("{e}");
+        }
     }
 
-    /// The parameters (with the algorithm enabled states merged in) as they are saved to params.json.
-    fn snapshot_data(&self) -> SettingsSnapshot {
-        let mut save_data = self.params.clone();
-        for (algo_name, &enabled) in &self.algos {
-            let p = save_data.entry(algo_name.clone()).or_default();
-            p.insert("enabled".to_string(), Parameter::Bool(enabled));
-        }
-        strip_session_only_parameters(&mut save_data);
-        save_data
-            .into_iter()
-            .map(|(section, params)| {
-                let values = params
-                    .into_iter()
-                    .map(|(key, value)| (key, serde_json::to_value(&value).unwrap_or(serde_json::Value::Null)))
-                    .collect();
-                (section, values)
-            })
-            .collect()
+    fn has_unsaved(&self) -> bool {
+        self.initial_save_pending || [Profile::Default, Profile::Bulk, Profile::Live].into_iter()
+            .any(|p| !self.profiles.changes(&self.saved, p).is_empty())
     }
 
-    /// (section, key) of every setting that differs from what was last saved.
-    fn unsaved_settings(&self) -> HashSet<(String, String)> {
-        let current = self.snapshot_data();
-        let saved = self.saved_state.borrow();
-        let mut dirty = HashSet::new();
-        for (section, values) in &current {
-            for (key, value) in values {
-                if saved.get(section).and_then(|s| s.get(key)) != Some(value) {
-                    dirty.insert((section.clone(), key.clone()));
-                }
-            }
+    fn save_params(&mut self) -> bool {
+        if let Err(e) = self.storage.save(&self.profiles) {
+            self.notice(e);
+            return false;
         }
-        dirty
-    }
-
-    fn save_params(&self) {
-        let path = Self::params_path();
-        let mut save_data = self.params.clone();
-        for (algo_name, &enabled) in &self.algos {
-            let p = save_data.entry(algo_name.clone()).or_default();
-            p.insert("enabled".to_string(), Parameter::Bool(enabled));
-        }
-        *self.saved_state.borrow_mut() = self.snapshot_data();
-
-        // Preserve any algorithm entries from the existing params.json that this build
-        // doesn't know about (e.g. experimental algorithms when running the stable build).
-        // We read the file first and keep keys that aren't present in `save_data`.
-        let existing_data = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| std::fs::read_to_string("params.json").ok());
-        if let Some(existing) = existing_data {
-            if let Ok(existing_params) = serde_json::from_str::<HashMap<String, Parameters>>(&existing) {
-                for (algo_name, algo_params) in existing_params {
-                    save_data.entry(algo_name).or_insert(algo_params);
-                }
-            }
-        }
-        strip_session_only_parameters(&mut save_data);
-
-        if let Ok(json_data) = serde_json::to_vec_pretty(&save_data) {
-            let _ = std::fs::write(&path, &json_data);
-            if path != std::path::Path::new("params.json") {
-                let _ = std::fs::write("params.json", &json_data);
-            }
-        }
+        self.saved = self.profiles.clone();
+        self.initial_save_pending = false;
         #[cfg(feature = "rcon")]
         self.sync_real_time_scanning();
+        debug_log!("Saved settings and scan profiles");
+        true
     }
 
-    /// Saves one section of the settings to params.json, leaving the other sections as they were
-    /// last saved (unsaved changes elsewhere stay unsaved).
-    #[cfg_attr(not(feature = "tf2bd"), allow(dead_code))]
-    fn save_section(&self, section: &str) {
-        let path = Self::params_path();
-        let existing = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| std::fs::read_to_string("params.json").ok())
-            .and_then(|data| serde_json::from_str::<HashMap<String, Parameters>>(&data).ok());
-        let (Some(mut save_data), Some(params)) = (existing, self.params.get(section)) else {
-            self.save_params();
+    fn notice(&mut self, message: String) {
+        debug_log!("{message}");
+        if !self.notices.contains(&message) { self.notices.push(message); }
+    }
+
+    fn open_settings(&mut self) {
+        if let Err(e) = opener::open(&self.storage.root) {
+            self.notice(format!("Cannot open {}: {e}", self.storage.root.display()));
+        }
+    }
+
+    /// Immediate controls must not persist another profile or unrelated draft settings.
+    #[cfg(any(feature = "rcon",feature = "tf2bd"))]
+    fn save_section(&mut self, section: &str) {
+        if self.initial_save_pending {
+            #[cfg(feature = "rcon")]
+            if section == "rcon" { self.sync_real_time_scanning(); }
             return;
-        };
-        save_data.insert(section.to_string(), params.clone());
-        strip_session_only_parameters(&mut save_data);
-        if let Ok(json_data) = serde_json::to_vec_pretty(&save_data) {
-            let _ = std::fs::write(&path, &json_data);
-            if path != std::path::Path::new("params.json") {
-                let _ = std::fs::write("params.json", &json_data);
-            }
         }
-        if let Some(values) = self.snapshot_data().remove(section) {
-            self.saved_state.borrow_mut().insert(section.to_string(), values);
+        let mut next = self.saved.base.clone();
+        next.insert(section.to_owned(), self.profiles.base[section].clone());
+        match self.storage.save_shared(&next) {
+            Ok(()) => self.saved.base = next,
+            Err(e) => self.notice(e),
         }
+        #[cfg(feature = "rcon")]
+        if section == "rcon" { self.sync_real_time_scanning(); }
     }
 
     /// Applies the TF2BD settings and notifications changed in its UI.
     #[cfg(feature = "tf2bd")]
     fn sync_tf2bd(&mut self) {
         if let Some(params) = self.tf2bd.take_settings_changed() {
-            self.params.insert(Tf2bdSettings::SECTION.to_string(), params);
+            self.profiles.base.insert(Tf2bdSettings::SECTION.to_string(), params);
             self.save_section(Tf2bdSettings::SECTION);
         }
         #[cfg(feature = "rcon")]
@@ -1540,48 +1432,47 @@ impl Gui {
     }
 
     #[cfg(feature = "rcon")]
-    fn sync_real_time_scanning(&self) {
-        let rt_scan_enabled = match self.params.get("rcon").and_then(|p| p.get("real_time_scanning")) {
+    fn sync_real_time_scanning(&mut self) {
+        let rt_scan_enabled = match self.profiles.base.get("rcon").and_then(|p| p.get("real_time_scanning")) {
             Some(Parameter::Bool(b)) => *b,
             _ => false,
         };
-        self.rt_enabled.store(rt_scan_enabled, std::sync::atomic::Ordering::Relaxed);
 
-        let scan_on_death = match self.params.get("rcon").and_then(|p| p.get("scan_on_death")) {
+        let scan_on_death = match self.profiles.base.get("rcon").and_then(|p| p.get("scan_on_death")) {
             Some(Parameter::Bool(b)) => *b,
             _ => true,
         };
-        let scan_periodic_too = match self.params.get("rcon").and_then(|p| p.get("scan_periodic_too")) {
+        let scan_periodic_too = match self.profiles.base.get("rcon").and_then(|p| p.get("scan_periodic_too")) {
             Some(Parameter::Bool(b)) => *b,
             _ => false,
         };
-        let scan_interval = match self.params.get("rcon").and_then(|p| p.get("scan_interval_seconds")) {
+        let scan_interval = match self.profiles.base.get("rcon").and_then(|p| p.get("scan_interval_seconds")) {
             Some(Parameter::Int(i)) => (*i).max(5) as u64,
             _ => analysis_template::lib::live_scan::DEFAULT_LIVE_SCAN_INTERVAL_SECONDS,
         };
-        let port = match self.params.get("rcon").and_then(|p| p.get("port")) {
+        let port = match self.profiles.base.get("rcon").and_then(|p| p.get("port")) {
             Some(Parameter::Int(i)) => *i,
             _ => 27015,
         };
-        let password = match self.params.get("rcon").and_then(|p| p.get("password")) {
+        let password = match self.profiles.base.get("rcon").and_then(|p| p.get("password")) {
             Some(Parameter::String(s)) => s.clone(),
             _ => String::new(),
         };
 
-        let party_chat_alerts = match self.params.get("rcon").and_then(|p| p.get("party_chat_alerts")) {
+        let party_chat_alerts = match self.profiles.base.get("rcon").and_then(|p| p.get("party_chat_alerts")) {
             Some(Parameter::Bool(b)) => *b,
             _ => true,
         };
-        let warn_marked_cheaters = match self.params.get("rcon").and_then(|p| p.get("warn_marked_cheaters")) {
+        let warn_marked_cheaters = match self.profiles.base.get("rcon").and_then(|p| p.get("warn_marked_cheaters")) {
             Some(Parameter::Bool(b)) => *b,
             _ => true,
         };
 
-        let vote_notifications = match self.params.get("rcon").and_then(|p| p.get("vote_notifications")) {
+        let vote_notifications = match self.profiles.base.get("rcon").and_then(|p| p.get("vote_notifications")) {
             Some(Parameter::Bool(b)) => *b,
             _ => false,
         };
-        let ignore_recorder = match self.params.get("rcon").and_then(|p| p.get("ignore_recorder")) {
+        let ignore_recorder = match self.profiles.base.get("rcon").and_then(|p| p.get("ignore_recorder")) {
             Some(Parameter::Bool(b)) => *b,
             _ => true,
         };
@@ -1597,18 +1488,35 @@ impl Gui {
             cfg.scan_interval_seconds = scan_interval;
             cfg.party_chat_alerts = party_chat_alerts;
         }
-        if let Ok(mut a) = self.rt_algos.lock() {
-            *a = self.algos.clone();
+        let params = self.saved.resolve(Profile::Live);
+        let algos = gui_config::enabled(&params, &self.default_algo_params);
+        let changed = {
+            let mut live = self.rt_settings.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = live.revision;
+            live.update(algos, params);
+            previous != live.revision
+        };
+        if changed && rt_scan_enabled {
+            self.detections.clear();
+            self.analyser = None;
+            self.selected_player = None;
+            self.selected_detection = None;
+            self.rt_status_message = Some("Settings saved. Next live scan will rescan the full demo.".into());
         }
-        if let Ok(mut p) = self.rt_params.lock() {
-            *p = self.params.clone();
-        }
+        self.rt_enabled.store(rt_scan_enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn live_active(&self) -> bool {
+        #[cfg(feature = "rcon")]
+        return self.rt_enabled.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "rcon"))]
+        false
     }
 
     #[cfg(feature = "rcon")]
     fn trigger_rcon_auto_setup(&mut self, allow_while_steam_running: bool) {
         if let Some(Parameter::String(dir)) = self
-            .params
+            .profiles.base
             .get("general_settings")
             .and_then(|g| g.get(Self::TF2_DIR_KEY))
         {
@@ -1617,7 +1525,7 @@ impl Gui {
             ));
         }
 
-        let rcon_map = self.params.get("rcon");
+        let rcon_map = self.profiles.base.get("rcon");
         let port = match rcon_map.and_then(|p| p.get("port")) {
             Some(Parameter::Int(p)) => *p,
             _ => 27015,
@@ -1639,13 +1547,13 @@ impl Gui {
 
         match analysis_template::rcon::setup::run_auto_setup(&password, port, steam_running) {
             Ok(report) => {
-                let rcon_params = self.params.entry("rcon".to_string()).or_default();
+                let rcon_params = self.profiles.base.entry("rcon".to_string()).or_default();
                 rcon_params.insert("port".to_string(), Parameter::Int(port));
                 rcon_params.insert(
                     "password".to_string(),
                     Parameter::String(report.password.clone()),
                 );
-                self.save_params();
+                self.save_section("rcon");
                 let summary = report.summary();
                 debug_log!("[RCON Setup] {summary}");
                 self.rcon_setup_feedback = Some(if report.has_warning() {
@@ -1661,95 +1569,23 @@ impl Gui {
         }
     }
 
-    pub fn new() -> Self {
-        let mut params: HashMap<String, Parameters> = HashMap::new();
-        let mut algo_tooltips: HashMap<String, &'static str> = HashMap::new();
-        for mut a in get_algorithms().drain(..) {
+    fn new(storage: Storage, loaded: Loaded) -> Self {
+        let Loaded {mut profiles, mut imported, initialize, mut notices} = loaded;
+        let mut algo_tooltips = HashMap::new();
+        let mut default_algo_params = Config::new();
+        for mut a in get_algorithms() {
+            let name = a.algorithm_name().to_owned();
             let tip = a.tooltip();
-            if !tip.is_empty() {
-                algo_tooltips.insert(a.algorithm_name().to_string(), tip);
-            }
-            if a.params().is_some() {
-                params.insert(a.algorithm_name().to_string(), a.params().cloned().unwrap());
-            }
+            if !tip.is_empty() { algo_tooltips.insert(name.clone(), tip); }
+            let enabled = a.default_enabled();
+            let mut values: Parameters = a.params().cloned().unwrap_or_default().into_iter()
+                .map(|(k,v)| {let v = normalize_algo_param(&k,v); (k,v)}).collect();
+            values.insert("enabled".into(), Parameter::Bool(enabled));
+            default_algo_params.insert(name, values);
         }
-        let default_algo_params: HashMap<String, Parameters> = params
-            .iter()
-            .map(|(algo, algo_params)| {
-                let normalized = algo_params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), normalize_algo_param(k, v.clone())))
-                    .collect();
-                (algo.clone(), normalized)
-            })
-            .collect();
-
-        let params_path = Self::params_path();
-        let data_opt = std::fs::read_to_string(&params_path)
-            .ok()
-            .or_else(|| std::fs::read_to_string("params.json").ok());
-
-        if let Some(data) = data_opt {
-            if let Ok(mut saved_params) = serde_json::from_str::<HashMap<String, Parameters>>(&data) {
-                // Overrides saved by older builds must not survive a restart
-                strip_session_only_parameters(&mut saved_params);
-                for saved_algo in saved_params {
-                    if let Some(algo) = params.get_mut(&saved_algo.0) {
-                        for saved_param in saved_algo.1 {
-                            if let Some(param) = algo.get_mut(saved_param.0.as_str()) {
-                                match (&*param, saved_param.1) {
-                                    (Parameter::String(_), Parameter::Int(i)) => {
-                                        *param = Parameter::String(if i <= 0 { String::new() } else { i.to_string() });
-                                    }
-                                    (Parameter::String(_), Parameter::UInt(u)) => {
-                                        *param = Parameter::String(if u == 0 { String::new() } else { u.to_string() });
-                                    }
-                                    (Parameter::String(_), Parameter::String(s)) => {
-                                        *param = Parameter::String(s);
-                                    }
-                                    (Parameter::UInt(_), Parameter::Int(i)) if i >= 0 => {
-                                        *param = Parameter::UInt(i as u64);
-                                    }
-                                    (Parameter::UInt(_), Parameter::UInt(u)) => {
-                                        *param = Parameter::UInt(u);
-                                    }
-                                    (Parameter::UInt(_), Parameter::String(s)) => {
-                                        if let Ok(u) = u64::try_from(&Parameter::String(s)) {
-                                            *param = Parameter::UInt(u);
-                                        }
-                                    }
-                                    (_, s) => {
-                                        *param = s;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        params.insert(saved_algo.0, saved_algo.1);
-                    }
-                }
-            }
-        } else {
-            // If params.json did not exist, generate it now!
-            let mut save_data = params.clone();
-            strip_session_only_parameters(&mut save_data);
-            if let Ok(json_data) = serde_json::to_vec_pretty(&save_data) {
-                let _ = std::fs::write(&params_path, &json_data);
-                if params_path != std::path::Path::new("params.json") {
-                    let _ = std::fs::write("params.json", &json_data);
-                }
-            }
-        }
-
-        for algo_name in default_algo_params.keys() {
-            if let Some(algo_params) = params.get_mut(algo_name) {
-                for key in ["recorder_id", "target_player"] {
-                    if let Some(val) = algo_params.get_mut(key) {
-                        *val = normalize_algo_param(key, val.clone());
-                    }
-                }
-            }
-        }
+        profiles.prepare(&default_algo_params);
+        profiles.prepare(&Config::from([("general_settings".into(),GeneralSettings::default().to_parameters())]));
+        let params = &mut profiles.base;
 
         // Fill in any general settings keys missing from an older params.json
         let gen_params = params.entry("general_settings".to_string()).or_default();
@@ -1804,27 +1640,12 @@ impl Gui {
             analysis_template::util::helpers::set_tf2_dir_override(Some(std::path::PathBuf::from(s.as_str())));
         }
 
-        let algos =HashMap::from_iter(
-            get_algorithms()
-                .into_iter()
-                .map(|mut a| {
-                    let name = a.algorithm_name().to_string();
-                    let enabled = params
-                        .get(&name)
-                        .and_then(|p| match p.get("enabled") {
-                            Some(Parameter::Bool(b)) => Some(*b),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| a.default_enabled());
-                    (name, enabled)
-                }),
-        );
         let (send, recv) = std::sync::mpsc::channel();
 
         // Load initially known reported cheater IDs from local file if available
-        let reported_path = Self::reported_ids_path();
+        let reported_path = storage.reported();
         let mut initial_reported_ids = HashSet::new();
-        if let Ok(content) = std::fs::read_to_string(&reported_path).or_else(|_| std::fs::read_to_string("reported_ids.txt")) {
+        if let Ok(content) = std::fs::read_to_string(&reported_path) {
             for line in content.lines() {
                 if let Ok(id) = line.trim().parse::<u64>() {
                     initial_reported_ids.insert(id);
@@ -1839,21 +1660,22 @@ impl Gui {
             const URL: &str = "https://raw.githubusercontent.com/Nocrex/Tom/refs/heads/main/reported_ids.txt";
             if let Ok(resp) = ureq::get(URL).timeout(std::time::Duration::from_secs(10)).call() {
                 if let Ok(body) = resp.into_string() {
-                    let _ = std::fs::write(&thread_reported_path, &body);
-                    if thread_reported_path != std::path::Path::new("reported_ids.txt") {
-                        let _ = std::fs::write("reported_ids.txt", &body);
-                    }
                     let mut ids = HashSet::new();
                     for line in body.lines() {
                         if let Ok(id) = line.trim().parse::<u64>() {
                             ids.insert(id);
                         }
                     }
-                    let _ = reported_send.send(ids);
+                    if !ids.is_empty() {
+                        if let Err(e) = gui_config::atomic_write(&thread_reported_path, body.as_bytes()) {
+                            debug_log!("{e}");
+                        }
+                        let _ = reported_send.send(ids);
+                    }
                     return;
                 }
             }
-            if let Ok(content) = std::fs::read_to_string(&thread_reported_path).or_else(|_| std::fs::read_to_string("reported_ids.txt")) {
+            if let Ok(content) = std::fs::read_to_string(&thread_reported_path) {
                 let mut ids = HashSet::new();
                 for line in content.lines() {
                     if let Ok(id) = line.trim().parse::<u64>() {
@@ -1872,7 +1694,7 @@ impl Gui {
         };
 
         #[cfg(feature = "rcon")]
-        let (rt_enabled, rt_config, rt_algos, rt_params, rt_reported_ids, rt_tagged_players, rt_gate, rt_rx) = {
+        let (rt_enabled, rt_config, rt_settings, rt_reported_ids, rt_tagged_players, rt_gate, rt_rx) = {
             let rcon_map = params.entry("rcon".to_string()).or_default();
             rcon_map.remove("enable_glow");
             rcon_map.remove("enable_sv_cheats");
@@ -1961,8 +1783,10 @@ impl Gui {
                 vote_notifications,
                 ignore_recorder,
             }));
-            let algos_arc = std::sync::Arc::new(std::sync::Mutex::new(algos.clone()));
-            let params_arc = std::sync::Arc::new(std::sync::Mutex::new(params.clone()));
+            let live = profiles.resolve(Profile::Live);
+            let mut settings = LiveSettings::default();
+            settings.update(gui_config::enabled(&live, &default_algo_params), live);
+            let settings_arc = std::sync::Arc::new(std::sync::Mutex::new(settings));
             let reported_arc = std::sync::Arc::new(std::sync::Mutex::new(initial_reported_ids.clone()));
             let tagged_arc = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
             let gate = std::sync::Arc::new(LiveScanGate::default());
@@ -1971,8 +1795,7 @@ impl Gui {
             let scanner = RealTimeScanner::new(
                 enabled.clone(),
                 config.clone(),
-                algos_arc.clone(),
-                params_arc.clone(),
+                settings_arc.clone(),
                 reported_arc.clone(),
                 tagged_arc.clone(),
                 gate.clone(),
@@ -1980,7 +1803,7 @@ impl Gui {
             );
             scanner.spawn();
 
-            (enabled, config, algos_arc, params_arc, reported_arc, tagged_arc, gate, rx)
+            (enabled, config, settings_arc, reported_arc, tagged_arc, gate, rx)
         };
 
         let (account_status_send, account_status_recv) = std::sync::mpsc::channel();
@@ -2020,6 +1843,10 @@ impl Gui {
                     });
                     // A cancelled analysis must not make the next (live) scan abort as well
                     analysis_template::CANCEL_ANALYSIS.store(false, std::sync::atomic::Ordering::Relaxed);
+                    match &result {
+                        Ok(analyser) => debug_log!("Analysis finished: {} detections", analyser.detections.len()),
+                        Err(e) => debug_log!("Analysis failed: {e:#}"),
+                    }
                     let _ = send.send(result);
                     repaint_ctx.request_repaint();
                 }
@@ -2085,9 +1912,27 @@ impl Gui {
                 .expect("Failed to spawn account checker thread");
         }
 
-        let gui = Self {
-            algos,
-            params,
+        let mut initial_save_pending = false;
+        if initialize {
+            if let Err(e) = storage.save(&profiles) {
+                initial_save_pending = true;
+                imported = false;
+                notices.push(e);
+            }
+        }
+        for notice in &notices { debug_log!("{notice}"); }
+        debug_log!("Settings loaded: imported={imported}, Bulk overrides={}, Live overrides={}",
+            profiles.count(Profile::Bulk), profiles.count(Profile::Live));
+        let recent_files = Self::load_recent_files(&storage);
+        Self {
+            storage,
+            saved: profiles.clone(),
+            initial_save_pending,
+            profiles,
+            editing: Profile::Default,
+            confirm_reset: None,
+            imported,
+            notices,
             default_algo_params,
             algo_tooltips,
             file: None,
@@ -2117,10 +1962,9 @@ impl Gui {
             next_demo: None,
             analysis_error: None,
             cancel_requested: false,
-            recent_files: Self::load_recent_files(),
+            recent_files,
             param_search: String::new(),
             scroll_to_algo: None,
-            saved_state: std::cell::RefCell::new(SettingsSnapshot::new()),
             show_exit_prompt: false,
             allow_close: false,
             analyser: None,
@@ -2132,9 +1976,7 @@ impl Gui {
             #[cfg(feature = "rcon")]
             rt_config,
             #[cfg(feature = "rcon")]
-            rt_algos,
-            #[cfg(feature = "rcon")]
-            rt_params,
+            rt_settings,
             #[cfg(feature = "rcon")]
             rt_reported_ids,
             #[cfg(feature = "rcon")]
@@ -2144,7 +1986,7 @@ impl Gui {
             #[cfg(feature = "rcon")]
             rt_gate,
             #[cfg(feature = "rcon")]
-            live_rescan_running: false,
+            live_rescan_revision: None,
             #[cfg(feature = "rcon")]
             rt_min_scan_epoch: 0,
             #[cfg(feature = "rcon")]
@@ -2174,9 +2016,7 @@ impl Gui {
             applied_ui_scale: ui_scale,
             pending_window_resize: None,
             available_update: std::sync::Arc::new(std::sync::OnceLock::new()),
-        };
-        *gui.saved_state.borrow_mut() = gui.snapshot_data();
-        gui
+        }
     }
 
     fn update_adjacent_demos(&mut self) {
@@ -2258,13 +2098,13 @@ impl Gui {
         #[cfg(feature = "rcon")]
         {
             let live_on = matches!(
-                self.params.get("rcon").and_then(|p| p.get("real_time_scanning")),
+                self.profiles.base.get("rcon").and_then(|p| p.get("real_time_scanning")),
                 Some(Parameter::Bool(true))
             );
             if live_on {
-                self.params.entry("rcon".to_string()).or_default()
+                self.profiles.base.entry("rcon".to_string()).or_default()
                     .insert("real_time_scanning".to_string(), Parameter::Bool(false));
-                self.save_params();
+                self.save_section("rcon");
             }
         }
     }
@@ -2344,7 +2184,7 @@ impl Gui {
     /// Applies the custom color scheme, or restores the automatic light/dark scheme, when the
     /// color settings change.
     fn apply_color_scheme(&mut self, ctx: &egui::Context) {
-        let colors = ColorSettings::from_config(&self.params);
+        let colors = ColorSettings::from_config(&self.profiles.base);
         if self.applied_colors.as_ref() == Some(&colors) {
             return;
         }
@@ -2365,16 +2205,6 @@ impl Gui {
         self.applied_colors = Some(colors);
     }
 
-    /// Reads the saved UI scale (percent) from params.json before the window exists.
-    fn load_ui_scale_percent() -> i32 {
-        std::fs::read_to_string(Self::params_path())
-            .ok()
-            .or_else(|| std::fs::read_to_string("params.json").ok())
-            .and_then(|data| serde_json::from_str::<HashMap<String, Parameters>>(&data).ok())
-            .map(|config| UiScaleSettings::from_config(&config).percent)
-            .unwrap_or(UiScaleSettings::DEFAULT_PERCENT)
-    }
-
     /// Applies the configured UI scale and keeps the window size matching it.
     ///
     /// The zoom factor only takes effect on the next frame, and viewport commands are converted to
@@ -2382,7 +2212,7 @@ impl Gui {
     /// after the zoom change, back to the size (in points) it had before, which grows or shrinks it
     /// physically in proportion to the scale.
     fn apply_ui_scale(&mut self, ctx: &egui::Context) {
-        let wanted = UiScaleSettings::from_config(&self.params).percent;
+        let wanted = UiScaleSettings::from_config(&self.profiles.base).percent;
         let (inner_size, fixed_size) = ctx.input(|i| {
             let viewport = i.viewport();
             let fixed = viewport.maximized == Some(true) || viewport.fullscreen == Some(true);
@@ -2459,7 +2289,7 @@ impl Gui {
     const STEAM_API_KEY: &'static str = "steam_api_key";
 
     fn steam_api_key(&self) -> String {
-        match self.params.get("general_settings").and_then(|g| g.get(Self::STEAM_API_KEY)) {
+        match self.profiles.base.get("general_settings").and_then(|g| g.get(Self::STEAM_API_KEY)) {
             Some(Parameter::String(s)) => s.trim().to_string(),
             _ => String::new(),
         }
@@ -2478,14 +2308,14 @@ impl Gui {
 
     fn copy_detailed_detections(&self) -> bool {
         matches!(
-            self.params.get("general_settings").and_then(|g| g.get(Self::COPY_DETAILED_KEY)),
+            self.profiles.base.get("general_settings").and_then(|g| g.get(Self::COPY_DETAILED_KEY)),
             Some(Parameter::Bool(true))
         )
     }
 
     fn copy_compressed_demos(&self) -> bool {
         matches!(
-            self.params.get("general_settings").and_then(|g| g.get(Self::COPY_COMPRESSED_KEY)),
+            self.profiles.base.get("general_settings").and_then(|g| g.get(Self::COPY_COMPRESSED_KEY)),
             Some(Parameter::Bool(true))
         )
     }
@@ -2493,7 +2323,7 @@ impl Gui {
     /// Longest pause between two recordings of a player that the voice export still joins, in seconds.
     #[cfg(feature = "experimental")]
     fn voice_export_gap_secs(&self) -> f32 {
-        match self.params.get("general_settings").and_then(|g| g.get(Self::VOICE_GAP_KEY)) {
+        match self.profiles.base.get("general_settings").and_then(|g| g.get(Self::VOICE_GAP_KEY)) {
             Some(Parameter::Float(f)) if f.is_finite() => f.max(0.0),
             Some(Parameter::Int(i)) => (*i).max(0) as f32,
             Some(Parameter::UInt(u)) => *u as f32,
@@ -2504,14 +2334,14 @@ impl Gui {
     /// Exports the voice chats of the demo to `voicechats/<demo name>` next to the executable.
     #[cfg(feature = "experimental")]
     fn export_voice_chats(&self, demo_path: &std::path::Path) -> Result<analysis_template::util::voice::VoiceExportSummary, String> {
-        let mut out_root = Self::params_path();
+        let mut out_root = std::env::current_exe().map_err(|e| e.to_string())?;
         out_root.set_file_name(analysis_template::util::voice::VOICE_EXPORT_DIR);
         analysis_template::util::voice::export_voice_chats(demo_path, &out_root, self.voice_export_gap_secs())
     }
 
     fn show_strip_demo_button(&self) -> bool {
         matches!(
-            self.params.get("general_settings").and_then(|g| g.get(Self::SHOW_STRIP_KEY)),
+            self.profiles.base.get("general_settings").and_then(|g| g.get(Self::SHOW_STRIP_KEY)),
             Some(Parameter::Bool(true))
         )
     }
@@ -2525,14 +2355,14 @@ impl Gui {
 
     fn use_old_replay_conversion(&self) -> bool {
         matches!(
-            self.params.get("general_settings").and_then(|g| g.get(Self::OLD_REPLAY_KEY)),
+            self.profiles.base.get("general_settings").and_then(|g| g.get(Self::OLD_REPLAY_KEY)),
             Some(Parameter::Bool(true))
         )
     }
 
     fn strip_demos_automatically(&self) -> bool {
         matches!(
-            self.params.get("general_settings").and_then(|g| g.get(Self::STRIP_DEMOS_KEY)),
+            self.profiles.base.get("general_settings").and_then(|g| g.get(Self::STRIP_DEMOS_KEY)),
             Some(Parameter::Bool(true))
         )
     }
@@ -2848,10 +2678,12 @@ impl Gui {
     }
 
     fn start_bulk_scan(&mut self, ctx: &egui::Context) {
+        let params = self.profiles.resolve(Profile::Bulk);
+        debug_log!("Bulk scan started, {} overrides", self.profiles.count(Profile::Bulk));
         let job = BulkScanJob {
             dir: std::path::PathBuf::from(self.bulk_scan.dir.trim()),
-            algos: self.algos.clone(),
-            params: self.params.clone(),
+            algos: gui_config::enabled(&params, &self.default_algo_params),
+            params,
             reported_ids: self.reported_ids.clone(),
             ignore_marked: self.bulk_scan.ignore_marked,
             ignore_deleted: self.bulk_scan.ignore_deleted,
@@ -2879,7 +2711,7 @@ impl Gui {
 
     fn start_bulk_compress(&mut self, ctx: &egui::Context) {
         let dir = std::path::PathBuf::from(self.bulk_scan.dir.trim());
-        let threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
+        let threads = ThreadLimitSettings::from_config(&self.profiles.base).effective_limit();
         let progress = std::sync::Arc::new(BulkCompressProgress::default());
         self.bulk_scan.progress = None;
         self.bulk_scan.decompress_progress = None;
@@ -2907,7 +2739,7 @@ impl Gui {
 
     fn start_bulk_decompress(&mut self, ctx: &egui::Context) {
         let dir = std::path::PathBuf::from(self.bulk_scan.dir.trim());
-        let threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
+        let threads = ThreadLimitSettings::from_config(&self.profiles.base).effective_limit();
         let progress = std::sync::Arc::new(BulkDecompressProgress::default());
         self.bulk_scan.progress = None;
         self.bulk_scan.compress_progress = None;
@@ -2943,10 +2775,20 @@ impl Gui {
         let mut start_compress = false;
         let mut start_decompress = false;
         let mut close = false;
+        let mut edit_profile = false;
+        let mut open_report = None;
         let response = egui::Modal::new(egui::Id::new("bulk_scan_modal")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Bulk scan");
-            ui.label("Analyses every demo or archive directly in the folder with the current settings.");
+            let count = self.profiles.count(Profile::Bulk);
+            ui.horizontal(|ui| {
+                ui.label(if count == 0 { "Bulk scan · Using Default settings".into() }
+                    else { format!("Bulk scan · {count} overrides") });
+                if !running && ui.small_button("Edit").clicked() { edit_profile = true; close = true; }
+            });
+            if !running && self.profiles.resolve(Profile::Bulk) != self.saved.resolve(Profile::Bulk) {
+                ui.colored_label(UNSAVED_COLOR, "This scan includes unsaved settings.");
+            }
             ui.add_space(6.0);
             let bulk = &mut self.bulk_scan;
             let dir_ok = std::path::Path::new(bulk.dir.trim()).is_dir();
@@ -2956,7 +2798,7 @@ impl Gui {
                 ui.checkbox(&mut bulk.ignore_marked, "Ignore marked cheaters")
                     .on_hover_text("Detections on players already in reported_ids.txt do not flag a demo");
                 ui.checkbox(&mut bulk.move_demos, "Move demos")
-                    .on_hover_text("Move each demo into the 'sus' or 'clean' subfolder. When off, demos stay where they are and the flagged ones are saved with their flag count to a text file next to the analyser.");
+                    .on_hover_text("Move each demo into the 'sus' or 'clean' subfolder. When off, demos stay where they are and the flagged ones are saved with their flag count to a text file in the scanned folder.");
                 ui.checkbox(&mut bulk.valve_only, "Valve servers only")
                     .on_hover_text("Demos from non-Valve servers are not analysed and count as clean");
                 ui.horizontal(|ui| {
@@ -3022,6 +2864,11 @@ impl Gui {
                         " (finished)"
                     };
                     ui.label(format!("Flagged demos: {flagged}{state}"));
+                    if let Some(path) = progress.report.lock().unwrap_or_else(|e|e.into_inner()).as_ref() {
+                        if ui.button("Open report").on_hover_text(path.display().to_string()).clicked() {
+                            open_report = Some(path.clone());
+                        }
+                    }
                     let non_valve = progress.non_valve.load(Ordering::Relaxed);
                     if non_valve > 0 {
                         ui.label(format!("Skipped non-Valve servers: {non_valve} (counted as clean)"));
@@ -3185,6 +3032,10 @@ impl Gui {
         if close || (response.should_close() && !running) {
             self.bulk_scan.open = false;
         }
+        if edit_profile { self.editing = Profile::Bulk; self.param_search.clear(); }
+        if let Some(path) = open_report {
+            if let Err(e) = opener::open(path) { self.notice(format!("Could not open report: {e}")); }
+        }
         if start {
             self.start_bulk_scan(ctx);
         }
@@ -3284,19 +3135,21 @@ impl Gui {
         self.selected_detection = None;
         self.selected_player = None;
         self.update_adjacent_demos();
+        let profile = Profile::manual(self.live_active());
+        // Manual Live results are handed to the background scanner, so use its saved settings.
+        let source = if profile == Profile::Live { &self.saved } else { &self.profiles };
+        let params = source.resolve(profile);
+        let enabled = gui_config::enabled(&params, &self.default_algo_params);
+        debug_log!("Analysis started with {} profile", profile.label());
         let mut algorithms = get_algorithms();
-        algorithms.retain(|a| self.algos[a.algorithm_name()]);
-
-        for a in algorithms.iter_mut() {
-            if let Some(p) = self.params.get(a.algorithm_name()) {
-                if let Some(algo_params) = a.params() {
-                    algo_params.clone_from(p);
-                }
+        algorithms.retain(|a| enabled[a.algorithm_name()] && (profile != Profile::Live || !a.skipped_in_live_scan()));
+        for a in &mut algorithms {
+            if let Some(p) = params.get(a.algorithm_name()) {
+                if let Some(algo_params) = a.params() { algo_params.clone_from(p); }
             }
         }
-
-        let general_settings = GeneralSettings::from_config(&self.params);
-        let max_threads = ThreadLimitSettings::from_config(&self.params).effective_limit();
+        let general_settings = GeneralSettings::from_config(&params);
+        let max_threads = ThreadLimitSettings::from_config(&self.profiles.base).effective_limit();
         let file = self.file.clone().unwrap();
         // recording date
         self.recording_date.request(&file, &self.steam_api_key(), ctx);
@@ -3344,10 +3197,11 @@ impl Gui {
         if announces_votes {
             ensure_vote_algorithm(algorithms);
         }
-        self.live_rescan_running = true;
+        let revision = self.rt_settings.lock().unwrap_or_else(|e|e.into_inner()).revision;
+        self.live_rescan_revision = Some(revision);
         self.rt_status_message = Some("Scanning: manual rescan, live scans paused".to_string());
         let hidden = (announces_votes && !votes_enabled_by_user).then(|| VOTE_ALGORITHM.to_string());
-        Some(LiveRescan::new(guard, hidden))
+        Some(LiveRescan::new(guard, hidden, revision))
     }
 
     pub fn update_ui(&mut self, ctx: &egui::Context) {
@@ -3416,7 +3270,13 @@ impl Gui {
             if let Ok(result) = self.recv.try_recv() {
                 self.processing = false;
                 #[cfg(feature = "rcon")]
-                let live_rescan = std::mem::take(&mut self.live_rescan_running);
+                let live_revision = self.live_rescan_revision.take();
+                #[cfg(feature = "rcon")]
+                let live_rescan = live_revision.is_some();
+                #[cfg(feature = "rcon")]
+                if live_revision.is_some_and(|r| r != self.rt_settings.lock().unwrap_or_else(|e|e.into_inner()).revision) {
+                    self.cancel_requested = true;
+                }
                 if std::mem::take(&mut self.cancel_requested) {
                     // Cancelled: discard whatever came back
                     #[cfg(feature = "rcon")]
@@ -3494,8 +3354,9 @@ impl Gui {
                     RealTimeScanEvent::ScanStarted(_) => {
                         self.rt_status_message = Some("Scanning...".to_string());
                     }
-                    RealTimeScanEvent::ScanFinished { demo_path, mut analyser, new_notifications, alerts_sent, epoch } => {
-                        if epoch < self.rt_min_scan_epoch {
+                    RealTimeScanEvent::ScanFinished { demo_path, mut analyser, new_notifications, alerts_sent, epoch, revision } => {
+                        if !self.live_active() || epoch < self.rt_min_scan_epoch ||
+                            revision != self.rt_settings.lock().unwrap_or_else(|e|e.into_inner()).revision {
                             // Started before the last manual rescan finished, which has all of this and more
                             continue;
                         }
@@ -3553,7 +3414,7 @@ impl Gui {
                 ctx.request_repaint();
             }
 
-            let is_live_active = self.params.get("rcon")
+            let is_live_active = self.profiles.base.get("rcon")
                 .and_then(|p| p.get("real_time_scanning"))
                 .map_or(false, |p| match p {
                     Parameter::Bool(b) => *b,
@@ -3564,13 +3425,13 @@ impl Gui {
             }
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && !self.unsaved_settings().is_empty() {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_exit_prompt = true;
         }
 
         #[allow(unused_mut)]
-        let mut has_open_subwindow = self.header_window.is_open
+        let mut has_open_subwindow = self.imported || self.confirm_reset.is_some() || self.header_window.is_open
             || self.playerlist_window.is_open
             || self.chat_window.is_open
             || self.bulk_scan.open
@@ -3595,22 +3456,35 @@ impl Gui {
                 });
         }
         let search = self.param_search.trim().to_lowercase();
-        // The stable build has few algorithms: the search only filters the parameters there
-        let algo_search = if self.algos.keys().any(|name| is_experimental_algorithm_name(name)) {
-            search.clone()
-        } else {
-            String::new()
-        };
-        let dirty = self.unsaved_settings();
-        let has_unsaved = !dirty.is_empty();
-        // Setting label, in the unsaved color when it differs from params.json
+        let editing = self.editing;
+        let secondary = editing != Profile::Default;
+        let mut edited = self.profiles.resolve(editing);
+        let mut algos = gui_config::enabled(&edited, &self.default_algo_params);
+        let experimental = algos.keys().any(|name| is_experimental_algorithm_name(name));
+        let algo_search = if experimental { search.as_str() } else { "" };
+        let dirty = self.profiles.changes(&self.saved, editing);
+        let mut dirty_profiles: HashSet<_> = [Profile::Default, Profile::Bulk, Profile::Live].into_iter()
+            .filter(|&p| if p == editing { !dirty.is_empty() } else { !self.profiles.changes(&self.saved, p).is_empty() })
+            .collect();
+        if self.initial_save_pending { dirty_profiles.insert(Profile::Default); }
+        let mut request_save = false;
+        let mut request_open = false;
+        let overrides = if secondary { self.profiles.layer(editing).clone() } else { Config::new() };
+        let count = self.profiles.count(editing);
+        let inherited: HashMap<_,_> = overrides.iter().flat_map(|(name,section)| {
+            let base = self.profiles.base.get(name);
+            section.keys().filter_map(move |key| {
+                let v = base?.get(key)?;
+                let value = serde_json::to_string(v).ok()?;
+                Some(((name.clone(),key.clone()),value))
+            })
+        }).collect();
         let setting_label = |section: &str, key: &str, text: &str| -> egui::RichText {
             let text = egui::RichText::new(text);
-            if dirty.contains(&(section.to_string(), key.to_string())) {
-                text.color(UNSAVED_COLOR)
-            } else {
-                text
-            }
+            let id = (section.to_string(), key.to_string());
+            if dirty.contains(&id) { text.color(UNSAVED_COLOR) }
+            else if inherited.contains_key(&id) { text.strong() }
+            else { text }
         };
         // Whether a setting is shown with the current search
         let search_matches = |texts: &[&str]| -> bool {
@@ -3633,64 +3507,54 @@ impl Gui {
             if has_open_subwindow {
                 ui.disable();
             }
+            let mut reset = None;
+            let mut inherit_button = |ui: &mut egui::Ui, name: &str, key: &str| {
+                if !secondary { return; }
+                if let Some(value) = inherited.get(&(name.into(),key.into())) {
+                    if ui.small_button("↶").on_hover_text(format!("Use Default ({value})")).clicked() {
+                        reset = Some((name.to_owned(),Some(key.to_owned())));
+                    }
+                }
+            };
+            let mut reset_algorithm = None;
             ui.horizontal(|ui|{
-                let mut algo_changed = false;
                 let mut goto_algo: Option<String> = None;
                 // Fixed (45% of the minimum window height): only the results area below grows with the window
                 let top_section_height = 360.0;
                 ui.vertical(|ui|{
                     ui.set_width(200.0);
-                    ui.heading("Algorithms");
+                    ui.horizontal(|ui| {
+                        ui.heading("Algorithms");
+                        ui.weak(editing.label());
+                    });
                     egui::ScrollArea::vertical()
                         .id_salt("algo_list")
                         .auto_shrink([false, false])
                         .max_height(top_section_height - 30.0)
                         .min_scrolled_height(top_section_height - 30.0)
                         .show(ui, |ui| {
-                        for mut algo in self
-                            .algos
-                            .iter_mut()
-                            .filter(|(name, _)| !is_experimental_algorithm_name(name))
-                            .filter(|(name, _)| algo_matches_search(&algo_search, name, self.params.get(*name)))
-                            .sorted_by_key(|a| a.0)
-                        {
-                            let has_params = self.params.get(algo.0).map_or(false, |p| p.keys().any(|k| k != "enabled"));
-                            let enabled = *algo.1;
-                            ui.horizontal(|ui| {
-                                let mut cb = ui.checkbox(&mut algo.1, algo.0);
-                                if let Some(tip) = self.algo_tooltips.get(algo.0).copied() {
-                                    cb = cb.on_hover_text(tip);
-                                }
-                                if cb.changed() {
-                                    algo_changed = true;
-                                }
-                                if enabled && has_params && ui.small_button("⚙").on_hover_text("Go to parameters").clicked() {
-                                    goto_algo = Some(algo.0.clone());
-                                }
-                            });
-                        }
-                        let has_experimental = self.algos.iter().any(|(name, _)| is_experimental_algorithm_name(name));
-                        if has_experimental {
-                            ui.separator();
-                            for mut algo in self
-                                .algos
-                                .iter_mut()
-                                .filter(|(name, _)| is_experimental_algorithm_name(name))
-                                .filter(|(name, _)| algo_matches_search(&algo_search, name, self.params.get(*name)))
+                        for tier in [false, true] {
+                            if tier && !experimental { break; }
+                            if tier { ui.separator(); }
+                            for (name, enabled) in algos.iter_mut()
+                                .filter(|(name, _)| is_experimental_algorithm_name(name) == tier)
+                                .filter(|(name, _)| algo_matches_search(algo_search, name, edited.get(*name)))
                                 .sorted_by_key(|a| a.0)
                             {
-                                let has_params = self.params.get(algo.0).map_or(false, |p| p.keys().any(|k| k != "enabled"));
-                                let enabled = *algo.1;
+                                let skipped = editing == Profile::Live &&
+                                    analysis_template::lib::algorithm::is_skipped_in_live_scan(name);
                                 ui.horizontal(|ui| {
-                                    let mut cb = ui.checkbox(&mut algo.1, algo.0);
-                                    if let Some(tip) = self.algo_tooltips.get(algo.0).copied() {
-                                        cb = cb.on_hover_text(tip);
+                                    let label = setting_label(name, "enabled", name);
+                                    let cb = ui.add_enabled(!skipped, egui::Checkbox::new(enabled, label));
+                                    if skipped {
+                                        cb.on_disabled_hover_text("This algorithm is skipped during live scans");
+                                    } else if let Some(tip) = self.algo_tooltips.get(name).copied() {
+                                        cb.on_hover_text(tip);
                                     }
-                                    if cb.changed() {
-                                        algo_changed = true;
-                                    }
-                                    if enabled && has_params && ui.small_button("⚙").on_hover_text("Go to parameters").clicked() {
-                                        goto_algo = Some(algo.0.clone());
+                                    inherit_button(ui, name, "enabled");
+                                    if !skipped && *enabled && edited.get(name).is_some_and(|p| p.len() > 1)
+                                        && ui.small_button("⚙").on_hover_text("Go to parameters").clicked() {
+                                        goto_algo = Some(name.clone());
                                     }
                                 });
                             }
@@ -3701,27 +3565,32 @@ impl Gui {
                     self.param_search.clear();
                     self.scroll_to_algo = Some(name);
                 }
-                if algo_changed {
-                    self.save_params();
-                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(10.0);
                 ui.vertical(|ui|{
                         ui.horizontal(|ui|{
-                            ui.heading("Parameters");
-                            let save_btn = if has_unsaved {
-                                egui::Button::new(egui::RichText::new("Save *").color(UNSAVED_COLOR))
-                            } else {
-                                egui::Button::new("Save")
+                            let profile_label = |p: Profile| {
+                                if dirty_profiles.contains(&p) { format!("{} *", p.label()) }
+                                else { p.label().to_owned() }
                             };
-                            if ui.add(save_btn).on_hover_text(if has_unsaved {
-                                "Unsaved changes (highlighted) - click to save to params.json"
-                            } else {
-                                "All settings are saved"
-                            }).clicked(){
-                                self.save_params();
-                            }
+                            let menu = egui::ComboBox::from_id_salt("edit_profile")
+                                .width(112.0).selected_text(profile_label(editing))
+                                .show_ui(ui, |ui| {
+                                    for p in [Profile::Default, Profile::Bulk, Profile::Live] {
+                                        if p == Profile::Live && !cfg!(feature="rcon") { continue; }
+                                        if ui.selectable_value(&mut self.editing,p,profile_label(p)).changed() {
+                                            self.scroll_to_algo = None;
+                                            self.param_search.clear();
+                                        }
+                                    }
+                                });
+                            menu.response.on_hover_text("Choose which settings to edit. Scans select their own profile automatically.");
+                            let label = if dirty_profiles.is_empty() { egui::RichText::new("Save all") }
+                                else { egui::RichText::new("Save all *").color(UNSAVED_COLOR) };
+                            request_save = ui.button(label)
+                                .on_hover_text("Save all profiles and shared settings. Live scans use saved changes.")
+                                .clicked();
                             // Right-aligned to the window edge (the scroll content can be wider than the window)
                             let right_edge = ui.ctx().screen_rect().max.x - 24.0;
                             let width = (right_edge - ui.cursor().min.x).max(60.0);
@@ -3732,7 +3601,7 @@ impl Gui {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.param_search)
                                             .hint_text("Search...")
-                                            .desired_width(130.0),
+                                            .desired_width((width - 34.0).clamp(60.0, 130.0)),
                                     );
                                     if !self.param_search.is_empty() && ui.small_button("✕").on_hover_text("Clear search").clicked() {
                                         self.param_search.clear();
@@ -3742,16 +3611,30 @@ impl Gui {
                         });
                         ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_salt("param_list")
+                    .id_salt(("param_list", editing))
                     .auto_shrink([false, false])
                     .max_height(top_section_height - 30.0)
                     .min_scrolled_height(top_section_height - 30.0)
                     .show(ui, |ui|{
                     ui.vertical(|ui|{
-                        if let Some(gen_params) = self.params.get_mut("general_settings") {
+                        if secondary {
+                            ui.horizontal(|ui| {
+                                ui.weak(match count {
+                                    0 => "Using Default settings".to_owned(),
+                                    1 => "Inherits Default · 1 override".to_owned(),
+                                    n => format!("Inherits Default · {n} overrides"),
+                                });
+                                if ui.add_enabled(count > 0, egui::Button::new("Reset all").small()).clicked() {
+                                    self.confirm_reset = Some(editing);
+                                }
+                            });
+                            ui.small(if editing == Profile::Live { "Save all applies Live edits. Shared settings are in Default." }
+                                else { "Shared settings are in Default." });
+                        }
+                        if let Some(gen_params) = edited.get_mut("general_settings") {
                             let gs = "general_settings";
                             let general_texts = [
-                                "general settings",
+                                "general settings", "open settings folder",
                                 "global sliding window enabled",
                                 "sliding window ticks",
                                 "sliding window detections",
@@ -3773,13 +3656,22 @@ impl Gui {
                                 "custom colors",
                                 "color",
                             ];
-                            if search_matches(&general_texts) {
+                            if search_matches(if secondary { &general_texts[2..6] } else { &general_texts }) {
                             ui.add_space(10.0);
-                            ui.heading("General Settings");
+                            ui.horizontal(|ui| {
+                                ui.heading(if secondary { "Sliding window" } else { "General Settings" });
+                                if !secondary && ui.small_button("Open settings folder")
+                                    .on_hover_text(self.storage.root.display().to_string()).clicked() {
+                                    request_open = true;
+                                }
+                            });
                             ui.separator();
                             if let Some(Parameter::Bool(enabled)) = gen_params.get_mut("global_sliding_window_enabled") {
                                 if search_matches(&["global sliding window enabled"]) {
-                                    ui.checkbox(enabled, setting_label(gs, "global_sliding_window_enabled", "Global sliding window enabled"));
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(enabled, setting_label(gs, "global_sliding_window_enabled", "Global sliding window enabled"));
+                                        inherit_button(ui, gs, "global_sliding_window_enabled");
+                                    });
                                 }
                             }
                             if let Some(Parameter::Int(ticks)) = gen_params.get_mut("sliding_window_ticks") {
@@ -3787,6 +3679,7 @@ impl Gui {
                                     ui.horizontal(|ui| {
                                         ui.add(egui::DragValue::new(ticks).speed(100).range(0..=1_000_000));
                                         ui.label(setting_label(gs, "sliding_window_ticks", "Sliding window ticks"));
+                                        inherit_button(ui, gs, "sliding_window_ticks");
                                     });
                                 }
                             }
@@ -3795,14 +3688,20 @@ impl Gui {
                                     ui.horizontal(|ui| {
                                         ui.add(egui::DragValue::new(dets).speed(1).range(1..=100));
                                         ui.label(setting_label(gs, "sliding_window_detections", "Sliding window detections"));
+                                        inherit_button(ui, gs, "sliding_window_detections");
                                     });
                                 }
                             }
                             if let Some(Parameter::Bool(per_algo)) = gen_params.get_mut("per_algorithm") {
                                 if search_matches(&["per algorithm"]) {
-                                    ui.checkbox(per_algo, setting_label(gs, "per_algorithm", "per algorithm"));
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(per_algo, setting_label(gs, "per_algorithm", "per algorithm"));
+                                        inherit_button(ui, gs, "per_algorithm");
+                                    });
                                 }
                             }
+                            if !secondary {
+                            let gen_params = self.profiles.base.get_mut(gs).unwrap();
                             if search_matches(&["thread limiter", "max concurrent threads", "threads", "cpu", "cores"]) {
                                 let mut limiter_enabled = false;
                                 if let Some(Parameter::Bool(enabled)) = gen_params.get_mut(ThreadLimitSettings::ENABLED_KEY) {
@@ -3996,6 +3895,8 @@ impl Gui {
                             }
                             }
                         }
+                        }
+                        if !secondary {
                         #[cfg(feature = "rcon")]
                         {
                             let mut rcon_changed = false;
@@ -4006,7 +3907,7 @@ impl Gui {
                                 "scan interval", "party chat alerts", "warn about marked cheaters on server",
                                 "vote notifications", "ignore recorder",
                             ]);
-                            if let Some(rcon_params) = self.params.get_mut("rcon").filter(|_| rcon_visible) {
+                            if let Some(rcon_params) = self.profiles.base.get_mut("rcon").filter(|_| rcon_visible) {
                                 ui.add_space(10.0);
                                 ui.heading("RCON Settings");
                                 ui.separator();
@@ -4158,7 +4059,7 @@ impl Gui {
                             }
 
                             if rcon_changed {
-                                self.save_params();
+                                self.save_section("rcon");
                             }
                             if auto_setup_clicked {
                                 self.trigger_rcon_auto_setup(false);
@@ -4168,8 +4069,10 @@ impl Gui {
                         if search_matches(&["tf2bd", "tf2 bot detector", "playerlists", "attributes", "mark player"]) {
                             self.tf2bd.settings_ui(ui);
                         }
-                        for (name, params) in self.params.iter_mut().sorted_by_key(|a|a.0) {
-                            if !self.algos.get(name).copied().unwrap_or(false) || params.iter().all(|(k, _)| k == "enabled") {
+                        }
+                        for (name, params) in edited.iter_mut().sorted_by_key(|a|a.0) {
+                            if editing == Profile::Live && analysis_template::lib::algorithm::is_skipped_in_live_scan(name) { continue; }
+                            if !algos.get(name).copied().unwrap_or(false) || params.iter().all(|(k, _)| k == "enabled") {
                                 continue;
                             }
                             // With a search, an algorithm shows all its parameters if its name matches,
@@ -4189,7 +4092,8 @@ impl Gui {
                                     heading = heading.on_hover_text(tip);
                                 }
                                 if let Some(defaults) = self.default_algo_params.get(name) {
-                                    let is_default = algo_params_are_default(params, defaults);
+                                    let is_default = if secondary { !overrides.contains_key(name) }
+                                        else { algo_params_are_default(params, defaults) };
                                     let right_edge = ui.ctx().screen_rect().max.x - 24.0;
                                     let width = (right_edge - ui.cursor().min.x).max(50.0);
                                     ui.allocate_ui_with_layout(
@@ -4197,11 +4101,12 @@ impl Gui {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let btn = ui
-                                                .add_enabled(!is_default, egui::Button::new("Reset").small())
-                                                .on_hover_text("Reset parameters to default")
-                                                .on_disabled_hover_text("Parameters are already at default values");
+                                                .add_enabled(!is_default, egui::Button::new(if secondary { "Use Default" } else { "Reset" }).small())
+                                                .on_hover_text(if secondary { "Remove overrides for this algorithm, including its enabled state" }
+                                                    else { "Reset parameters to built-in defaults" });
                                             if btn.clicked() {
-                                                reset_algo_params(params, defaults);
+                                                if secondary { reset_algorithm = Some(name.clone()); }
+                                                else { reset_algo_params(params, defaults); }
                                             }
                                         },
                                     );
@@ -4228,17 +4133,19 @@ impl Gui {
                                         ui.horizontal(|ui|{
                                             ui.add(egui::DragValue::new(f).speed(0.001).max_decimals(50));
                                             ui.label(label.clone());
+                                            inherit_button(ui, name, param.0);
                                         });
                                     }
                                     Parameter::Int(i) => {
                                         ui.horizontal(|ui|{
                                             ui.add(egui::DragValue::new(i).speed(1).max_decimals(0));
                                             ui.label(label.clone());
+                                            inherit_button(ui, name, param.0);
                                         });
                                     }
                                     Parameter::UInt(u) => {
                                         ui.horizontal(|ui|{
-                                            let id = ui.make_persistent_id((name.as_str(), param.0));
+                                            let id = ui.make_persistent_id((editing, name.as_str(), param.0));
                                             let mut text: String = ui.data_mut(|d| {
                                                 d.get_temp(id).unwrap_or_else(|| {
                                                     if *u == 0 {
@@ -4276,6 +4183,7 @@ impl Gui {
                                                 }
                                             }
                                             ui.label(label.clone());
+                                            inherit_button(ui, name, param.0);
                                         });
                                     }
                                     Parameter::String(s) => {
@@ -4288,11 +4196,13 @@ impl Gui {
                                                 ui.text_edit_singleline(s);
                                             }
                                             ui.label(label.clone());
+                                            inherit_button(ui, name, param.0);
                                         });
                                     }
                                     Parameter::Bool(b) => {
                                         ui.horizontal(|ui|{
                                             ui.checkbox(b, label.clone());
+                                            inherit_button(ui, name, param.0);
                                         });
                                     }
                                 }
@@ -4302,6 +4212,14 @@ impl Gui {
                 });
                 });
             });
+            for (name, enabled) in algos {
+                edited.entry(name).or_default().insert("enabled".into(), Parameter::Bool(enabled));
+            }
+            self.profiles.apply_edits(editing, edited);
+            if let Some((name,key)) = reset { self.profiles.inherit(editing, &name, key.as_deref()); }
+            if let Some(name) = reset_algorithm { self.profiles.inherit(editing, &name, None); }
+            if request_save { self.save_params(); }
+            if request_open { self.open_settings(); }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.processing, egui::Button::new("Open...")).clicked() {
@@ -4318,13 +4236,16 @@ impl Gui {
                 }
                 ui.add_enabled_ui(self.file.is_some(), |ui|{
                     let analyse_text = if !self.processing {
-                        "Analyse"
+                        if self.live_active() { "Rescan live" } else { "Analyse" }
                     } else if self.cancel_requested {
                         "Cancelling..."
                     } else {
                         "Cancel"
                     };
                     let analyse_btn = ui.add_enabled(!self.cancel_requested, egui::Button::new(analyse_text));
+                    let analyse_btn = analyse_btn.on_hover_text(if self.live_active() {
+                        "Rescan with the saved Live scan profile"
+                    } else { "Analyse with the Default profile, including unsaved edits" });
                     if analyse_btn.clicked() {
                         if self.processing {
                             self.cancel_requested = true;
@@ -4672,14 +4593,14 @@ impl Gui {
             });
             #[cfg(feature = "rcon")]
             {
-                let rcon_bool = |key: &str, default: bool| match self.params.get("rcon").and_then(|p| p.get(key)) {
+                let rcon_bool = |key: &str, default: bool| match self.profiles.base.get("rcon").and_then(|p| p.get(key)) {
                     Some(Parameter::Bool(b)) => *b,
                     _ => default,
                 };
                 let mut rt_enabled = rcon_bool("real_time_scanning", false);
                 let scan_on_death = rcon_bool("scan_on_death", true);
                 let scan_periodic_too = rcon_bool("scan_periodic_too", false);
-                let scan_interval = match self.params.get("rcon").and_then(|p| p.get("scan_interval_seconds")) {
+                let scan_interval = match self.profiles.base.get("rcon").and_then(|p| p.get("scan_interval_seconds")) {
                     Some(Parameter::Int(i)) => (*i).max(5),
                     _ => analysis_template::lib::live_scan::DEFAULT_LIVE_SCAN_INTERVAL_SECONDS as i32,
                 };
@@ -4696,12 +4617,12 @@ impl Gui {
                 ui.horizontal(|ui| {
                     if ui
                         .checkbox(&mut rt_enabled, "Live")
-                        .on_hover_text("Monitor the TF2 demo being recorded and scan it in real time")
+                        .on_hover_text("Monitor the TF2 recording using the saved Live scan profile. Save all to apply edited settings.")
                         .changed()
                     {
-                        self.params.entry("rcon".to_string()).or_default()
+                        self.profiles.base.entry("rcon".to_string()).or_default()
                             .insert("real_time_scanning".to_string(), Parameter::Bool(rt_enabled));
-                        self.save_params();
+                        self.save_section("rcon");
                     }
                     if !rt_enabled {
                         return;
@@ -4761,6 +4682,12 @@ impl Gui {
                 });
             }
             ui.add_space(10.0);
+            if let Some(message) = self.notices.last().cloned() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(UNSAVED_COLOR, message);
+                    if ui.small_button("Dismiss").clicked() { self.notices.pop(); }
+                });
+            }
             if let Some(err) = self.analysis_error.clone() {
                 ui.horizontal(|ui| {
                     ui.add(
@@ -4781,12 +4708,7 @@ impl Gui {
                 // recording date: shown right-aligned on the file name row
                 let right_edge = ui.ctx().screen_rect().max.x - 8.0;
                 let width = (right_edge - ui.cursor().min.x).max(50.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.heading(name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.recording_date.show(ui);
-                    });
-                });
+                self.recording_date.show_filename_row(ui, &name, width);
                 if let Some((arc_path, entries, idx)) = self.archive_context.clone() {
                     ui.horizontal(|ui| {
                         let arc_name = arc_path
@@ -5080,6 +5002,32 @@ including the takes generated for the replays?");
                 });
         }
 
+        if self.imported {
+            egui::Modal::new(egui::Id::new("settings_migration")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Your settings have been imported");
+                ui.label("The analyser now stores its settings in AppData. Your original files have been left untouched and will no longer be updated by this GUI. You can now delete them.");
+                ui.label("Keep any files still used by older versions or CLI scripts.");
+                ui.horizontal(|ui| {
+                    if ui.button("Open settings folder").clicked() { self.open_settings(); }
+                    if ui.button("OK").clicked() { self.imported = false; }
+                });
+            });
+        }
+        if let Some(profile) = self.confirm_reset {
+            egui::Modal::new(egui::Id::new("reset_profile")).show(ctx, |ui| {
+                ui.heading(format!("Reset {}?",profile.label()));
+                ui.label("Remove all overrides and inherit Default settings?");
+                ui.horizontal(|ui| {
+                    if ui.button("Reset all overrides").clicked() {
+                        self.profiles.clear(profile);
+                        self.confirm_reset = None;
+                    }
+                    if ui.button("Cancel").clicked() { self.confirm_reset = None; }
+                });
+            });
+        }
+
         if self.show_exit_prompt {
             egui::Window::new("Unsaved settings")
                 .collapsible(false)
@@ -5088,10 +5036,12 @@ including the takes generated for the replays?");
                 .default_pos(ctx.screen_rect().center())
                 .show(ctx, |ui| {
                     ui.label("Some settings were changed but not saved.");
+                    if let Some(message) = self.notices.last() {
+                        ui.colored_label(UNSAVED_COLOR, message);
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save and exit").clicked() {
-                            self.save_params();
+                        if ui.button("Save and exit").clicked() && self.save_params() {
                             self.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }

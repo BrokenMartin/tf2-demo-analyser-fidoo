@@ -2,7 +2,7 @@
 //
 // Builds that include experimental algorithms learn the costs at runtime: the analyser times every
 // algorithm on a sample of ticks and the results are averaged into `algo_costs.json` in the project
-// root (next to the executable if the project folder does not exist).
+// root (the GUI cache or the CLI executable folder when running outside the project).
 // Stable builds embed a snapshot of that file at compile time and never touch the disk.
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +44,13 @@ struct AlgorithmCost {
 }
 
 static PROFILE: Mutex<Option<CostProfile>> = Mutex::new(None);
+static GUI_CACHE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep user builds from creating learning data alongside the GUI executable.
+#[cfg(feature = "gui")]
+pub fn use_gui_cache(dir: PathBuf) {
+    let _ = GUI_CACHE.set(dir);
+}
 
 fn with_profile<R>(f: impl FnOnce(&mut CostProfile) -> R) -> R {
     let mut guard = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,6 +76,10 @@ fn profile_path() -> Option<PathBuf> {
     let project_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     if project_dir.is_dir() {
         return Some(project_dir.join(PROFILE_FILE));
+    }
+    if let Some(dir) = GUI_CACHE.get() {
+        std::fs::create_dir_all(dir).ok()?;
+        return Some(dir.join(PROFILE_FILE));
     }
     Some(std::env::current_exe().ok()?.parent()?.join(PROFILE_FILE))
 }

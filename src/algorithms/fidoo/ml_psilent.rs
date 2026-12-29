@@ -55,6 +55,11 @@ const MAX_DEVIATION: f32 = 180.0;
 /// Launch spread (degrees) of projectiles whose direction comes from `m_angRotation`
 const ROTATION_NOISE: f32 = 3.0;
 const MIN_LAUNCH_SPEED: f32 = 300.0;
+/// `DT_TFBaseRocket::m_vInitialVelocity` (12-bit) and `DT_TFWeaponBaseGrenadeProj::m_vInitialVelocity`
+/// (20-bit) both network each component in `[-3000.0, 3000.0]`. A component hitting that limit is
+/// clamped while the other axes are not, which bends the apparent launch direction (e.g. speed perks
+/// on `arena_perks` or MvM/custom servers).
+const INITIAL_VELOCITY_CLAMP: f32 = 2999.5;
 const MAX_RATIO: f32 = 50.0;
 const MIN_DIVISOR: f32 = 0.25;
 /// A launch key seen this many ticks ago belongs to an earlier projectile (Delete events can be missed)
@@ -801,10 +806,17 @@ fn pipe_kind(props: &ProjectileProps) -> u8 {
     }
 }
 
+fn is_clamped_initial_velocity(v: [f32; 3]) -> bool {
+    v.into_iter().any(|c| c.abs() >= INITIAL_VELOCITY_CLAMP)
+}
+
 fn launch_velocity(kind: u8, props: &ProjectileProps) -> Option<[f32; 3]> {
     if !matches!(kind, KIND_ORB | KIND_FIREBALL) {
         if let Some(v) = props.vector(INITIAL_VELOCITY) {
             let v = [v.x, v.y, v.z];
+            if is_clamped_initial_velocity(v) {
+                return None;
+            }
             if len3(v) > 1.0 {
                 return Some(v);
             }
@@ -1397,5 +1409,16 @@ mod tests {
         // Non-bow / non-arrow projectiles are unaffected
         assert!(!may_be_overcharged_arrow(KIND_ROCKET, "Rocket Launcher", 2600.0, Some(Some(400))));
         assert!(!may_be_overcharged_arrow(KIND_BOLT, "Crusader's Crossbow", 2600.0, Some(Some(400))));
+    }
+
+    #[test]
+    fn clamped_initial_velocity_is_filtered() {
+        assert!(is_clamped_initial_velocity([3000.0, 875.0, 200.0]));
+        assert!(is_clamped_initial_velocity([-3000.0, 0.0, 0.0]));
+        assert!(is_clamped_initial_velocity([100.0, 2999.5, 0.0]));
+        // Diagonal high-speed shot whose components stay below the per-axis ±3000 cap is intact
+        assert!(!is_clamped_initial_velocity([2390.0, 2390.0, 200.0]));
+        // Fastest standard TF2 projectiles (Huntsman 2600, Direct Hit 1980, Loch-n-Load 1513)
+        assert!(!is_clamped_initial_velocity([2600.0, 0.0, 0.0]));
     }
 }

@@ -66,6 +66,11 @@ fn send_packet(stream: &mut TcpStream, id: i32, packet_type: i32, body: &str) ->
 const PARTIAL_PACKET_WAIT: Duration = Duration::from_secs(5);
 /// Longest a command waits for its reply while other (stale) packets keep arriving.
 const COMMAND_REPLY_WAIT: Duration = Duration::from_secs(3);
+/// Minimum TCP connect timeout so brief TF2 stalls (e.g. map load / HDD hitch) do not cause
+/// spurious reconnect backoffs.
+const MIN_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Longest `connect()` waits for the RCON auth reply while TF2 is hitching.
+const AUTH_REPLY_WAIT: Duration = Duration::from_secs(5);
 
 fn is_timeout(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
@@ -180,12 +185,14 @@ impl RconClient {
             }
         };
 
+        let connect_timeout = self.config.timeout.max(MIN_CONNECT_TIMEOUT);
         debug_log!(
-            "[RCON] Connecting to {addr} (password {} characters, timeout {} ms)",
+            "[RCON] Connecting to {addr} (password {} characters, connect timeout {} ms, io timeout {} ms)",
             self.config.password.chars().count(),
+            connect_timeout.as_millis(),
             self.config.timeout.as_millis()
         );
-        let stream_res = TcpStream::connect_timeout(&addr, self.config.timeout);
+        let stream_res = TcpStream::connect_timeout(&addr, connect_timeout);
         let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
@@ -220,10 +227,10 @@ impl RconClient {
         // then SERVERDATA_AUTH_RESPONSE.
         let mut authenticated = false;
         let auth_started = std::time::Instant::now();
-        for _ in 0..5 {
+        for _ in 0..32 {
             match read_packet(&mut stream) {
-                // TF2 may be busy for a moment (e.g. loading a map)
-                Ok(None) if auth_started.elapsed() < COMMAND_REPLY_WAIT => continue,
+                // TF2 may be busy for a moment (e.g. loading a map or stalling on HDD)
+                Ok(None) if auth_started.elapsed() < AUTH_REPLY_WAIT => continue,
                 Ok(None) => {
                     debug_log!("[RCON] No auth response within {} ms", auth_started.elapsed().as_millis());
                     let err = "Timed out waiting for the RCON auth response".to_string();
@@ -231,7 +238,7 @@ impl RconClient {
                     return Err(err);
                 }
                 Ok(Some((id, packet_type, body))) => {
-                    debug_log!("[RCON] Auth reply packet: id={id} type={packet_type} body={body:?}");
+                    debug_log!("[RCON] Auth reply packet: id={id} type={packet_type} bytes={}", body.len());
                     if packet_type == SERVERDATA_AUTH_RESPONSE {
                         if id == -1 {
                             let err = "RCON authentication failed: invalid password".to_string();

@@ -794,7 +794,7 @@ impl MlPlainProjectile {
         Self {
             params: Parameters::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
-                ("min_score".to_string(), Parameter::Float(0.52)),
+                ("min_score".to_string(), Parameter::Float(0.57)),
                 ("min_events".to_string(), Parameter::Int(5)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),

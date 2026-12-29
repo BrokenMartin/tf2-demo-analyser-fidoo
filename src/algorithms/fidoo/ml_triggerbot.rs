@@ -92,17 +92,6 @@ const ATTACKER_MINI_CRIT_CONDS: [u32; 3] = [16, 19, 78];
 /// positions, angles and the dot are unreliable right after a player starts being transmitted again
 /// (same 60-tick window JankGuard users apply after spawns and teleports)
 pub const MIN_PVS_TICKS: u32 = 60;
-/// Map prefixes of the regular game modes. On other maps (trade, MGE, achievement / idle, jump, surf, ...)
-/// targets stand still or duel 1v1 and legit snipers reach triggerbot-like hit rates: out-of-fold flag
-/// rates were 10.5% on trade and 15.8% on MGE maps vs 1.9% on regular maps (docs/ml_triggerbot.md)
-pub const STANDARD_MAP_PREFIXES: [&str; 11] =
-    ["cp_", "ctf_", "pl_", "plr_", "koth_", "pd_", "sd_", "tc_", "arena_", "pass_", "rd_"];
-
-/// Whether the model scores demos on this map (unknown map names are scored)
-pub fn is_standard_map(map: &str) -> bool {
-    let m = map.trim_matches('\0').trim().to_ascii_lowercase();
-    m.is_empty() || STANDARD_MAP_PREFIXES.iter().any(|p| m.starts_with(p))
-}
 const HEAD_RADIUS: f32 = 6.0;
 /// Per-hit errors are clamped to this many head radii when estimating `k`
 const K_ERROR_CLAMP: f32 = 10.0;
@@ -2762,12 +2751,6 @@ pub struct MlTriggerbot {
     pub units: Vec<UnitRecord>,
     /// Head-crossing passes (fired & unfired), filled by `finish`
     pub passes: Vec<PassRecord>,
-    /// Map of the demo once known; `Some(false)` = not a regular game mode map, nothing is scored
-    map_ok: Option<bool>,
-    map: String,
-    first_tick: u32,
-    /// Rifle shots per shooter entity on a skipped map (the warning needs a sniper worth checking)
-    skipped_shots: FxHashMap<u32, usize>,
     /// `CTETFBlood` hit points: (tick, victim entity, position)
     bloods: VecDeque<(u32, u32, [f32; 3])>,
     codes: PropCodes,
@@ -2788,7 +2771,6 @@ impl MlTriggerbot {
                 ("min_score".to_string(), Parameter::Float(0.80)),
                 ("min_shots".to_string(), Parameter::Int(10)),
                 ("max_detections".to_string(), Parameter::Int(3)),
-                ("skip_nonstandard_maps".to_string(), Parameter::Bool(true)),
             ]),
             history: History::default(),
             heads: Vec::new(),
@@ -2805,10 +2787,6 @@ impl MlTriggerbot {
             shots: Vec::new(),
             units: Vec::new(),
             passes: Vec::new(),
-            map_ok: None,
-            map: String::new(),
-            first_tick: 0,
-            skipped_shots: FxHashMap::default(),
             bloods: VecDeque::new(),
             codes: PropCodes::default(),
             kinds: ClassMap::default(),
@@ -3261,10 +3239,6 @@ impl<'a> CheatAlgorithm<'a> for MlTriggerbot {
                 }
             }
             if kind == Kind::Blood {
-                // on a skipped map only rifle shots are counted
-                if self.map_ok == Some(false) {
-                    continue;
-                }
                 if let (Some(ent), [Some(x), Some(y), Some(z)]) = (victim, hit) {
                     self.bloods.push_back((ticknum, ent as u32, [x, y, z]));
                 }
@@ -3287,9 +3261,6 @@ impl<'a> CheatAlgorithm<'a> for MlTriggerbot {
     }
 
     fn on_entities(&mut self, frame: &Frame, _: &CheatAnalyserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
-        if self.map_ok == Some(false) {
-            return Ok(vec![]);
-        }
         self.codes.sync(frame.tables, PROPS);
         self.kinds.sync(frame.tables, Kind::of);
         let ticknum = u32::from(tick);
@@ -3332,9 +3303,6 @@ impl<'a> CheatAlgorithm<'a> for MlTriggerbot {
 
     fn on_message(&mut self, message: &Message, state: &CheatAnalyserState, _: &ParserState, tick: DemoTick) -> Result<Vec<Detection>, Error> {
         crate::fast::expect_frames(message);
-        if self.map_ok == Some(false) {
-            return Ok(vec![]);
-        }
         if let Message::GameEvent(ev) = message {
             if let GameEvent::PlayerHurt(h) = &ev.event {
                 let by_uid = |uid: u16| state.players.iter().find(|p| p.info.as_ref().is_some_and(|i| u16::from(i.user_id) == uid));
@@ -3356,19 +3324,6 @@ impl<'a> CheatAlgorithm<'a> for MlTriggerbot {
 
     fn on_tick(&mut self, state: &CheatAnalyserState, _: &ParserState) -> Result<Vec<Detection>, Error> {
         let ticknum = u32::from(state.tick);
-        if self.map_ok.is_none() {
-            if let Some(h) = state.header.as_ref() {
-                self.map = h.map.trim_matches('\0').trim().to_string();
-                self.first_tick = ticknum;
-                self.map_ok = Some(!get_parameter_value::<bool>(&self.params, "skip_nonstandard_maps") || is_standard_map(&self.map));
-            }
-        }
-        if self.map_ok == Some(false) {
-            for shot in self.pending.drain(..) {
-                *self.skipped_shots.entry(shot.ent).or_default() += 1;
-            }
-            return Ok(vec![]);
-        }
         if self.history.begin(ticknum) {
             // signon packets carry unrelated ticks
             self.scopes.iter_mut().for_each(Scope::reset);
@@ -3411,24 +3366,6 @@ impl<'a> CheatAlgorithm<'a> for MlTriggerbot {
     }
 
     fn finish(&mut self) -> Result<Vec<Detection>, Error> {
-        if self.map_ok == Some(false) {
-            let min_shots = get_parameter_value::<i32>(&self.params, "min_shots").max(1) as usize;
-            if self.skipped_shots.values().all(|&n| n < min_shots) {
-                return Ok(vec![]);
-            }
-            return Ok(vec![Detection {
-                tick: self.first_tick,
-                algorithm: "fidoo/ml_triggerbot".to_string(),
-                player: 0,
-                data: json!({
-                    "warning": format!(
-                        "not checked: {} is not a regular game mode map (trade, MGE and idle maps give legit snipers triggerbot-like hit rates); set skip_nonstandard_maps = false to score it anyway",
-                        self.map
-                    ),
-                    "map": self.map,
-                }),
-            }]);
-        }
         let active_left = std::mem::take(&mut self.active_episodes);
         for ((sid, _), mut ep) in active_left {
             ep.close(&mut self.history, u32::MAX);
@@ -3631,13 +3568,6 @@ mod tests {
         let f = s.features(DEFAULT_K, f32::NAN).unwrap();
         assert_eq!(f[IDX_READY_HOLD], 3.0);
         assert_eq!(f[IDX_READY_LATENCY], 3.0);
-    }
-
-    #[test]
-    fn map_filter() {
-        assert!(is_standard_map("plr_hightower") && is_standard_map("ctf_2fort\0\0") && is_standard_map(""));
-        assert!(!is_standard_map("trade_plaza4_portal4") && !is_standard_map("mge_training_v8_beta4b"));
-        assert!(!is_standard_map("achievement_idle_beta3") && !is_standard_map("2koth_trainyard"));
     }
 
     #[test]

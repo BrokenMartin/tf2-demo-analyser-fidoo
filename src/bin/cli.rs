@@ -2472,6 +2472,9 @@ fn run_single_demo(
 
     let general_settings = GeneralSettings::from_config_opt(&config);
     let mut analyser = analyse_bytes_with_settings_and_threads(&file_bytes, algorithms, &general_settings, args.max_threads)?;
+    if let Some(reason) = &analyser.parse_error {
+        eprintln!("Warning: analysis stopped early. Results are partial. {reason}");
+    }
 
     // If ignoring marked cheaters, filter detections
     if ignore_marked {

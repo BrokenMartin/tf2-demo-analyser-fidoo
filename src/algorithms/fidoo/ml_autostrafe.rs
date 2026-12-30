@@ -21,10 +21,8 @@ use std::sync::OnceLock;
 use anyhow::Error;
 use serde::Deserialize;
 use serde_json::json;
-use tf_demo_parser::demo::data::DemoTick;
-use tf_demo_parser::demo::message::Message;
 use tf_demo_parser::demo::vector::Vector;
-use tf_demo_parser::{MessageType, ParserState};
+use tf_demo_parser::ParserState;
 
 use crate::base::cheat_analyser_base::{CheatAnalyserState, Player, PlayerState, Team};
 use crate::fast::{BoosterJson, Compare, Forest, PerPlayer, PropInterest, NO_PID};
@@ -345,6 +343,16 @@ impl Default for PlayerTracker {
 }
 
 impl PlayerTracker {
+    /// Discard unfinished motion before checking for a landing, even on a grounded death snapshot.
+    #[inline(always)]
+    fn can_sample(&mut self, player: &Player) -> bool {
+        if player.state != PlayerState::Alive || matches!(player.team, Team::Other | Team::Spectator) {
+            self.clear_flight(NO_SIM_TICK);
+            return false;
+        }
+        true
+    }
+
     #[inline(always)]
     fn clear_flight(&mut self, last_sim_tick: i64) {
         self.samples.clear();
@@ -1272,8 +1280,6 @@ pub struct MlAutoStrafe {
     flight: Box<Flight>,
     /// The frames of all usable flights
     kept_frames: Vec<KeptFrame>,
-    host_entity: Option<u32>,
-    is_stv: bool,
     /// All usable flights and scored players. Computing them is slow, so `finish` only fills them for
     /// the training data (`keeps_training_data`).
     pub flights: Vec<FlightRecord>,
@@ -1294,8 +1300,6 @@ impl MlAutoStrafe {
             player_trackers: PerPlayer::default(),
             flight: Box::new(Flight::new()),
             kept_frames: Vec::new(),
-            host_entity: None,
-            is_stv: false,
             flights: Vec::new(),
             units: Vec::new(),
             sample_every: 1,
@@ -1557,10 +1561,6 @@ impl<'a> CheatAlgorithm<'a> for MlAutoStrafe {
         Some(&mut self.params)
     }
 
-    fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
-        Ok(vec![MessageType::ServerInfo])
-    }
-
     fn fast_props(&self) -> Option<Vec<PropInterest>> {
         Some(vec![])
     }
@@ -1568,25 +1568,9 @@ impl<'a> CheatAlgorithm<'a> for MlAutoStrafe {
     fn init(&mut self) -> Result<(), Error> {
         self.player_trackers.clear();
         self.kept_frames.clear();
-        self.host_entity = None;
-        self.is_stv = false;
         self.flights.clear();
         self.units.clear();
         Ok(())
-    }
-
-    fn on_message(
-        &mut self,
-        message: &Message,
-        _state: &CheatAnalyserState,
-        _parser_state: &ParserState,
-        _tick: DemoTick,
-    ) -> Result<Vec<Detection>, Error> {
-        if let Message::ServerInfo(info) = message {
-            self.is_stv = info.stv;
-            self.host_entity = Some(info.player_slot as u32 + 1);
-        }
-        Ok(vec![])
     }
 
     fn on_tick(
@@ -1595,23 +1579,21 @@ impl<'a> CheatAlgorithm<'a> for MlAutoStrafe {
         _parser_state: &ParserState,
     ) -> Result<Vec<Detection>, Error> {
         let tick = u32::from(state.tick);
-        let host = if self.is_stv { None } else { self.host_entity };
 
         for (player, fast) in state.fast_players() {
-            if fast.pid == NO_PID
-                || matches!(player.team, Team::Other | Team::Spectator)
-                || (player.state != PlayerState::Alive && Some(u32::from(player.entity)) == host)
-            {
+            if fast.pid == NO_PID {
                 continue;
             }
 
             let tracker = self.player_trackers.entry(fast.pid);
+            if !tracker.can_sample(player) {
+                continue;
+            }
             if player.flags & 1 == 1 {
                 if tracker.last_sim_tick == NO_SIM_TICK {
                     continue;
                 }
-                // The original's JankGuard never gets an event (only ServerInfo is handled), so no
-                // spawn or teleport counts, just the start of the demo.
+                // Skip landings in the first 30 ticks of the demo.
                 if tracker.samples.len() >= MIN_AIRBORNE_TICKS && tick > 30 {
                     self.landed(fast.pid, fast.sid);
                 }
@@ -1746,6 +1728,26 @@ impl<'a> CheatAlgorithm<'a> for MlAutoStrafe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn death_discards_pending_flight_before_respawn() {
+        let mut player = Player { team: Team::Blue, state: PlayerState::Alive, ..Player::default() };
+        let mut tracker = PlayerTracker::default();
+        let sample = Sample { position: player.position, view_yaw: 0.0, tick: 40, dt: 1, flags: 0 };
+        for state in [PlayerState::Dying, PlayerState::Death, PlayerState::Respawnable] {
+            tracker.samples.resize(MIN_AIRBORNE_TICKS, sample);
+            tracker.last_sim_tick = 40;
+            tracker.first_vz = 200.0;
+            player.state = state;
+            player.flags = 1;
+            assert!(!tracker.can_sample(&player));
+            player.state = PlayerState::Alive;
+            assert!(tracker.can_sample(&player));
+            assert!(tracker.samples.is_empty());
+            assert_eq!(tracker.last_sim_tick, NO_SIM_TICK);
+            assert_eq!(tracker.first_vz, 0.0);
+        }
+    }
 
     /// The original quadratic `binom_score`, kept to check the linear one gives identical bits.
     fn binom_score_reference(x: u32, n: u32, p: f64) -> f64 {

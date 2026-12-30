@@ -361,7 +361,7 @@ mod tests {
             "fidoo/recorder_crithack",
             "recorder_aim_assist",
             "fidoo/tampered",
-            "fidoo/lboxaimbot",
+            "fidoo/recorder_aimbot",
             "j_backtrack",
             "amalgam_triggerbot",
         ] {

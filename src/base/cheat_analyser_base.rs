@@ -863,6 +863,8 @@ fn prop_info(cache: &mut PropInfoCache, identifier: SendPropIdentifier) -> PropI
 }
 
 pub struct CheatAnalyser<'a> {
+    collect_commands: bool,
+    console_queue_bytes: usize,
     pub state: CheatAnalyserState,
     pub algorithms: Vec<Box<dyn CheatAlgorithm<'a> + 'a + Send>>,
     pub detections: Vec<Detection>,
@@ -904,6 +906,8 @@ pub struct CheatAnalyser<'a> {
 impl<'a> Default for CheatAnalyser<'a> {
     fn default() -> Self {
         Self {
+            console_queue_bytes: 0,
+            collect_commands: true,
             state: Default::default(),
             algorithms: Default::default(),
             detections: Default::default(),
@@ -1126,11 +1130,11 @@ impl BorrowMessageHandler for CheatAnalyser<'_> {
 }
 
 impl crate::base::demo_handler_base::DemoHandlerAnalyser for CheatAnalyser<'_> {
-    fn handle_user_cmd(&mut self, packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) {
-        self.state.user_cmds.push(packet);
+    fn handle_user_cmd(&mut self, packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) -> tf_demo_parser::Result<()> {
+        CheatAnalyser::handle_user_cmd(self, packet)
     }
-    fn handle_console_cmd(&mut self, packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) {
-        self.state.console_cmds.push(packet);
+    fn handle_console_cmd(&mut self, packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) -> tf_demo_parser::Result<()> {
+        CheatAnalyser::handle_console_cmd(self, packet)
     }
     fn handle_packet_info(&mut self, packet: &PacketInfo) {
         self.update_running();
@@ -1171,6 +1175,8 @@ impl<'a> CheatAnalyser<'a> {
         let algorithm_count = algorithms.len();
         let whole_demo: Vec<bool> = algorithms.iter().map(|algorithm| algorithm.needs_whole_demo()).collect();
         let analyser = Self {
+            console_queue_bytes: 0,
+            collect_commands: algorithms.is_empty() || algorithms.iter().any(|a| a.needs_command_queues()),
             state: Default::default(),
             algorithms,
             detections: Vec::new(),
@@ -1292,12 +1298,38 @@ impl<'a> CheatAnalyser<'a> {
             .collect()
     }
 
-    pub fn handle_user_cmd(&mut self, packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) {
+    pub fn handle_user_cmd(&mut self, packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) -> tf_demo_parser::Result<()> {
+        if !self.collect_commands {
+            return Ok(());
+        }
+        // Algorithms share these queues until NetTick. A demo may omit that tick.
+        if self.state.user_cmds.len() >= 1024 {
+            return Err(tf_demo_parser::ParseError::InvalidDemo("Too many user commands between network ticks"));
+        }
         self.state.user_cmds.push(packet);
+        Ok(())
     }
 
-    pub fn handle_console_cmd(&mut self, packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) {
+    pub fn handle_console_cmd(&mut self, packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) -> tf_demo_parser::Result<()> {
+        if !self.collect_commands {
+            return Ok(());
+        }
+        // Signon and configuration changes can produce hundreds of short commands.
+        // Charge retained text plus a minimum for each record, even empty ones.
+        const QUEUE_BUDGET: usize = 4 * 1024 * 1024;
+        const RECORD_COST: usize = 256;
+        if self.state.console_cmds.is_empty() {
+            self.console_queue_bytes = 0;
+        }
+        let cost = RECORD_COST.saturating_add(packet.command.capacity());
+        if cost > QUEUE_BUDGET - self.console_queue_bytes {
+            return Err(tf_demo_parser::ParseError::InvalidDemo(
+                "Console command memory limit exceeded between network ticks",
+            ));
+        }
+        self.console_queue_bytes += cost;
         self.state.console_cmds.push(packet);
+        Ok(())
     }
 
     pub fn init(&mut self) -> Result<(), Error> {

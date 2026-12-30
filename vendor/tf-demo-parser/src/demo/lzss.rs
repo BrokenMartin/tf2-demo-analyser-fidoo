@@ -32,12 +32,15 @@ fn decompress_(input: &[u8], output: &mut Vec<u8>) -> Option<()> {
                     return None;
                 }
 
-                let start = output.len() - pos - 1;
+                let start = output.len().checked_sub(pos + 1)?;
                 // can't do extend_from_within since it start + count can be larger than output.len
                 for i in 0..count {
                     output.push(*output.get(start + i)?);
                 }
             } else {
+                if output.len() >= target_len {
+                    return None;
+                }
                 output.push(read_byte()?);
             }
             cmd_byte >>= 1;

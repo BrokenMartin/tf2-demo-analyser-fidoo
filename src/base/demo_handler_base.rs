@@ -17,8 +17,12 @@ use tf_demo_parser::demo::header::Header;
 use std::borrow::Cow;
 
 pub trait DemoHandlerAnalyser: MessageHandler {
-    fn handle_user_cmd(&mut self, _packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) {}
-    fn handle_console_cmd(&mut self, _packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) {}
+    fn handle_user_cmd(&mut self, _packet: tf_demo_parser::demo::packet::usercmd::UserCmdPacket) -> Result<()> {
+        Ok(())
+    }
+    fn handle_console_cmd(&mut self, _packet: tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket) -> Result<()> {
+        Ok(())
+    }
     fn handle_packet_info(&mut self, _packet: &PacketInfo) {}
 }
 
@@ -148,10 +152,10 @@ impl<'a, T: DemoHandlerAnalyser> CheatDemoHandler<'a, T> {
                 });
             }
             Packet::UserCmd(packet) => {
-                self.analyser.handle_user_cmd(packet);
+                self.analyser.handle_user_cmd(packet)?;
             }
             Packet::ConsoleCmd(packet) => {
-                self.analyser.handle_console_cmd(packet);
+                self.analyser.handle_console_cmd(packet)?;
             }
             _ => {}
         };
@@ -223,5 +227,100 @@ impl<T: DemoHandlerAnalyser + BorrowMessageHandler> CheatDemoHandler<'_, T> {
     #[allow(dead_code)]
     pub fn borrow_output(&self) -> &T::Output {
         self.analyser.borrow_output(&self.state_handler)
+    }
+}
+
+#[cfg(test)]
+mod resource_limits {
+    use super::*;
+    use crate::base::cheat_analyser_base::CheatAnalyser;
+    use tf_demo_parser::demo::packet::{consolecmd::ConsoleCmdPacket, usercmd::UserCmdPacket};
+    use tf_demo_parser::{Demo, Parse};
+
+    #[test]
+    fn table_limits_accumulate_across_messages_and_reset_per_packet() {
+        use bitbuffer::{BitWriteStream, LittleEndian};
+        use tf_demo_parser::demo::message::{PacketBudget, StringTableMeta, UpdateStringTableMessage};
+        use tf_demo_parser::demo::parser::Encode;
+
+        let mut state = ParserState::new(24, |_| false, false);
+        state.string_tables.push(StringTableMeta { max_entries: 64, fixed_userdata_size: None });
+        for (count, text_len, allowed, reason) in [
+            (32, 4, 1024, "entry limit"),
+            (1, 8190, 2048, "byte limit"),
+        ] {
+            let update = UpdateStringTableMessage {
+                table_id: 0,
+                entries: (0..count).map(|i| (i, StringTableEntry {
+                    text: Some("a".repeat(text_len).into()),
+                    extra_data: None,
+                })).collect(),
+            };
+            let mut bytes = vec![];
+            update.encode(&mut BitWriteStream::new(&mut bytes, LittleEndian), &state).unwrap();
+            let demo = Demo::new(&bytes);
+            let read = |budget: &mut PacketBudget| Message::from_type_bounded(
+                MessageType::UpdateStringTable, &mut demo.get_stream(), &state, budget,
+            );
+            let mut budget = PacketBudget::default();
+            for _ in 0..allowed {
+                read(&mut budget).unwrap();
+            }
+            assert!(read(&mut budget).unwrap_err().to_string().contains(reason));
+            read(&mut PacketBudget::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn command_queues_stop_before_dispatching_excess_commands() {
+        let mut handler = CheatDemoHandler::with_analyser(CheatAnalyser::new(vec![]));
+        let user = UserCmdPacket::parse(
+            &mut Demo::new(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]).get_stream(),
+            &handler.state_handler,
+        ).unwrap();
+        let console = ConsoleCmdPacket { tick: 1.into(), command: String::new() };
+        for _ in 0..1024 {
+            handler.handle_packet(Packet::UserCmd(user.clone())).unwrap();
+        }
+        for _ in 0..16_384 {
+            handler.handle_packet(Packet::ConsoleCmd(console.clone())).unwrap();
+        }
+        assert!(handler.handle_packet(Packet::UserCmd(user)).is_err());
+        assert!(handler.handle_packet(Packet::ConsoleCmd(console)).is_err());
+        assert_eq!(handler.analyser.state.user_cmds.len(), 1024);
+        assert_eq!(handler.analyser.state.console_cmds.len(), 16_384);
+    }
+
+    #[test]
+    fn short_console_bursts_are_preserved_and_text_counts_towards_budget() {
+        let mut analyser = CheatAnalyser::new(vec![]);
+        let mut cmd = ConsoleCmdPacket { tick: 0.into(), command: "x".repeat(200) };
+        for _ in 0..479 {
+            analyser.handle_console_cmd(cmd.clone()).unwrap();
+        }
+        assert_eq!(analyser.state.console_cmds.len(), 479);
+        cmd.command = "x".repeat(16_000);
+        assert!((0..256).any(|_| analyser.handle_console_cmd(cmd.clone()).is_err()));
+        analyser.state.console_cmds.clear();
+        analyser.handle_console_cmd(cmd).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local reference and PoC demos"]
+    fn combined_demo_stops_at_command_limit() {
+        for (path, manipulated) in [
+            ("reference_demos/autostrafe.dem", false),
+            ("reference_demos/ml_bot_behavior/76561198791197210_76561199832405074_76561198791336946_76561198788881626_76561199888596259_76561198692069364_76561198791112727.dem", false),
+            ("poc/analyser_fork_bomb_combined.dem", true),
+        ] {
+            let bytes = std::fs::read(path).unwrap();
+            let result = crate::lib::algorithm::analyse_sequential(&Demo::new(&bytes), vec![]);
+            if manipulated {
+                let error = result.err().expect("expected a command limit");
+                assert!(error.to_string().contains("Too many user commands"), "{error}");
+            } else {
+                assert_eq!(result.unwrap().parse_error, None);
+            }
+        }
     }
 }

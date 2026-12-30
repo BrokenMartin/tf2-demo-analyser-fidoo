@@ -2,7 +2,7 @@ use bitbuffer::{BitRead, BitWrite, BitWriteStream, LittleEndian};
 use serde::{Deserialize, Serialize};
 
 use crate::demo::data::DemoTick;
-use crate::demo::message::{Message, MessageType};
+use crate::demo::message::{Message, MessageType, PacketBudget};
 use crate::demo::parser::Encode;
 use crate::demo::vector::Vector;
 use crate::{Parse, ParserState, Result, Stream};
@@ -73,6 +73,7 @@ impl<'a> Parse<'a> for MessagePacket<'a> {
         let mut packet_data = stream.read_bits(length as usize * 8)?;
 
         let mut messages = Vec::with_capacity(8);
+        let mut budget = PacketBudget::default();
         while packet_data.bits_left() > 6 {
             let message_type = MessageType::read(&mut packet_data)?;
             #[cfg(feature = "trace")]
@@ -83,7 +84,12 @@ impl<'a> Parse<'a> for MessagePacket<'a> {
             if state.should_parse_message(message_type) && message_type != MessageType::Empty {
                 #[cfg(feature = "trace")]
                 event!(Level::TRACE, "parsing message");
-                messages.push(Message::from_type(message_type, &mut packet_data, state)?);
+                if messages.len() >= PacketBudget::MAX_MESSAGES {
+                    return Err(crate::ParseError::InvalidDemo("Packet message limit exceeded"));
+                }
+                messages.push(Message::from_type_bounded(
+                    message_type, &mut packet_data, state, &mut budget,
+                )?);
             } else {
                 #[cfg(feature = "trace")]
                 event!(Level::TRACE, "skipping message");

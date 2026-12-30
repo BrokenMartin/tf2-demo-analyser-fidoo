@@ -1,118 +1,118 @@
 {
   "algorithms": {
     "fidoo/auto_backstab": {
-      "ms_per_1k_ticks": 0.3848186374140119,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.45342288522577795,
+      "samples": 314,
       "source_hash": "ed32733098091ecb"
     },
     "fidoo/building_aimbot": {
-      "ms_per_1k_ticks": 0.6539387769035998,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.6664392667910138,
+      "samples": 308,
       "source_hash": "407347fd3bb8b481"
     },
     "fidoo/bunnyhop": {
-      "ms_per_1k_ticks": 0.3691326970162594,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.4307979618133866,
+      "samples": 313,
       "source_hash": "6f8575467de912eb"
     },
     "fidoo/duckspeed": {
-      "ms_per_1k_ticks": 0.2626843982800974,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.3153783064788114,
+      "samples": 313,
       "source_hash": "9d0054a82481c5b7"
     },
     "fidoo/invalid_equip_region": {
-      "ms_per_1k_ticks": 0.44720580753949624,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.506286882633314,
+      "samples": 313,
       "source_hash": "90d93a128c7497d6"
     },
     "fidoo/ml_aimbot": {
-      "ms_per_1k_ticks": 0.624219546052741,
-      "samples": 939,
+      "ms_per_1k_ticks": 0.5302680473656852,
+      "samples": 2479,
       "source_hash": "0fa6272126cc58b4"
     },
     "fidoo/ml_autobackstab": {
-      "ms_per_1k_ticks": 0.3773304053165203,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.398051140887135,
+      "samples": 313,
       "source_hash": "e70d43dbccabb83a"
     },
     "fidoo/ml_autostrafe": {
-      "ms_per_1k_ticks": 0.5285776989039299,
-      "samples": 49,
-      "source_hash": "370af3519a7fecc8"
+      "ms_per_1k_ticks": 0.4457089252286209,
+      "samples": 104,
+      "source_hash": "a40f4e6708883619"
     },
     "fidoo/ml_backtrack": {
-      "ms_per_1k_ticks": 0.3820644146035743,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.4218483816319862,
+      "samples": 308,
       "source_hash": "033c71c2fa2966e3"
     },
     "fidoo/ml_bot_behavior": {
-      "ms_per_1k_ticks": 2.9151493159365636,
-      "samples": 49,
-      "source_hash": "0f59a6132a6e228b"
+      "ms_per_1k_ticks": 3.0777051353177636,
+      "samples": 35,
+      "source_hash": "e8b0a2463199e402"
     },
     "fidoo/ml_plain_projectile": {
-      "ms_per_1k_ticks": 0.714040295446009,
-      "samples": 49,
-      "source_hash": "4f3caf8764606a1b"
+      "ms_per_1k_ticks": 1.2205083770863363,
+      "samples": 33,
+      "source_hash": "81b2c9db47d3a764"
     },
     "fidoo/ml_psilent": {
-      "ms_per_1k_ticks": 0.5627481112668351,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.7434497047145786,
+      "samples": 313,
       "source_hash": "a03c6cd6afd6699f"
     },
     "fidoo/ml_silent_aim": {
-      "ms_per_1k_ticks": 1.0403881169260163,
-      "samples": 49,
+      "ms_per_1k_ticks": 1.0725392772089801,
+      "samples": 734,
       "source_hash": "c2d1625455c0dc71"
     },
     "fidoo/ml_tickbase": {
-      "ms_per_1k_ticks": 1.1506173633197174,
-      "samples": 49,
-      "source_hash": "60f0bdd170a0c8f0"
+      "ms_per_1k_ticks": 1.2823783973599279,
+      "samples": 33,
+      "source_hash": "6b37a176c4812eee"
     },
     "fidoo/ml_triggerbot": {
-      "ms_per_1k_ticks": 1.5826319343145951,
-      "samples": 49,
+      "ms_per_1k_ticks": 2.0523602732690964,
+      "samples": 308,
       "source_hash": "0cad1d6cd6779495"
     },
     "fidoo/nospread": {
-      "ms_per_1k_ticks": 0.978368825355198,
-      "samples": 49,
+      "ms_per_1k_ticks": 1.0443394759775189,
+      "samples": 313,
       "source_hash": "57011b6dd3ef5d14"
     },
     "fidoo/plain_aimbot": {
-      "ms_per_1k_ticks": 2.5798346512330825,
-      "samples": 8548,
+      "ms_per_1k_ticks": 2.4039876571321956,
+      "samples": 8812,
       "source_hash": "f25e815be9d95399"
     },
     "fidoo/psilent5": {
-      "ms_per_1k_ticks": 0.5865349642832194,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.802059412895529,
+      "samples": 313,
       "source_hash": "3bc62514d42ff5d5"
     },
     "fidoo/pyro_aimbot": {
-      "ms_per_1k_ticks": 0.54430748630543,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.6401864188364108,
+      "samples": 313,
       "source_hash": "e51f59e849838c34"
     },
     "fidoo/silent_aim": {
-      "ms_per_1k_ticks": 0.7890420908048804,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.8455102086620778,
+      "samples": 313,
       "source_hash": "46dfce9d58fef5dc"
     },
     "fidoo/sniperaim": {
-      "ms_per_1k_ticks": 0.5541302852343616,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.5815483135612294,
+      "samples": 313,
       "source_hash": "d9abf51aca050579"
     },
     "skiesred/oob_pitch": {
-      "ms_per_1k_ticks": 0.18804044530535707,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.22457781776463698,
+      "samples": 313,
       "source_hash": "13b947cde13cc26d"
     },
     "viewangles_180degrees": {
-      "ms_per_1k_ticks": 0.3936787284449022,
-      "samples": 49,
+      "ms_per_1k_ticks": 0.5110604462338082,
+      "samples": 313,
       "source_hash": "677fa8f3861794d3"
     }
   }

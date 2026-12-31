@@ -55,6 +55,10 @@ pub mod lib {
     pub mod general_settings;
     #[cfg(any(feature = "gui", test))]
     pub mod gui_config;
+    #[cfg(any(feature = "gui", test))]
+    pub mod file_associations;
+    #[cfg(any(feature = "gui", test))]
+    pub mod gui_instance;
     pub mod live_scan;
     pub mod parameters;
     pub mod recording_date;

@@ -14,6 +14,34 @@ use crate::{Parse, ParseError, ParserState, ReadResult, Result, Stream};
 use std::borrow::Cow;
 use std::cmp::min;
 
+// Both packet readers retain all messages until dispatch. Charge declared sizes
+// before allocating, including decoded streams retained for round trips.
+#[derive(Default)]
+pub struct PacketBudget {
+    entries: usize,
+    decoded_bytes: usize,
+}
+
+impl PacketBudget {
+    pub const MAX_MESSAGES: usize = 8192;
+
+    fn entries(&mut self, count: u16) -> Result<()> {
+        self.entries += usize::from(count);
+        if self.entries > 32768 {
+            return Err(ParseError::InvalidDemo("String table entry limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn decoded(&mut self, bytes: usize) -> Result<()> {
+        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
+        if self.decoded_bytes > 16 * 1024 * 1024 {
+            return Err(ParseError::InvalidDemo("String table byte limit exceeded"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(bound(deserialize = "'a: 'static"))]
@@ -59,6 +87,16 @@ impl From<&StringTable<'_>> for StringTableMeta {
 
 impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
     fn parse(stream: &mut Stream<'a>, state: &ParserState) -> Result<Self> {
+        Self::parse_bounded(stream, state, &mut PacketBudget::default())
+    }
+}
+
+impl<'a> CreateStringTableMessage<'a> {
+    pub(super) fn parse_bounded(
+        stream: &mut Stream<'a>,
+        state: &ParserState,
+        budget: &mut PacketBudget,
+    ) -> Result<Self> {
         let name = stream.read()?;
         let max_entries: u16 = stream.read()?;
         let encode_bits = log_base2(max_entries);
@@ -73,6 +111,8 @@ impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
 
         let compressed = stream.read()?;
 
+        budget.entries(entity_count)?;
+        budget.decoded((length as usize).div_ceil(8))?;
         let mut table_data = stream.read_bits(length as usize)?;
         let mut snappy_data = None;
 
@@ -86,11 +126,7 @@ impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
                 ));
             }
 
-            if decompressed_size > 100 * 1024 * 1024 {
-                return Err(ParseError::InvalidDemo(
-                    "Invalid decompressed string table size",
-                ));
-            }
+            budget.decoded(decompressed_size as usize)?;
 
             let magic = table_data.read_string(Some(4))?;
 
@@ -120,6 +156,9 @@ impl<'a> Parse<'a> for CreateStringTableMessage<'a> {
                 }
                 "LZSS" => {
                     let compressed_data = table_data.read_bytes(compressed_size as usize - 4)?;
+                    if compressed_data.get(..4) != Some(decompressed_size.to_le_bytes().as_slice()) {
+                        return Err(ParseError::InvalidDemo("Inconsistent LZSS output size"));
+                    }
                     let mut decompressed_data = Vec::with_capacity(decompressed_size as usize);
                     decompress(&compressed_data, &mut decompressed_data);
 
@@ -281,6 +320,16 @@ pub struct UpdateStringTableMessage<'a> {
 
 impl<'a> Parse<'a> for UpdateStringTableMessage<'a> {
     fn parse(stream: &mut Stream<'a>, state: &ParserState) -> Result<Self> {
+        Self::parse_bounded(stream, state, &mut PacketBudget::default())
+    }
+}
+
+impl<'a> UpdateStringTableMessage<'a> {
+    pub(super) fn parse_bounded(
+        stream: &mut Stream<'a>,
+        state: &ParserState,
+        budget: &mut PacketBudget,
+    ) -> Result<Self> {
         let table_id = stream.read_sized(5)?;
 
         let changed: u16 = if stream.read()? { stream.read()? } else { 1 };
@@ -289,7 +338,11 @@ impl<'a> Parse<'a> for UpdateStringTableMessage<'a> {
         let mut data = stream.read_bits(length as usize)?;
 
         let entries = match state.string_tables.get(table_id as usize) {
-            Some(table) => parse_string_table_update(&mut data, table, changed),
+            Some(table) => {
+                budget.entries(changed)?;
+                budget.decoded((length as usize).div_ceil(8))?;
+                parse_string_table_update(&mut data, table, changed)
+            }
             None => return Err(ParseError::StringTableNotFound(table_id)),
         }?;
 

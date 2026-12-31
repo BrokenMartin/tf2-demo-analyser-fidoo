@@ -1,6 +1,6 @@
 [package]
 name = "analysis-template"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 default-run = "cli"
 
@@ -60,7 +60,7 @@ rayon = { version = "1.10", optional = true }
 unsafe-libopus = { version = "0.2.0", optional = true }
 
 [features]
-gui = [ "eframe", "egui", "dep:rfd" ]
+gui = [ "eframe", "egui", "dep:rfd", "dep:windows-sys" ]
 experimental = [
     "dep:unsafe-libopus",
 ]
@@ -73,6 +73,12 @@ legacy = []
 [[bin]]
 name = "gui"
 required-features = [ "gui" ]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

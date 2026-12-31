@@ -80,6 +80,8 @@ counters!(
     stuck, stuck_jumping,
     // walking the same path again
     path_n, rep_n, rep_exact, rep_near, rep_exp, rep_heading, pingpong,
+    // Supplemental evidence only. Keep the trained model's feature order and formulas unchanged.
+    cadence, cadence_held, cadence_turns, ramps,
 );
 
 pub const N: usize = C::COUNT as usize;
@@ -1432,6 +1434,68 @@ fn spin_counter(work: &Work, n: usize, c: &mut Counters) {
     }
 }
 
+/// A one-tick pause between batches. Count how often both axes hold exactly still
+/// through that update, then change together on the next one.
+fn cadence_counters(work: &Work, c: &mut Counters) {
+    if c[C::batched as usize] == 0.0 || c[C::step1 as usize] == 0.0 {
+        return;
+    }
+    for (start, gaps) in work.dt.windows(6).enumerate() {
+        if gaps != [4, 4, 1, 5, 4, 4] {
+            continue;
+        }
+        add!(c, cadence, 1.0);
+        let hold = start + 2;
+        if work.dyaw[hold].abs() < 0.1 && work.dpitch[hold].abs() < 0.1 {
+            add!(c, cadence_held, 1.0);
+            if work.dyaw[hold + 1].abs() > 1.0 && work.dpitch[hold + 1].abs() > 0.1 {
+                add!(c, cadence_turns, 1.0);
+            }
+        }
+    }
+}
+
+/// A turn accelerating from near rest at 0.1 degrees/tick². Fit the initial
+/// speed from the endpoints, then check every intermediate yaw within about
+/// one network bin. Use unwrapped angles and actual simulation time.
+fn ramp_counters(work: &Work, c: &mut Counters) {
+    let n = work.sim.len();
+    let mut i = 0;
+    while i + 8 < n {
+        let start = i;
+        i += 1;
+        let first = work.dyaw[i];
+        if first.abs() < 0.1 || first.abs() > work.dt[i] as f32 {
+            continue;
+        }
+        let mut end = start + 8;
+        while end < n && work.sim[end] - work.sim[start] < 22 {
+            end += 1;
+        }
+        if end == n {
+            break;
+        }
+        let elapsed = (work.sim[end] - work.sim[start]) as f64;
+        let direction = first.signum() as f64;
+        let yaw = |k: usize| direction * (work.turned[k] - work.turned[start]);
+        let speed = yaw(end) / elapsed - 0.05 * elapsed;
+        if !(-0.1..=0.8).contains(&speed) {
+            continue;
+        }
+        if (start + 1..end).all(|k| {
+            let t = (work.sim[k] - work.sim[start]) as f64;
+            (yaw(k) - t * (speed + 0.05 * t)).abs() <= 0.36
+        }) {
+            add!(c, ramps, 1.0);
+            // Count a long sweep only once.
+            i = end;
+            while i + 1 < n && work.dyaw[i + 1] * first > 0.0 {
+                i += 1;
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn view_counters(s: &[Sample], work: &mut Work, c: &mut Counters) {
     let n = s.len();
@@ -1440,6 +1504,8 @@ fn view_counters(s: &[Sample], work: &mut Work, c: &mut Counters) {
         spin_counter(work, n, c);
     }
     travel_sums(work, n, c);
+    cadence_counters(work, c);
+    ramp_counters(work, c);
     run_counters(s, work, c);
     heading_counters(s, work, c);
 }
@@ -1695,10 +1761,72 @@ fn fit_counters(s: &[Sample], work: &mut Work, c: &mut Counters) {
 }
 
 /// Readable signs for the reviewer. They explain a flag, the score comes from the model only.
-fn evidence(c: &Counters) -> Vec<String> {
+/// Two repeatable turn patterns poorly represented in the original labels.
+/// A timing pattern by itself or a single smooth turn is not enough.
+#[derive(Clone, Copy)]
+enum TurnPattern {
+    Batched,
+    Accelerating,
+}
+
+impl TurnPattern {
+    fn score(total: &Counters, windows: &[&mut WindowRecord]) -> Option<(Self, f32)> {
+        let v = |k: C| total[k as usize];
+        let pattern = if v(C::cadence) >= 60.0
+            && v(C::cadence) >= 0.075 * v(C::steps)
+            && v(C::cadence_held) >= 0.99 * v(C::cadence)
+            && v(C::cadence_turns) >= 0.25 * v(C::cadence)
+            && v(C::turn_n) >= 60.0
+            && v(C::turn_pitch_flat) <= 0.18 * v(C::turn_n)
+        {
+            Self::Batched
+        // A controller can explain both accelerating turns and free walking.
+        // Also require frequent jumps against geometry and long view freezes.
+        } else if v(C::ramps) >= 10.0
+            && v(C::ramps) >= v(C::obs) / WINDOW_TICKS
+            && v(C::fit_loose_off) >= 10.0
+            && v(C::fit_loose_off) >= 0.06 * v(C::fit_n)
+            && v(C::frozen_long_active) >= 0.2 * v(C::obs)
+            && v(C::jump_blocked) >= 5.0
+            && 3.0 * v(C::jump_blocked) >= v(C::jumps)
+            && windows.iter().filter(|w| w.counters[C::jump_blocked as usize] > 0.0).count() >= 2
+        {
+            Self::Accelerating
+        } else {
+            return None;
+        };
+        // Coverage, discounted by two windows for short sightings. This is
+        // a review score, not a probability from the trained model.
+        let support = windows.iter().filter(|w| pattern.hits(&w.counters) > 0.0).count();
+        (support >= 3).then_some((pattern, support as f32 / (windows.len() as f32 + 2.0)))
+    }
+
+    fn hits(self, c: &Counters) -> f32 {
+        match self {
+            Self::Batched if c[C::cadence_turns as usize] >= 5.0 => c[C::cadence_turns as usize],
+            Self::Batched => 0.0,
+            Self::Accelerating => c[C::ramps as usize],
+        }
+    }
+}
+
+fn evidence(c: &Counters, pattern: Option<TurnPattern>) -> Vec<String> {
     let v = |k: C| c[k as usize];
     let percent = |a: f32, b: f32| (100.0 * a / b.max(1.0)).round();
     let mut signs = Vec::new();
+    match pattern {
+        Some(TurnPattern::Batched) => signs.push(format!(
+            "{} two-axis turns after a frozen one-tick update in a repeating 4/4/1/5/4/4 tick sequence",
+            v(C::cadence_turns)
+        )),
+        Some(TurnPattern::Accelerating) => {
+            signs.push(format!("Turns accelerating at 0.1 degrees per tick squared for at least 22 ticks: {}", v(C::ramps)));
+            if v(C::jump_blocked) > 0.0 {
+                signs.push(format!("Jumps in place after being stationary: {}", v(C::jump_blocked)));
+            }
+        }
+        None => {}
+    }
     let mut sign = |found: bool, text: String| {
         if found {
             signs.push(text);
@@ -1836,12 +1964,16 @@ impl Default for MlBotBehavior {
 }
 
 impl<'a> CheatAlgorithm<'a> for MlBotBehavior {
+    fn needs_command_queues(&self) -> bool {
+        false // Only networked player state is sampled.
+    }
+
     fn algorithm_name(&self) -> &str {
         ALGORITHM_NAME
     }
 
     fn tooltip(&self) -> &'static str {
-        "Detects bots by their movement: walking in directions no movement key gives, eased or frozen views, exactly repeated paths and timed jumps when stuck on geometry. Scores the whole demo, separately for every name the player used; the detections are the most robotic moments."
+        "Looks for bot movement, including repeated paths, timed jumps, unusual walking directions, frozen views and precisely timed or accelerating turns. Scores the whole demo separately for each name and marks moments to review."
     }
 
     // Never hidden by the global sliding window: aggregates its evidence per player over the whole demo
@@ -1930,17 +2062,29 @@ impl<'a> CheatAlgorithm<'a> for MlBotBehavior {
                     if observed < min_ticks as f32 {
                         continue;
                     }
-                    let score = m.player.probability(&features_of(&total));
+                    let model_score = m.player.probability(&features_of(&total));
+                    let pattern = TurnPattern::score(&total, &kept).filter(|(_, score)| *score > model_score);
+                    let score = pattern.map_or(model_score, |(_, score)| score);
                     if score < min_score {
                         continue;
+                    }
+                    let pattern = pattern.map(|(p, _)| p);
+                    if let Some(p) = pattern {
+                        kept.retain(|w| p.hits(&w.counters) > 0.0);
                     }
                     for w in kept.iter_mut() {
                         w.score = m.window.probability(&features_of(&w.counters));
                     }
-                    kept.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.start_tick.cmp(&b.start_tick)));
+                    // For a controller-like turn, show the blocked jumps first.
+                    let rank = |w: &WindowRecord| match pattern {
+                        Some(p @ TurnPattern::Accelerating) => (w.counters[C::jump_blocked as usize] as u32, p.hits(&w.counters) as u32),
+                        Some(p) => (0, p.hits(&w.counters) as u32),
+                        None => (0, 0),
+                    };
+                    kept.sort_by(|a, b| rank(b).cmp(&rank(a)).then(b.score.total_cmp(&a.score)).then(a.start_tick.cmp(&b.start_tick)));
                     kept.truncate(max_detections.max(1) as usize);
                     kept.sort_by_key(|w| w.start_tick);
-                    let overall = evidence(&total);
+                    let overall = evidence(&total, pattern);
                     for w in kept {
                         detections.push(Detection {
                             tick: w.start_tick,
@@ -1948,12 +2092,13 @@ impl<'a> CheatAlgorithm<'a> for MlBotBehavior {
                             player: sid,
                             data: json!({
                                 "player_score": score,
+                                "model_score": model_score,
                                 "window_score": w.score,
                                 "start_tick": w.start_tick,
                                 "end_tick": w.end_tick,
                                 "name": w.name,
                                 "observed_seconds": (observed / TICKRATE).round(),
-                                "signs": evidence(&w.counters),
+                                "signs": evidence(&w.counters, pattern),
                                 "overall_signs": overall,
                             }),
                         });
@@ -2006,6 +2151,75 @@ mod tests {
     #[test]
     fn model_matches_features() {
         assert!(model().is_some());
+    }
+
+    fn turn_samples(steps: &[i32], mut angles: impl FnMut(i32, i32) -> (f32, f32)) -> Counters {
+        let mut sim = 0;
+        let samples: Vec<_> = steps.iter().map(|&dt| {
+            sim += dt;
+            let (yaw, pitch) = angles(sim, dt);
+            let bin = 360.0 / 1023.0;
+            Sample {
+                sim: sim as i64, tick: sim as u32, x: 0.0, y: 0.0, z: 0.0,
+                yaw: wrap((yaw / bin).round() * bin), pitch, ground: true, duck: false,
+            }
+        }).collect();
+        let mut work = Work::default();
+        work.load(&samples);
+        let mut c = [0.0; N];
+        view_counters(&samples, &mut work, &mut c);
+        c[C::obs as usize] = sim as f32;
+        c
+    }
+
+    fn repeated_score(counters: Counters, copies: usize) -> Option<(TurnPattern, f32)> {
+        let window = WindowRecord { start_tick: 0, end_tick: 0, name: String::new(), player: 1, counters, score: f32::NAN };
+        let mut windows = vec![window; copies];
+        let kept: Vec<_> = windows.iter_mut().collect();
+        TurnPattern::score(&sum(&kept), &kept)
+    }
+
+    #[test]
+    fn batches_require_repeated_holds_and_two_axis_turns() {
+        let steps = [4, 4, 1, 5, 4, 4].repeat(45);
+        let simulate = |hold: bool, both: bool| {
+            let mut turns = 0;
+            turn_samples(&steps, |_, dt| {
+                if !hold || dt != 1 {
+                    turns += 1;
+                }
+                (turns as f32 * 7.0, if both { (turns % 2) as f32 } else { 0.0 })
+            })
+        };
+        let c = simulate(true, true);
+        assert_eq!(c[C::cadence_turns as usize], 44.0);
+        assert!(matches!(repeated_score(c, 3), Some((TurnPattern::Batched, score)) if score == 0.6));
+        assert!(repeated_score(c, 2).is_none());
+        assert!(repeated_score(simulate(false, true), 10).is_none());
+        assert!(repeated_score(simulate(true, false), 10).is_none());
+    }
+
+    #[test]
+    fn acceleration_requires_a_precise_curve_and_independent_walking_evidence() {
+        for direction in [-1.0, 1.0] {
+            let curve = |accel: f32| turn_samples(&[2, 3].repeat(20), |sim, _| {
+                let t = (sim - 2) as f32;
+                (direction * (175.0 + 0.3 * t + 0.5 * accel * t * t), 2.0)
+            });
+            let mut c = curve(0.1);
+            assert_eq!(c[C::ramps as usize], 1.0);
+            assert_eq!(curve(0.0)[C::ramps as usize], 0.0);
+            assert_eq!(curve(0.08)[C::ramps as usize], 0.0);
+            assert!(repeated_score(c, 12).is_none());
+            c[C::fit_n as usize] = 10.0;
+            c[C::fit_loose_off as usize] = 1.0;
+            assert!(repeated_score(c, 12).is_none());
+            c[C::frozen_long_active as usize] = 30.0;
+            assert!(repeated_score(c, 12).is_none());
+            c[C::jumps as usize] = 2.0;
+            c[C::jump_blocked as usize] = 1.0;
+            assert!(matches!(repeated_score(c, 12), Some((TurnPattern::Accelerating, _))));
+        }
     }
 
     #[test]

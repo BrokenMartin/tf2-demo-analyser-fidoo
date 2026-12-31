@@ -1,4 +1,6 @@
-#![cfg_attr(all(not(debug_assertions), not(algo_cost_learning)), windows_subsystem = "windows")]
+// Explorer launches a short-lived second process to forward files to the running GUI.
+// Windows would create a console before main() could forward the request.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +14,7 @@ use analysis_template::{
         general_settings::{format_hex_rgb, parse_hex_rgb, ColorSettings, GeneralSettings, ThreadLimitSettings, UiScaleSettings},
         live_scan::LiveRescan,
         gui_config::{self, Loaded, Profile, Profiles, Storage},
+        gui_instance::{Instance, Request},
         parameters::{Config, Parameter, Parameters},
     },
 };
@@ -50,6 +53,13 @@ fn main() {
 
 fn run_gui() -> Result<(), String> {
     let storage = Storage::discover()?;
+    let startup = analysis_template::lib::file_associations::startup_demo(std::env::args_os().skip(1));
+    let instance_dir = Storage::user_directory().map(|p| p.join("tf2-demo-analyser"))
+        .unwrap_or_else(|| storage.root.clone());
+    let Some(instance) = Instance::acquire(&instance_dir, startup.as_deref())
+        .map_err(|e| format!("Could not contact the analyser GUI: {e}"))? else {
+        return Ok(());
+    };
     analysis_template::lib::algorithm_costs::use_gui_cache(storage.root.join("cache"));
     let diagnostics = std::env::args_os().skip(1).any(|a| a == debug_log::DEBUG_FLAG);
     let log_result = debug_log::init(&storage.logs(), diagnostics);
@@ -90,13 +100,18 @@ fn run_gui() -> Result<(), String> {
         options,
         Box::new(move |cc| {
             install_fallback_fonts(&cc.egui_ctx);
-            let gui = Gui::new(storage, loaded);
+            let ctx = cc.egui_ctx.clone();
+            let requests = instance.listen(move || ctx.request_repaint())?;
+            let mut gui = Gui::new(storage, loaded, requests);
             debug_log!("GUI created");
             if debug_log::diagnostics_enabled() {
                 gui.start_debug_diagnostics();
             }
             gui.start_update_check(cc.egui_ctx.clone());
             cc.egui_ctx.set_zoom_factor(gui.applied_ui_scale as f32 / 100.0);
+            if let Some(path) = startup {
+                gui.open_path(&cc.egui_ctx, path, true);
+            }
             Ok(Box::new(gui))
         }),
     );
@@ -1170,6 +1185,8 @@ fn fetch_available_update() -> Option<AvailableUpdate> {
 }
 
 struct Gui {
+    requests: std::sync::mpsc::Receiver<std::io::Result<Request>>,
+    pending_demo: Option<std::path::PathBuf>,
     storage: Storage,
     profiles: Profiles,
     saved: Profiles,
@@ -1569,7 +1586,7 @@ impl Gui {
         }
     }
 
-    fn new(storage: Storage, loaded: Loaded) -> Self {
+    fn new(storage: Storage, loaded: Loaded, requests: std::sync::mpsc::Receiver<std::io::Result<Request>>) -> Self {
         let Loaded {mut profiles, mut imported, initialize, mut notices} = loaded;
         let mut algo_tooltips = HashMap::new();
         let mut default_algo_params = Config::new();
@@ -1925,6 +1942,8 @@ impl Gui {
             profiles.count(Profile::Bulk), profiles.count(Profile::Live));
         let recent_files = Self::load_recent_files(&storage);
         Self {
+            requests,
+            pending_demo: None,
             storage,
             saved: profiles.clone(),
             initial_save_pending,
@@ -3204,7 +3223,40 @@ impl Gui {
         Some(LiveRescan::new(guard, hidden, revision))
     }
 
+    fn cancel_analysis(&mut self) {
+        self.cancel_requested = true;
+        analysis_template::CANCEL_ANALYSIS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn receive_requests(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        while let Ok(request) = self.requests.try_recv() {
+            let request = match request {
+                Ok(request) => request,
+                Err(e) => {
+                    self.notice(format!("Could not receive a GUI request: {e}"));
+                    continue;
+                }
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Request::Open(path) = request {
+                self.pending_demo = Some(path);
+                if self.processing {
+                    self.cancel_analysis();
+                }
+                if let Some(scan) = &self.bulk_scan.progress {
+                    if !scan.finished.load(Ordering::Relaxed) {
+                        scan.cancel.store(true, Ordering::Relaxed);
+                        analysis_template::CANCEL_ANALYSIS.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn update_ui(&mut self, ctx: &egui::Context) {
+        self.receive_requests(ctx);
 
         while let Ok(ids) = self.reported_ids_recv.try_recv() {
             #[cfg(feature = "rcon")]
@@ -3425,6 +3477,23 @@ impl Gui {
             }
         }
 
+        // Consume the old worker's result before resetting its shared cancellation
+        // flag or releasing an extracted demo that the worker may still be reading.
+        if !self.processing && !self.bulk_scan.is_running() {
+            if let Some(path) = self.pending_demo.take() {
+                // Cancellation can race with the worker's final reset. An invalid
+                // archive may never reach analyse(), so clear it here as well.
+                analysis_template::CANCEL_ANALYSIS.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.bulk_scan.open = false;
+                self.archive_picker = None;
+                self.show_delete_replays_prompt = false;
+                self.header_window.is_open = false;
+                self.chat_window.is_open = false;
+                self.playerlist_window.is_open = false;
+                self.open_path(ctx, path, true);
+            }
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_exit_prompt = true;
@@ -3469,6 +3538,8 @@ impl Gui {
         if self.initial_save_pending { dirty_profiles.insert(Profile::Default); }
         let mut request_save = false;
         let mut request_open = false;
+        #[cfg(windows)]
+        let mut request_defaults = false;
         let overrides = if secondary { self.profiles.layer(editing).clone() } else { Config::new() };
         let count = self.profiles.count(editing);
         let inherited: HashMap<_,_> = overrides.iter().flat_map(|(name,section)| {
@@ -3655,6 +3726,8 @@ impl Gui {
                                 "zoom",
                                 "custom colors",
                                 "color",
+                                #[cfg(windows)]
+                                "set as default app file associations .dem .dkca .tfd",
                             ];
                             if search_matches(if secondary { &general_texts[2..6] } else { &general_texts }) {
                             ui.add_space(10.0);
@@ -3666,6 +3739,14 @@ impl Gui {
                                 }
                             });
                             ui.separator();
+                            #[cfg(windows)]
+                            if !secondary && search_matches(&["set as default app file associations .dem .dkca .tfd"]) {
+                                if ui.button("Set as default app for .dem, .dkca and .tfd…")
+                                    .on_hover_text("Register this GUI at its current location, then choose TF2 Demo Analyser for each extension in Windows Default Apps.")
+                                    .clicked() {
+                                    request_defaults = true;
+                                }
+                            }
                             if let Some(Parameter::Bool(enabled)) = gen_params.get_mut("global_sliding_window_enabled") {
                                 if search_matches(&["global sliding window enabled"]) {
                                     ui.horizontal(|ui| {
@@ -4220,6 +4301,12 @@ impl Gui {
             if let Some(name) = reset_algorithm { self.profiles.inherit(editing, &name, None); }
             if request_save { self.save_params(); }
             if request_open { self.open_settings(); }
+            #[cfg(windows)]
+            if request_defaults {
+                if let Err(e) = analysis_template::lib::file_associations::choose_defaults() {
+                    self.notice(format!("Could not set up Windows file associations: {e}"));
+                }
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.processing, egui::Button::new("Open...")).clicked() {
@@ -4248,8 +4335,7 @@ impl Gui {
                     } else { "Analyse with the Default profile, including unsaved edits" });
                     if analyse_btn.clicked() {
                         if self.processing {
-                            self.cancel_requested = true;
-                            analysis_template::CANCEL_ANALYSIS.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.cancel_analysis();
                         } else {
                             self.analyse(ui.ctx());
                         }

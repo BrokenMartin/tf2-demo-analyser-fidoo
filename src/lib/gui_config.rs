@@ -241,13 +241,17 @@ impl Storage {
     pub fn discover() -> Result<Self, String> {
         let mut exe_dir = std::env::current_exe().map_err(|e| e.to_string())?;
         exe_dir.pop();
+        Self::at(exe_dir, Self::user_directory())
+    }
+
+    pub fn user_directory() -> Option<PathBuf> {
         #[cfg(windows)]
         let parent = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         #[cfg(not(windows))]
         let parent = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-        Self::at(exe_dir, parent)
+        parent.filter(|p| p.is_absolute())
     }
 
     fn at(exe_dir: PathBuf, parent: Option<PathBuf>) -> Result<Self, String> {

@@ -845,7 +845,7 @@ mod tests {
             make_det(2000, 1, "fidoo/recorder_bhop"),
             make_det(3000, 1, "fidoo/demoswap_precision"),
             make_det(4000, 1, "sv_cheats_bypass"),
-            make_det(5000, 1, "fidoo/lboxaimbot"),
+            make_det(5000, 1, "fidoo/recorder_aimbot"),
             make_det(6000, 1, "fidoo/triggerbot_double_inputs"),
             make_det(7000, 1, "suspicious_motd"),
             make_det(8000, 1, "fidoo/votekick_votes"),

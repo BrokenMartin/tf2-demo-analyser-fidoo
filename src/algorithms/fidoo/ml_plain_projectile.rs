@@ -5,9 +5,10 @@
 //! arrows, crossbow) and instantly snapping when targets counterstrafe.
 //!
 //! This algorithm tracks projectile launches (from PacketEntities) and flamethrower damage bursts,
-//! computes kinematic and ballistic lead features for each event, aggregates them per player over the demo,
-//! and scores players with an embedded LightGBM model (`assets/ml_plain_projectile_model.json`).
+//! computes kinematic and ballistic lead features for each event, groups them by player and weapon type,
+//! and scores each group with its family’s LightGBM models (`assets/ml_plain_projectile_model.json`).
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use anyhow::Error;
@@ -60,14 +61,14 @@ const INCIDENT_GAP_TICKS: u32 = 200;
 /// For comparing tangents of angles instead of the angles: far above the rounding error of `atan2`
 const TANGENT_MARGIN: f32 = 1.0001;
 
-static MODEL: OnceLock<Option<Model>> = OnceLock::new();
+static MODEL: OnceLock<Option<BTreeMap<WeaponFamily, Model>>> = OnceLock::new();
 
-pub const EVENT_FEATURES: [&str; 24] = [
+pub const EVENT_FEATURES: [&str; 25] = [
     "err_lead",
-    "err_direct",
+    "err_direct_scaled",
     "err_lead_rel",
     "err_lead_hu",
-    "lead_adv",
+    "lead_gain",
     "err_lead_m1",
     "err_lead_m2",
     "err_lead_m4",
@@ -87,12 +88,13 @@ pub const EVENT_FEATURES: [&str; 24] = [
     "trk_lead_resid",
     "dist",
     "tgt_speed",
+    "err_direct_deg",
 ];
 
 const AGGREGATED: usize = 22;
 const UNIT_FEATURES: usize = AGGREGATED * 3 + 5 + 6;
 const IDX_ERR_LEAD_REL: usize = 2;
-const IDX_LEAD_ADV: usize = 4;
+const IDX_LEAD_GAIN: usize = 4;
 const IDX_STEP_EVENT: usize = 11;
 const IDX_STILLNESS: usize = 13;
 const IDX_JERK: usize = 14;
@@ -143,7 +145,7 @@ pub fn event_model_feature_names() -> Vec<String> {
     EVENT_FEATURES[..AGGREGATED].iter().map(|f| f.to_string()).collect()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 pub enum WeaponKind {
     Rocket,
     DirectHit,
@@ -155,10 +157,25 @@ pub enum WeaponKind {
     Flare,
     Crossbow,
     Huntsman,
+    RescueRanger,
     Syringe,
     Flame,
     #[default]
     Other,
+}
+
+/// Shared classifiers. WeaponKind still determines physics and owns its evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub enum WeaponFamily {
+    Rockets,
+    Grenades,
+    Stickies,
+    Cannon,
+    Flames,
+    Flares,
+    Bolts,
+    Bows,
+    Syringes,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +187,36 @@ pub struct ProjectilePhysics {
 }
 
 impl WeaponKind {
+    pub fn family(self) -> Option<WeaponFamily> {
+        use WeaponFamily::*;
+        use WeaponKind::*;
+        Some(match self {
+            Rocket | DirectHit | LibertyLauncher => Rockets,
+            Pipe | LochNLoad => Grenades,
+            Sticky => Stickies,
+            LooseCannon => Cannon,
+            Flame => Flames,
+            Flare => Flares,
+            Crossbow | RescueRanger => Bolts,
+            Huntsman => Bows,
+            Syringe => Syringes,
+            Other => return None,
+        })
+    }
+
+    // A projectile may enter visibility after a weapon switch. Its class alone
+    // cannot tell us whether the current view angles describe the launch.
+    fn matches_launch(self, projectile: Self) -> bool {
+        use WeaponKind::*;
+        match self {
+            Rocket | DirectHit | LibertyLauncher => projectile == Rocket,
+            Pipe | LochNLoad | LooseCannon | Sticky => projectile == Pipe,
+            RescueRanger => projectile == Huntsman,
+            Flame | Other => false,
+            _ => self == projectile,
+        }
+    }
+
     pub fn physics(self) -> Option<ProjectilePhysics> {
         match self {
             WeaponKind::Rocket => Some(ProjectilePhysics { speed: 1100.0, gravity: 0.0, splash: true, heals_team: false }),
@@ -181,7 +228,7 @@ impl WeaponKind {
             WeaponKind::Sticky => Some(ProjectilePhysics { speed: 900.0, gravity: WORLD_GRAVITY, splash: true, heals_team: false }),
             WeaponKind::Flare => Some(ProjectilePhysics { speed: 2000.0, gravity: 0.3 * WORLD_GRAVITY, splash: false, heals_team: false }),
             WeaponKind::Crossbow => Some(ProjectilePhysics { speed: 2400.0, gravity: 0.2 * WORLD_GRAVITY, splash: false, heals_team: true }),
-            WeaponKind::Huntsman => Some(ProjectilePhysics { speed: 2400.0, gravity: 0.2 * WORLD_GRAVITY, splash: false, heals_team: false }),
+            WeaponKind::Huntsman | WeaponKind::RescueRanger => Some(ProjectilePhysics { speed: 2400.0, gravity: 0.2 * WORLD_GRAVITY, splash: false, heals_team: false }),
             WeaponKind::Syringe => Some(ProjectilePhysics { speed: 1000.0, gravity: 0.3 * WORLD_GRAVITY, splash: false, heals_team: false }),
             WeaponKind::Flame => Some(ProjectilePhysics { speed: FLAME_SPEED, gravity: 0.0, splash: false, heals_team: false }),
             WeaponKind::Other => None,
@@ -195,13 +242,16 @@ pub fn is_jumper_weapon(name: &str) -> bool {
 }
 
 pub fn classify_weapon(name: &str) -> WeaponKind {
+    if is_jumper_weapon(name) {
+        return WeaponKind::Other;
+    }
     let lw = name.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| lw.contains(w));
     if any(&["direct hit"]) {
         WeaponKind::DirectHit
     } else if any(&["liberty launcher"]) {
         WeaponKind::LibertyLauncher
-    } else if any(&["rocket launcher", "black box", "air strike", "beggar", "mangler", "original"]) {
+    } else if any(&["rocket launcher", "black box", "air strike", "beggar", "mangler", "original", "particlecannon"]) {
         WeaponKind::Rocket
     } else if any(&["loch-n-load"]) {
         WeaponKind::LochNLoad
@@ -211,15 +261,17 @@ pub fn classify_weapon(name: &str) -> WeaponKind {
         WeaponKind::Pipe
     } else if any(&["stickybomb", "scottish resistance", "quickiebomb"]) {
         WeaponKind::Sticky
-    } else if any(&["flare gun", "detonator", "scorch shot", "manmelter"]) {
+    } else if any(&["flare gun", "flaregun", "detonator", "scorch shot", "manmelter"]) {
         WeaponKind::Flare
     } else if any(&["crusader's crossbow", "crossbow"]) {
         WeaponKind::Crossbow
     } else if any(&["huntsman", "fortified compound", "compound bow"]) {
         WeaponKind::Huntsman
+    } else if any(&["shotgunbuildingrescue", "rescue ranger"]) {
+        WeaponKind::RescueRanger
     } else if any(&["syringe gun", "blutsauger", "overdose"]) {
         WeaponKind::Syringe
-    } else if any(&["flame", "degreaser", "backburner", "phlog", "rainblower", "nostromo", "dragon's fury"]) {
+    } else if any(&["flame thrower", "flamethrower", "degreaser", "backburner", "phlog", "rainblower", "nostromo", "dragon's fury"]) {
         WeaponKind::Flame
     } else {
         WeaponKind::Other
@@ -259,20 +311,18 @@ pub struct EventRecord {
 
 #[derive(Clone, Debug)]
 pub struct UnitRecord {
+    pub kind: WeaponKind,
     pub player: u64,
     pub n_events: usize,
     pub features: Vec<f32>,
     pub score: f32,
 }
 
-/// Number of `PendingEvent::weapon` for a flame hit of somebody who isn't among the players
-const FLAME_THROWER: u16 = u16::MAX;
-
 #[derive(Clone, Copy)]
 struct PendingEvent {
     tick: u32,
     attacker: u16,
-    /// Index in `FastState::weapon_names`, or `FLAME_THROWER`
+    /// Index in `FastState::weapon_names`
     weapon: u16,
     kind: WeaponKind,
     target_hint: Option<u16>,
@@ -357,8 +407,6 @@ struct PlayerHistory {
     last_sim_tick: Option<i64>,
     last_tick: u32,
     last_flame_hit: u32,
-    /// The player's events, as indices into `MlPlainProjectile::events`
-    events: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -377,7 +425,6 @@ pub struct MlPlainProjectile {
     seen_serial_zero: bool,
     projectiles: ClassMap<WeaponKind>,
     weapon_kinds: WeaponMap<WeaponKind>,
-    jumpers: WeaponMap<bool>,
     recorder: Option<u64>,
     recorder_pid: u16,
     pub events: Vec<EventRecord>,
@@ -533,7 +580,6 @@ fn player_pid(index: usize, player: &Player, state: &CheatAnalyserState) -> u16 
     }
 }
 
-const PIPEBOMB_TYPE: SendPropIdentifier = SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_iType");
 const THROWER: SendPropIdentifier = SendPropIdentifier::new("DT_BaseGrenade", "m_hThrower");
 const OWNER: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_hOwnerEntity");
 const PIPEBOMB_LAUNCHER: SendPropIdentifier = SendPropIdentifier::new("DT_TFProjectile_Pipebomb", "m_hLauncher");
@@ -543,7 +589,6 @@ const GRENADE_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_TFWeaponB
 const ENTITY_ORIGIN: SendPropIdentifier = SendPropIdentifier::new("DT_BaseEntity", "m_vecOrigin");
 
 const PROPS: &[PropPattern] = &[
-    PropPattern::Id(PIPEBOMB_TYPE),
     PropPattern::Id(THROWER),
     PropPattern::Id(OWNER),
     PropPattern::Id(PIPEBOMB_LAUNCHER),
@@ -612,6 +657,14 @@ impl LeadErrors<'_> {
     }
 }
 
+/// Compare like points: current center vs predicted center. A perfect lead
+/// gains one full offset, independently of flight time. Below one target
+/// radius the two aim points are hard to distinguish, so downweight the gain.
+fn scaled_lead_errors(direct_column: f32, direct_center: f32, lead: f32, offset: f32, radius: f32) -> (f32, f32) {
+    let scale = offset.max(radius).max(0.2);
+    (direct_column / scale, ((direct_center - lead) / scale).clamp(-1.0, 1.0))
+}
+
 /// `at_idx` is the shooter's first sample at or after the event.
 fn evaluate_event(
     kind: WeaponKind,
@@ -677,7 +730,11 @@ fn evaluate_event(
     let target_angular_size = (24.0f32 / dist).atan().to_degrees().max(0.2);
     let err_lead_rel = err_lead / target_angular_size;
     let err_lead_hu = (err_lead.to_radians().sin() * dist).abs();
-    let lead_adv = err_direct - err_lead;
+    let to = |v: Vector| (v.x - s0.eye.x, v.y - s0.eye.y, v.z - s0.eye.z);
+    let offset = angle_between(to(target_center), to(predicted));
+    let (direct_scaled, lead_gain) = scaled_lead_errors(
+        err_direct, angle_between(s0.dir, to(target_center)), err_lead, offset, target_angular_size,
+    );
 
     let err_lead_m1 = lead.get(at_idx - 1);
     let err_lead_m2 = lead.get(at_idx - 2);
@@ -763,10 +820,10 @@ fn evaluate_event(
 
     Some([
         err_lead,
-        err_direct,
+        direct_scaled,
         err_lead_rel,
         err_lead_hu,
-        lead_adv,
+        lead_gain,
         err_lead_m1,
         err_lead_m2,
         err_lead_m4,
@@ -786,6 +843,7 @@ fn evaluate_event(
         trk_lead_resid,
         dist,
         tgt_speed,
+        err_direct,
     ])
 }
 
@@ -794,7 +852,7 @@ impl MlPlainProjectile {
         Self {
             params: Parameters::from([
                 ("enabled".to_string(), Parameter::Bool(true)),
-                ("min_score".to_string(), Parameter::Float(0.57)),
+                ("min_score".to_string(), Parameter::Float(0.69)),
                 ("min_events".to_string(), Parameter::Int(5)),
                 ("max_detections".to_string(), Parameter::Int(20)),
             ]),
@@ -910,12 +968,11 @@ impl MlPlainProjectile {
                     tick: pending.tick,
                     attacker: state.fast.sid(pending.attacker),
                     target: state.fast.sid(target),
-                    weapon: weapon.map_or("Flame Thrower", |name| name.as_str()).to_string(),
+                    weapon: weapon.cloned().unwrap_or_default(),
                     kind: pending.kind,
                     features,
                     score: f32::NAN,
                 };
-                self.players.entry(pending.attacker).events.push(self.events.len() as u32);
                 self.events.push(record);
             }
         }
@@ -932,13 +989,6 @@ impl MlPlainProjectile {
         state: &CheatAnalyserState,
         tick: u32,
     ) {
-        let kind = match class_kind {
-            WeaponKind::Pipe => match find_prop(own_props, &[PIPEBOMB_TYPE], PropValue::int) {
-                Some(1) | Some(2) => WeaponKind::Sticky,
-                _ => WeaponKind::Pipe,
-            },
-            kind => kind,
-        };
         let Some(owner) = owner_of(own_props, state) else {
             return;
         };
@@ -960,14 +1010,10 @@ impl MlPlainProjectile {
         if origin.is_some_and(|o| ((o.x - eye.x).powi(2) + (o.y - eye.y).powi(2) + (o.z - eye.z).powi(2)).sqrt() > MAX_LAUNCH_DISTANCE) {
             return;
         }
-        // Rocket / Sticky Jumper launches deal no damage (rocket jumps, not aimed at enemies)
-        if self.jumpers.get(state, fast.weapon, is_jumper_weapon) {
+        let actual_kind = self.weapon_kinds.get(state, fast.weapon, classify_weapon);
+        if !actual_kind.matches_launch(class_kind) {
             return;
         }
-        let actual_kind = match self.weapon_kinds.get(state, fast.weapon, classify_weapon) {
-            WeaponKind::Other => kind,
-            kind => kind,
-        };
         self.pending.push(PendingEvent { tick, attacker: pid, weapon: fast.weapon, kind: actual_kind, target_hint: None });
     }
 }
@@ -983,7 +1029,7 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
     }
 
     fn tooltip(&self) -> &'static str {
-        "Learned detection of plain/smoothed aimbot on projectile classes and pyros (target lead extrapolation and counterstrafe snaps)."
+        "Scores projectile aim and flamethrower tracking separately for each weapon type. The event minimum applies to each type."
     }
 
     fn params(&mut self) -> Option<&mut Parameters> {
@@ -992,6 +1038,10 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
 
     fn needs_whole_demo(&self) -> bool {
         true
+    }
+
+    fn needs_command_queues(&self) -> bool {
+        false
     }
 
     fn handled_messages(&self) -> Result<Vec<MessageType>, bool> {
@@ -1063,15 +1113,21 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
                     return Ok(Vec::new());
                 }
                 let tick = u32::from(tick);
+                // Afterburn may continue long after the attacker has switched weapons.
+                self.update_pids(state);
+                let Some(player) = self.pids.iter().position(|&pid| pid == attacker).and_then(|index| state.fast.players.get(index)) else {
+                    return Ok(Vec::new());
+                };
+                if self.weapon_kinds.get(state, player.weapon, classify_weapon) != WeaponKind::Flame {
+                    return Ok(Vec::new());
+                }
                 let history = self.players.entry(attacker);
                 if tick.saturating_sub(history.last_flame_hit) >= 8 {
                     history.last_flame_hit = tick;
-                    self.update_pids(state);
-                    let player = self.pids.iter().position(|&pid| pid == attacker).and_then(|index| state.fast.players.get(index));
                     self.pending.push(PendingEvent {
                         tick,
                         attacker,
-                        weapon: player.map_or(FLAME_THROWER, |player| player.weapon),
+                        weapon: player.weapon,
                         kind: WeaponKind::Flame,
                         target_hint: Some(victim),
                     });
@@ -1131,29 +1187,27 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
         let min_events: i32 = get_parameter_value(&self.params, "min_events");
         let max_detections: i32 = get_parameter_value(&self.params, "max_detections");
 
-        // Events by attacker, ordered by SteamID, so `units` come out in the same order on every run
-        let mut by_player: Vec<(u64, Vec<u32>)> = self
-            .players
-            .iter_mut()
-            .filter_map(|(_, history)| {
-                let events = std::mem::take(&mut history.events);
-                let first = self.events.get(*events.first()? as usize)?;
-                Some((first.attacker, events))
-            })
-            .collect();
-        by_player.sort_unstable_by_key(|(attacker, _)| *attacker);
-
-        let model = MODEL.get_or_init(load_model).as_ref();
-        for ev in &mut self.events {
-            ev.score = model.map_or(f32::NAN, |m| m.event.probability(&event_model_input(&ev.features)));
+        // Keep the entire pipeline separate, including the minimum evidence
+        // requirement. Two short sequences on different weapons cannot combine.
+        let models = MODEL.get_or_init(load_model).as_ref();
+        let mut groups = BTreeMap::<(u64, WeaponKind), Vec<u32>>::new();
+        for (i, ev) in self.events.iter().enumerate() {
+            if ev.attacker != 0 && ev.kind != WeaponKind::Other {
+                groups.entry((ev.attacker, ev.kind)).or_default().push(i as u32);
+            }
         }
         let mut detections = Vec::new();
-
-        for (player, event_indices) in &by_player {
-            if event_indices.len() < min_events as usize {
+        for (&(player, kind), event_indices) in &groups {
+            if event_indices.len() < min_events.max(1) as usize {
                 continue;
             }
-
+            // Still produce raw features for the dumper if this type has no model.
+            let Some(family) = kind.family() else { continue };
+            let model = models.and_then(|m| m.get(&family));
+            for &i in event_indices {
+                let ev = &mut self.events[i as usize];
+                ev.score = model.map_or(f32::NAN, |m| m.event.probability(&event_model_input(&ev.features)));
+            }
             let mut u_features = Vec::with_capacity(UNIT_FEATURES);
             own_unit_features(&self.events, event_indices, &mut u_features);
             let p_events: Vec<&EventRecord> = event_indices.iter().map(|&i| &self.events[i as usize]).collect();
@@ -1161,21 +1215,23 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
             score_unit_features(&p_events, &incidents, &mut u_features);
 
             let score = model.map_or(f32::NAN, |m| m.unit.probability(&u_features));
-            if enabled && !(score < min_score) {
+            if enabled && score.is_finite() && score >= min_score {
                 incidents.sort_by(|a, b| {
                     let (ra, rb) = (if a.rank.is_nan() { f32::NEG_INFINITY } else { a.rank }, if b.rank.is_nan() { f32::NEG_INFINITY } else { b.rank });
                     rb.total_cmp(&ra).then(a.start.cmp(&b.start))
                 });
-                for inc in incidents.into_iter().take(max_detections as usize) {
+                for inc in incidents.into_iter().take(max_detections.max(0) as usize) {
                     let ev = p_events[inc.best];
-                    detections.push(Detection {
+                    detections.push((score, Detection {
                         tick: ev.tick,
                         algorithm: self.algorithm_name().to_string(),
-                        player: *player,
+                        player,
                         data: json!({
                             "score": score,
                             "events": event_indices.len(),
                             "weapon": ev.weapon,
+                            "weapon_type": format!("{kind:?}"),
+                            "weapon_family": format!("{family:?}"),
                             "target": ev.target,
                             "incident_start_tick": inc.start,
                             "incident_end_tick": inc.end,
@@ -1183,25 +1239,34 @@ impl<'a> CheatAlgorithm<'a> for MlPlainProjectile {
                             "incident_score": inc.rank,
                             "event_score": ev.score,
                             "err_lead_deg": ev.features[0],
-                            "err_direct_deg": ev.features[1],
-                            "lead_adv_deg": ev.features[4],
+                            "err_direct_deg": ev.features[24],
+                            "lead_adv_deg": ev.features[24] - ev.features[0],
+                            "lead_gain": ev.features[IDX_LEAD_GAIN],
                             "stillness": ev.features[13],
                             "jerk": ev.features[14],
                             "reaction_ticks": ev.features[20],
                             "dist": ev.features[22],
                         }),
-                    });
+                    }));
                 }
             }
             self.units.push(UnitRecord {
-                player: *player,
+                player,
+                kind,
                 n_events: event_indices.len(),
                 features: u_features,
                 score,
             });
         }
 
-        Ok(detections)
+        // Preserve the per-player output limit across all qualifying types.
+        detections.sort_by(|(a, x), (b, y)| x.player.cmp(&y.player).then_with(|| b.total_cmp(a)));
+        let mut counts = FxHashMap::default();
+        Ok(detections.into_iter().filter_map(|(_, d)| {
+            let count = counts.entry(d.player).or_insert(0);
+            *count += 1;
+            (*count <= max_detections).then_some(d)
+        }).collect())
     }
 }
 
@@ -1221,7 +1286,7 @@ fn own_unit_features(events: &[EventRecord], event_indices: &[u32], u_features: 
         if features[IDX_ERR_LEAD_REL] <= 0.4 {
             precise_count += 1;
         }
-        if features[IDX_LEAD_ADV] >= 1.0 {
+        if features[IDX_LEAD_GAIN] >= 0.5 {
             lead_dom_count += 1;
         }
         if features[IDX_CS_DETECTED] > 0.5 {
@@ -1313,28 +1378,35 @@ fn group_incidents(events: &[&EventRecord]) -> Vec<Incident> {
 
 #[derive(Deserialize)]
 struct ModelJson {
-    unit: Option<BoosterJson>,
-    event: Option<BoosterJson>,
+    families: BTreeMap<WeaponFamily, WeaponModelJson>,
 }
 
-/// LightGBM models, same semantics as `predict_flat` in scripts/ml_plain_projectile_train.py
+#[derive(Deserialize)]
+struct WeaponModelJson {
+    unit: BoosterJson,
+    event: BoosterJson,
+}
+
 struct Model {
     unit: Forest,
     event: Forest,
 }
 
-fn load_model() -> Option<Model> {
+fn load_model() -> Option<BTreeMap<WeaponFamily, Model>> {
     let raw = include_str!("../../../assets/ml_plain_projectile_model.json");
     let parsed: ModelJson = serde_json::from_str(raw).ok()?;
-    let unit = parsed.unit?;
-    let event = parsed.event?;
-    if unit.features != unit_feature_names() || event.features != event_model_feature_names() {
-        return None;
+    let mut models = BTreeMap::new();
+    for (family, WeaponModelJson { unit, event }) in parsed.families {
+        if unit.trees.is_empty() || event.trees.is_empty()
+            || unit.features != unit_feature_names() || event.features != event_model_feature_names() {
+            return None;
+        }
+        models.insert(family, Model {
+            unit: Forest::new(&unit.trees, UNIT_FEATURES, Compare::F64)?,
+            event: Forest::new(&event.trees, AGGREGATED, Compare::F64)?,
+        });
     }
-    Some(Model {
-        unit: Forest::new(&unit.trees, UNIT_FEATURES, Compare::F64)?,
-        event: Forest::new(&event.trees, AGGREGATED, Compare::F64)?,
-    })
+    (!models.is_empty()).then_some(models)
 }
 
 #[cfg(test)]
@@ -1343,6 +1415,148 @@ mod tests {
 
     fn ev(tick: u32, target: u64, score: f32) -> EventRecord {
         EventRecord { tick, attacker: 1, target, weapon: String::new(), kind: WeaponKind::Flame, features: [0.0; EVENT_FEATURES.len()], score }
+    }
+
+    #[test]
+    fn launches_require_a_compatible_damaging_weapon() {
+        use WeaponKind::*;
+        for name in ["Battalion's Backup", "Rocket Jumper", "Sticky Jumper", "Shotgun", "unknown", "Flame Thrower"] {
+            assert!(!classify_weapon(name).matches_launch(Pipe), "{name}");
+            assert!(!classify_weapon(name).matches_launch(Rocket), "{name}");
+        }
+        assert!(classify_weapon("Direct Hit").matches_launch(Rocket));
+        assert!(classify_weapon("Loose Cannon").matches_launch(Pipe));
+        assert!(classify_weapon("Stickybomb Launcher").matches_launch(Pipe));
+        assert!(classify_weapon("FlareGun").matches_launch(Flare));
+        assert!(classify_weapon("ShotgunBuildingRescue").matches_launch(Huntsman));
+        assert_ne!(classify_weapon("Rescue Ranger"), classify_weapon("Huntsman"));
+        assert!(!classify_weapon("Rocket Launcher").matches_launch(Flare));
+        assert_eq!(classify_weapon("Degreaser"), Flame);
+    }
+
+    #[test]
+    fn families_share_models_without_changing_physics() {
+        use WeaponFamily::*;
+        use WeaponKind::*;
+        for (family, kinds) in [
+            (Rockets, &[Rocket, DirectHit, LibertyLauncher][..]),
+            (Grenades, &[Pipe, LochNLoad]),
+            (Stickies, &[Sticky]),
+            (Cannon, &[LooseCannon]),
+            (Flames, &[Flame]),
+            (Flares, &[Flare]),
+            (Bolts, &[Crossbow, RescueRanger]),
+            (Bows, &[Huntsman]),
+            (Syringes, &[Syringe]),
+        ] {
+            for kind in kinds {
+                assert_eq!(kind.family(), Some(family));
+            }
+        }
+        assert_eq!(Other.family(), None);
+        assert!(DirectHit.physics().unwrap().speed > Rocket.physics().unwrap().speed);
+        assert!(Crossbow.physics().unwrap().heals_team);
+        assert!(!RescueRanger.physics().unwrap().heals_team);
+    }
+
+    #[test]
+    fn lead_gain_is_scale_invariant_and_small_offsets_are_suppressed() {
+        for angle in [5.0, 10.0, 15.0] {
+            let scaled = scaled_lead_errors(angle, angle, 0.0, angle, 1.0);
+            assert_eq!(scaled, (1.0, 1.0));
+            assert_eq!(scaled_lead_errors(0.0, 0.0, angle, angle, 1.0).1, -1.0);
+            assert_eq!(scaled_lead_errors(angle, angle, angle, angle, 1.0).1, 0.0);
+        }
+        assert_eq!(scaled_lead_errors(0.0, 5.0, 5.0, 0.0, 0.0), (0.0, 0.0));
+        assert_eq!(scaled_lead_errors(0.25, 0.25, 0.0, 0.25, 1.0).1, 0.25);
+    }
+
+    #[test]
+    fn shared_rocket_model_keeps_distinct_counts_and_incidents() {
+        let run = |n: u32| {
+            let mut algo = MlPlainProjectile::new();
+            algo.params.insert("min_score".into(), Parameter::Float(0.0));
+            for i in 0..n {
+                for kind in [WeaponKind::Rocket, WeaponKind::DirectHit] {
+                    let mut e = ev(i, 2, 0.0);
+                    e.kind = kind;
+                    algo.events.push(e);
+                }
+            }
+            algo.finish().unwrap()
+        };
+        assert!(run(4).is_empty());
+        let hits = run(5);
+        assert_eq!(hits.len(), 2);
+        assert_ne!(hits[0].data["weapon_type"], hits[1].data["weapon_type"]);
+        assert_eq!(hits[0].data["score"], hits[1].data["score"]);
+        for hit in hits {
+            assert_eq!(hit.data["weapon_family"], "Rockets");
+            assert_eq!(hit.data["events"], 5);
+            assert_eq!(hit.data["incident_events"], 5);
+        }
+    }
+
+    #[test]
+    fn command_storage_is_skipped_only_without_consumers() {
+        use crate::base::cheat_analyser_base::CheatAnalyser;
+        use tf_demo_parser::demo::packet::consolecmd::ConsoleCmdPacket;
+        struct Consumer;
+        impl<'a> CheatAlgorithm<'a> for Consumer {
+            fn algorithm_name(&self) -> &str { "consumer" }
+        }
+        let mut solo = CheatAnalyser::new(vec![Box::new(MlPlainProjectile::new())]);
+        let mut mixed = CheatAnalyser::new(vec![Box::new(MlPlainProjectile::new()), Box::new(Consumer)]);
+        let cmd = ConsoleCmdPacket { tick: 1.into(), command: "test".into() };
+        for _ in 0..256 {
+            solo.handle_console_cmd(cmd.clone()).unwrap();
+            mixed.handle_console_cmd(cmd.clone()).unwrap();
+        }
+        assert!(solo.state.console_cmds.is_empty());
+        assert!(mixed.handle_console_cmd(cmd).is_err());
+    }
+
+    #[test]
+    fn short_sequences_cannot_combine_across_weapons() {
+        let mut algo = MlPlainProjectile::new();
+        for i in 0..8 {
+            let mut e = ev(i, 2, 0.0);
+            if i % 2 == 0 {
+                e.kind = WeaponKind::Rocket;
+            }
+            algo.events.push(e);
+        }
+        assert!(algo.finish().unwrap().is_empty());
+        assert!(algo.units.is_empty());
+    }
+
+    #[test]
+    fn mixed_weapons_keep_independent_scores_and_incidents() {
+        let run = |mixed: bool, cap: i32| {
+            let mut algo = MlPlainProjectile::new();
+            algo.params.insert("min_score".into(), Parameter::Float(0.0));
+            algo.params.insert("max_detections".into(), Parameter::Int(cap));
+            for i in 0..6 {
+                algo.events.push(ev(2 * i, 2, 0.0));
+                if mixed {
+                    let mut e = ev(2 * i + 1, 2, 0.0);
+                    e.kind = WeaponKind::Rocket;
+                    e.features[0] = 45.0;
+                    algo.events.push(e);
+                }
+            }
+            algo.finish().unwrap()
+        };
+        let alone = run(false, 20);
+        let both = run(true, 20);
+        assert_eq!((alone.len(), both.len()), (1, 2));
+        let flame = both.iter().find(|d| d.data["weapon_type"] == "Flame").unwrap();
+        assert_eq!(flame.data, alone[0].data);
+        assert_eq!(flame.data["incident_events"], 6);
+        let rocket = both.iter().find(|d| d.data["weapon_type"] == "Rocket").unwrap();
+        assert_eq!(rocket.data["events"], 6);
+        assert_eq!(rocket.data["err_lead_deg"], 45.0);
+        assert_eq!(run(true, 1).len(), 1);
     }
 
     #[test]
@@ -1375,7 +1589,7 @@ mod tests {
         assert_eq!(event_model_input(&f), f[..AGGREGATED], "off the lead but the view holds: unchanged");
         f[IDX_POST_STEP] = KINEMATIC_HOLD_STEP + 1.0;
         let x = event_model_input(&f);
-        assert!(KINEMATIC.all(|i| x[i].is_nan()));
+        assert!(KINEMATIC.clone().all(|i| x[i].is_nan()));
         assert!((0..AGGREGATED).filter(|i| !KINEMATIC.contains(i)).all(|i| !x[i].is_nan()));
     }
 

@@ -382,6 +382,12 @@ pub fn is_skipped_in_live_scan(algorithm_name: &str) -> bool {
 }
 
 pub trait CheatAlgorithm<'a> {
+    /// False only when neither user_cmds nor console_cmds is read. Packet
+    /// parsing and on_packet still run even when the queues are not needed.
+    fn needs_command_queues(&self) -> bool {
+        true
+    }
+
     fn algorithm_name(&self) -> &str {
         panic!("algorithm_name() not implemented for {}", std::any::type_name::<Self>());
     }
@@ -528,6 +534,10 @@ pub trait CheatAlgorithm<'a> {
 #[macro_export]
 macro_rules! forward_callbacks {
     ($inner:tt) => {
+        fn needs_command_queues(&self) -> bool {
+            self.$inner.needs_command_queues()
+        }
+
         fn on_demo_bytes(&mut self, bytes: &[u8]) -> ::anyhow::Result<Vec<$crate::lib::algorithm::Detection>> {
             self.$inner.on_demo_bytes(bytes)
         }

@@ -8,7 +8,7 @@
 use bitbuffer::{BitError, BitRead};
 use tf_demo_parser::demo::data::{DemoTick, ServerTick};
 use tf_demo_parser::demo::header::Header;
-use tf_demo_parser::demo::message::{Message, NetTickMessage};
+use tf_demo_parser::demo::message::{Message, NetTickMessage, PacketBudget};
 use tf_demo_parser::demo::packet::message::MessagePacket;
 use tf_demo_parser::demo::packet::Packet;
 use tf_demo_parser::demo::parser::{MessageHandler, Parse};
@@ -168,6 +168,8 @@ impl<'d, 'a> Driver<'d, 'a> {
                     self.pos = next;
                 }
                 Err(Malformed) => {
+                    // Release decoded tables before the fallback reads this packet again.
+                    self.messages.clear();
                     // Not kept up to date while this module decodes the entities
                     self.handler.state_handler.entity_classes = self.entities.entity_classes().collect();
                     self.original_packet()?;
@@ -214,7 +216,11 @@ impl<'d, 'a> Driver<'d, 'a> {
         let (mut entity_buffer, mut temp_buffer) = (0, 0);
         // Messages for the original parser are read from a stream that ends with the packet
         let mut stream: Option<Stream<'d>> = None;
+        let mut budget = PacketBudget::default();
         while end.saturating_sub(bits.pos) > 6 {
+            if self.messages.len() >= PacketBudget::MAX_MESSAGES {
+                return Err(Malformed);
+            }
             let start = bits.pos;
             let message_type = bits.read(MESSAGE_TYPE_BITS);
             match message_type {
@@ -231,7 +237,7 @@ impl<'d, 'a> Driver<'d, 'a> {
                     self.entities
                         .decode(&self.tables, &mut bits, end, &mut self.entity_buffers[entity_buffer])?;
                     let message = match self.entity_messages {
-                        true => Some(self.original_message(&mut stream, payload, packet_end, start)?.0),
+                        true => Some(self.original_message(&mut stream, payload, packet_end, start, &mut budget)?.0),
                         false => None,
                     };
                     self.messages.push(Parsed::Entities(entity_buffer, message));
@@ -245,14 +251,14 @@ impl<'d, 'a> Driver<'d, 'a> {
                     self.entities
                         .decode_temp(&self.tables, protocol, &mut bits, end, &mut self.temp_buffers[temp_buffer])?;
                     let message = match self.temp_entity_messages {
-                        true => Some(self.original_message(&mut stream, payload, packet_end, start)?.0),
+                        true => Some(self.original_message(&mut stream, payload, packet_end, start, &mut budget)?.0),
                         false => None,
                     };
                     self.messages.push(Parsed::TempEntities(temp_buffer, message));
                     temp_buffer += 1;
                 }
                 _ => {
-                    let (message, next) = self.original_message(&mut stream, payload, packet_end, start)?;
+                    let (message, next) = self.original_message(&mut stream, payload, packet_end, start, &mut budget)?;
                     if !matches!(message, Message::Empty) {
                         self.messages.push(Parsed::Other(message));
                     }
@@ -276,6 +282,7 @@ impl<'d, 'a> Driver<'d, 'a> {
         payload: usize,
         packet_end: usize,
         start: usize,
+        budget: &mut PacketBudget,
     ) -> Result<(Message<'d>, usize), Malformed> {
         let first = payload * 8;
         let stream = match stream {
@@ -290,7 +297,7 @@ impl<'d, 'a> Driver<'d, 'a> {
         let message_type = MessageType::read(stream).map_err(|_| Malformed)?;
         let state = &self.handler.state_handler;
         let message = if state.should_parse_message(message_type) && message_type != MessageType::Empty {
-            Message::from_type(message_type, stream, state).map_err(|_| Malformed)?
+            Message::from_type_bounded(message_type, stream, state, budget).map_err(|_| Malformed)?
         } else {
             Message::skip_type(message_type, stream, state).map_err(|_| Malformed)?;
             Message::Empty

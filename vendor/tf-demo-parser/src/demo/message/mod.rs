@@ -148,6 +148,15 @@ impl<'a> Message<'a> {
         stream: &mut Stream<'a>,
         state: &ParserState,
     ) -> Result<Self> {
+        Self::from_type_bounded(message_type, stream, state, &mut PacketBudget::default())
+    }
+
+    pub fn from_type_bounded(
+        message_type: MessageType,
+        stream: &mut Stream<'a>,
+        state: &ParserState,
+        budget: &mut PacketBudget,
+    ) -> Result<Self> {
         Ok(match message_type {
             MessageType::Empty => Message::Empty,
             MessageType::File => Message::File(FileMessage::parse(stream, state)?),
@@ -164,10 +173,10 @@ impl<'a> Message<'a> {
             MessageType::ClassInfo => Message::ClassInfo(ClassInfoMessage::parse(stream, state)?),
             MessageType::SetPause => Message::SetPause(SetPauseMessage::parse(stream, state)?),
             MessageType::CreateStringTable => {
-                Message::CreateStringTable(CreateStringTableMessage::parse(stream, state)?)
+                Message::CreateStringTable(CreateStringTableMessage::parse_bounded(stream, state, budget)?)
             }
             MessageType::UpdateStringTable => {
-                Message::UpdateStringTable(UpdateStringTableMessage::parse(stream, state)?)
+                Message::UpdateStringTable(UpdateStringTableMessage::parse_bounded(stream, state, budget)?)
             }
             MessageType::VoiceInit => Message::VoiceInit(VoiceInitMessage::parse(stream, state)?),
             MessageType::VoiceData => Message::VoiceData(VoiceDataMessage::parse(stream, state)?),

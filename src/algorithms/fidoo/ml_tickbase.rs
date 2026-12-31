@@ -148,8 +148,9 @@ const MOVEMENT_CONDS: [u32; 4] = cond_bits(&[
     127, // rocket pack
 ]);
 
-/// Conditions that change the fire rate: runes haste, knockout, king and the king's buff
-const FIRERATE_CONDS: [u32; 4] = cond_bits(&[91, 103, 109, 113]);
+/// Halloween speed boost halves the refire interval (OnAddHalloweenSpeedBoost).
+/// Haste, knockout, king and the king's buff also change fire rate.
+const FIRERATE_CONDS: [u32; 4] = cond_bits(&[72, 91, 103, 109, 113]);
 
 #[inline(always)]
 fn has_cond(player: &Player, [cond, cond_ex, cond_ex2, cond_ex3]: [u32; 4]) -> bool {
@@ -2112,8 +2113,7 @@ pub struct MlTickbase {
     watched: Vec<u16>,
     last_server_tick: u32,
     recorder_sid: Option<u64>,
-    is_mvm_map: bool,
-    map_checked: bool,
+    upgrade_map: Option<bool>,
     pub warps: Vec<WarpRecord>,
     pub charges: Vec<ChargeRecord>,
     pub dts: Vec<DtRecord>,
@@ -2155,8 +2155,7 @@ impl MlTickbase {
             watched: Vec::new(),
             last_server_tick: 0,
             recorder_sid: None,
-            is_mvm_map: false,
-            map_checked: false,
+            upgrade_map: None,
             warps: Vec::new(),
             charges: Vec::new(),
             dts: Vec::new(),
@@ -2325,6 +2324,13 @@ impl MlTickbase {
 #[inline(always)]
 fn is_in_sight(player: &Player) -> bool {
     player.in_pvs && player.state == PlayerState::Alive
+}
+
+// Purchased movement and firing speed upgrades invalidate the model's stock timing assumptions.
+fn is_upgrade_map(map: &str) -> bool {
+    let name = map.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    stem.starts_with("mvm_") || stem == "cp_freaky_fair"
 }
 
 impl<'a> CheatAlgorithm<'a> for MlTickbase {
@@ -2511,14 +2517,10 @@ impl<'a> CheatAlgorithm<'a> for MlTickbase {
         if self.recorder_sid.is_none() {
             self.recorder_sid = resolve_recorder_sid(state);
         }
-        if !self.map_checked {
-            self.map_checked = true;
-            if let Some(header) = &state.header {
-                let map_lower = header.map.to_ascii_lowercase();
-                self.is_mvm_map = map_lower.starts_with("mvm_");
-            }
+        if self.upgrade_map.is_none() {
+            self.upgrade_map = state.header.as_ref().map(|header| is_upgrade_map(&header.map));
         }
-        if self.is_mvm_map {
+        if self.upgrade_map == Some(true) {
             self.shots.clear();
             self.teleported.clear();
             return Ok(vec![]);
@@ -3128,6 +3130,16 @@ mod tests {
 
     const STEAM_ID: &str = "[U:1:12345678]";
 
+    #[test]
+    fn upgrade_maps_skip_freaky_fair_and_mvm_only() {
+        for map in ["cp_freaky_fair", "maps/CP_FREAKY_FAIR.bsp", "mvm_mannhattan", r"workshop\MvM_Rottenburg.ugc123"] {
+            assert!(is_upgrade_map(map), "{map}");
+        }
+        for map in ["koth_slasher", "cp_freaky_fairground", "cp_badlands", ""] {
+            assert!(!is_upgrade_map(map), "{map}");
+        }
+    }
+
     fn test_ps() -> ParserState {
         ParserState::new(24, |_| false, false)
     }
@@ -3331,6 +3343,35 @@ mod tests {
         algo.finish().unwrap();
         assert_eq!(algo.charges.iter().filter(|c| c.is_clean).count(), 1);
         assert!(algo.units[0].features[27] >= 1.0, "expected passive_snap_count >= 1");
+    }
+
+    #[test]
+    fn halloween_speed_boost_allows_half_interval_scattergun_shots() {
+        let (mut algo, mut state, _) = setup(Some(13), "CTFScatterGun");
+        for srv in 100u32..=205 {
+            state.tick = srv.into();
+            state.server_tick = srv;
+            let sim = srv as i64 + 4;
+            let mut player = make_player(1, Class::Scout, Vector::default(), sim, Some(EntityId::from(100u32)));
+            if srv < 160 {
+                player.cond_ex2 = 1 << (72 - 64);
+            }
+            if matches!(srv, 120 | 141 | 180 | 201) {
+                algo.shots.push(PendingShot {
+                    entity: player.entity,
+                    stream: FireStream::FireBullets,
+                    origin: None,
+                    proj_subtype: None,
+                });
+            }
+            state.sim_ticks.insert(player.entity, sim);
+            state.players = vec![player];
+            state.refresh_fast();
+            algo.on_tick(&state, &test_ps()).unwrap();
+        }
+        algo.finish().unwrap();
+        assert_eq!(algo.dts.len(), 1);
+        assert_eq!(algo.dts[0].demo_tick, 201);
     }
 
     #[test]
